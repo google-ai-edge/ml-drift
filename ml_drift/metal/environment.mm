@@ -74,6 +74,11 @@ GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
 
   gpu_info.metal_info.language_version =
       ToMetalLanguageVersion(GetMaxSupportedMTLLanguageVersion(device));
+  if (@available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *)) {
+    gpu_info.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  } else {
+    gpu_info.metal_info.supports_mpp_cooperative_tensor_inputs = false;
+  }
   if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
     gpu_info.metal_info.has_bugs_with_mpp = false;
   } else {

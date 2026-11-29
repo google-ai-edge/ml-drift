@@ -825,6 +825,32 @@ target_link_libraries(mld_common_kernels_conv_apple_mpp
     mld_common_task_gpu_operation
 )
 
+add_library(mld_common_kernels_conv_wave_matrix_apple conv_wave_matrix_apple.cc conv_wave_matrix_apple.h)
+target_include_directories(mld_common_kernels_conv_wave_matrix_apple PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_common_kernels_conv_wave_matrix_apple
+  PUBLIC
+    absl::check
+    absl::span
+    absl::strings
+    mld_common_data_type
+    mld_common_gpu_info
+    mld_common_kernel_info
+    mld_common_kernels_fully_connected_util
+    mld_common_operations
+    mld_common_precision
+    mld_common_shape
+    mld_common_task_buffer_desc
+    mld_common_task_gpu_object_desc
+    mld_common_task_gpu_operation
+    mld_common_task_tensor_desc
+    mld_common_task_tuning_type
+    mld_common_task_weights_conversion
+    mld_common_task_weights_layout
+    mld_common_tensor
+    mld_common_types
+    mld_common_util
+)
+
 # Every test executable under tests/ is built on opencl_kernel_test.cc and links
 # the mld_cl_* targets, which only exist when the OpenCL backend is enabled.
 # Skip the directory entirely for other backends (e.g. wgpu).

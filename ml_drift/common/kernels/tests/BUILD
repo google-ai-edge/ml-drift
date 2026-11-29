@@ -491,6 +491,56 @@ mld_kernel_test(
 )
 
 cc_library(
+    name = "conv_wave_matrix_apple_test_util",
+    testonly = 1,
+    srcs = ["conv_wave_matrix_apple_test_util.cc"],
+    hdrs = ["conv_wave_matrix_apple_test_util.h"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common:util",
+        "//ml_drift/common/kernels:conv_wave_matrix_apple",
+        "//ml_drift/common/kernels:conv_weights_converter",
+        "//ml_drift/common/kernels:fully_connected",
+        "//ml_drift/common/kernels:quantize_and_dequantize",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:testing_ref_ops",
+        "//ml_drift/common/task:testing_util",
+        "//ml_drift/common/task:weights_conversion",
+        "//ml_drift/common/task:weights_layout",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+mld_kernel_test(
+    name = "conv_wave_matrix_apple_test",
+    srcs = [
+        "conv_wave_matrix_apple_test.cc",
+    ],
+    platforms = [
+        "ios",
+        "mac",
+    ],
+    deps = [
+        ":conv_wave_matrix_apple_test_util",
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common/kernels:conv_wave_matrix_apple",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:testing_util",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_library(
     name = "conv_wave_matrix_mali_f16_test_util",
     testonly = 1,
     srcs = ["conv_wave_matrix_mali_f16_test_util.cc"],
@@ -2108,6 +2158,7 @@ test_suite(
         ":conv_constants_test_mac",
         ":conv_generic_test_mac",
         ":conv_transpose_test_mac",
+        ":conv_wave_matrix_apple_test_mac",
         ":conv_wave_matrix_test_mac",
         ":conv_weights_converter_test_mac",
         ":cumsum_test_mac",

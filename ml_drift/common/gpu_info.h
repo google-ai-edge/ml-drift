@@ -813,6 +813,13 @@ struct MetalInfo {
 
   bool is_simulator = false;
 
+  // True on macOS / iOS / tvOS / visionOS 26.2 and later, where
+  // MetalPerformancePrimitives `mpp::tensor_ops::matmul2d` supports direct
+  // register cooperative tensor inputs (`get_left_input_cooperative_tensor` and
+  // `get_right_input_cooperative_tensor`), introduced later than initial
+  // Metal 4.0 / MPP in 26.0.
+  bool supports_mpp_cooperative_tensor_inputs = false;
+
   // True before macOS / iOS / tvOS / visionOS 26.4. On macOS 26.3,
   // MetalPerformancePrimitives `mpp::tensor_ops::matmul2d` corrupts output when
   // the right-hand `tensor(ptr, dextents<int, 2>(b_cols, b_rows))` has leading
