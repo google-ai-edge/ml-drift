@@ -66,10 +66,16 @@ absl::Status ConvWaveMatrixMaliF16ExternalWeightsTest(
     const Tensor<OHWI, DataType::kFloat32>& weights,
     const TensorFloat32& src_tensor, const TensorDescriptor& src_desc,
     const TensorDescriptor& dst_desc, bool different_weights_for_height) {
-  TensorFloat32 dst_ref_tensor =
-      different_weights_for_height
-          ? FullyConnectedRefDifferentWeightsForHeight(weights, src_tensor)
-          : ConvolutionReference(attr, src_tensor);
+  TensorFloat32 dst_ref_tensor;
+  if (different_weights_for_height) {
+    Tensor<OHWI, DataType::kFloat32> flat_weights = weights;
+    flat_weights.shape = OHWI(
+        weights.shape.o, weights.shape.h * weights.shape.w, 1, weights.shape.i);
+    dst_ref_tensor =
+        FullyConnectedRefDifferentWeightsForHeight(flat_weights, src_tensor);
+  } else {
+    dst_ref_tensor = ConvolutionReference(attr, src_tensor);
+  }
 
   auto operation = CreateConvWaveMatrixMaliF16ExternalWeights(
       exec_env.GetGpuInfo(), src_desc, dst_desc, attr, /*bias=*/nullptr,
@@ -90,8 +96,14 @@ absl::Status ConvWaveMatrixMaliF16ExternalWeightsTest(
   TensorDescriptor dst_td = dst_desc;
   dst_td.SetBHWCShape(dst_ref_tensor.shape);
 
+  Convolution2DAttributes eps_attr = attr;
+  if (different_weights_for_height) {
+    auto& eps_weights =
+        eps_attr.weights.emplace<Tensor<OHWI, DataType::kFloat32>>();
+    eps_weights.shape = OHWI(weights.shape.o, 1, 1, weights.shape.i);
+  }
   float eps =
-      GetEpsilon(CalculationsPrecision::kF16, exec_env.GetGpuInfo(), attr);
+      GetEpsilon(CalculationsPrecision::kF16, exec_env.GetGpuInfo(), eps_attr);
   ABSL_RETURN_IF_ERROR(exec_env.ExecuteGPUOperation(
       srcs_td, {&dst_td},
       std::make_unique<ConvWaveMatrixMaliF16>(std::move(operation))));
@@ -267,8 +279,25 @@ absl::Status ConvWaveMatrixMaliF16ExternalBatchedWeightsBigTest(
 
   TensorDescriptor src_desc = {DataType::kFloat16, storage, Layout::kHWC};
   TensorDescriptor dst_desc = {DataType::kFloat16, storage, Layout::kHWC};
-  return ConvWaveMatrixMaliF16ExternalWeightsTest(
+  ABSL_RETURN_IF_ERROR(ConvWaveMatrixMaliF16ExternalWeightsTest(
       env, attr, weights, src_tensor, src_desc, dst_desc,
+      /*different_weights_for_height=*/true));
+
+  // Winograd-style 2D weights layout (`weights.shape.w > 1`, `h * w == src.h`).
+  auto wino_src_shape = BHWC(1, 36, 17, src_channels);
+  auto wino_weights =
+      MakeSyntheticTensor(OHWI(dst_channels, 6, 6, src_channels));
+  wino_weights.data.resize(wino_weights.shape.DimensionsProduct());
+  Convolution2DAttributes wino_attr;
+  wino_attr.padding.prepended = HW(0, 0);
+  wino_attr.padding.appended = HW(0, 0);
+  wino_attr.strides = HW(1, 1);
+  wino_attr.dilations = HW(1, 1);
+  wino_attr.weights = wino_weights;
+  wino_attr.bias = MakeZeroTensor(Linear(dst_channels));
+  TensorFloat32 wino_src_tensor = MakeSyntheticTensor(wino_src_shape);
+  return ConvWaveMatrixMaliF16ExternalWeightsTest(
+      env, wino_attr, wino_weights, wino_src_tensor, src_desc, dst_desc,
       /*different_weights_for_height=*/true);
 }
 

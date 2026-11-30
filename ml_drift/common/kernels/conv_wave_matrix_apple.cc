@@ -1979,6 +1979,7 @@ ConvWaveMatrixApple CreateConvWaveMatrixAppleExternalWeights(
   conv_params.y_kernel_is_1 = IsConvKernelYis1(attr);
   conv_params.different_weights_for_height = different_weights_for_height;
   if (different_weights_for_height) {
+    conv_params.x_kernel_is_1 = true;
     conv_params.y_kernel_is_1 = true;
   }
   conv_params.has_bias = bias != nullptr;
