@@ -83,10 +83,10 @@ target_link_libraries(mld_common_selectors_convolution_selector
   PUBLIC
     mld_common_data_type
     mld_common_gpu_info
-    mld_common_kernels_conv_apple_mpp
     mld_common_kernels_conv_constants
     mld_common_kernels_conv_generic
     mld_common_kernels_conv_wave_matrix
+    mld_common_kernels_conv_wave_matrix_apple
     mld_common_kernels_conv_wave_matrix_mali
     mld_common_kernels_conv_wave_matrix_mali_f16
     mld_common_kernels_conv_wave_memory

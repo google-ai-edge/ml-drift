@@ -44,9 +44,9 @@
 #include "ml_drift/common/kernels/accumulate_input_channels.h"
 #include "ml_drift/common/kernels/bitcast.h"
 #include "ml_drift/common/kernels/cast.h"
-#include "ml_drift/common/kernels/conv_apple_mpp.h"
 #include "ml_drift/common/kernels/conv_generic.h"
 #include "ml_drift/common/kernels/conv_wave_matrix.h"
+#include "ml_drift/common/kernels/conv_wave_matrix_apple.h"
 #include "ml_drift/common/kernels/conv_weights_converter.h"
 #include "ml_drift/common/kernels/cumsum.h"
 #include "ml_drift/common/kernels/elementwise.h"
@@ -1121,10 +1121,8 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
   const auto conv_precision =
         GetConvPrecision(src.tensor_desc.GetDataType());
 
-  const bool use_apple_mpp =
-      SupportsConvAppleMPP(gpu_info_, src.tensor_desc.GetBHWCShape()) &&
-      conv_precision == CalculationsPrecision::kF16;
-  auto src_handle = use_apple_mpp && !src_exp ? ToDHWBCC4(src) : src;
+  const bool use_conv_wave_matrix_apple = SupportsConvWaveMatrixApple(
+      gpu_info_, src.tensor_desc, dst.tensor_desc, conv_precision);
 
   const bool ringed_weights = runtime_check.ring_o_offset_index.has_value() ||
                               runtime_check.ring_i_offset_index.has_value();
@@ -1145,7 +1143,7 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
     // const double device_bandwidth_gbs = 75;  // in MLDrift conversion
     // const double device_compute_gflops = 2500;  // in MLDrift convolution
     // flops_per_byte ~32 for M4/A18 and below, GPUs without NA
-    flops_per_byte = use_apple_mpp ? 110 : 32;
+    flops_per_byte = use_conv_wave_matrix_apple ? 110 : 32;
   } else if (gpu_info_.IsIntel()) {
     // TODO: MLDrift conversion has bad results for Intel GPUs.
     // Intel LNL:
@@ -1172,12 +1170,18 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
   // conversion(on Apple GPUs in MLDrift implementation).
   const bool recommended_single_conv = !ringed_weights && conversion_cost > 20;
 
+  ExternalWeights external_weights = ToExternalWeights(weights);
+  const bool use_single_conv_wave_matrix_apple =
+      recommended_single_conv &&
+      SupportsConvWaveMatrixApple(gpu_info_, src.tensor_desc, dst.tensor_desc,
+                                  conv_precision, external_weights);
+
   std::unique_ptr<GPUOperation> conv_op;
   WeightsDescription conv_weights_desc;
   bool conv_need_scale_zp = false;
   {
     OperationDef op_def;
-    op_def.src_tensors.push_back(src_handle.tensor_desc);
+    op_def.src_tensors.push_back(src.tensor_desc);
     op_def.dst_tensors.push_back(dst.tensor_desc);
 
     Convolution2DAttributes attr;
@@ -1193,15 +1197,14 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
         src_exp ? &src_exp->tensor_desc : nullptr;
     const TensorDescriptor* bias_td = biases ? &biases->tensor_desc : nullptr;
 
-    ExternalWeights external_weights = ToExternalWeights(weights);
-
-    if (recommended_single_conv && use_apple_mpp &&
-        SupportsConvAppleMPP(gpu_info_, external_weights)) {
-      auto conv_apple_mpp = CreateConvAppleMPPExternalWeights(
-          op_def.src_tensors[0], op_def.dst_tensors[0], external_weights,
-          bias_td, src_exp_td, different_weights_for_height, runtime_check);
+    if (use_single_conv_wave_matrix_apple) {
+      auto conv_wave_matrix_apple = CreateConvWaveMatrixAppleExternalWeights(
+          gpu_info_, op_def.src_tensors[0], op_def.dst_tensors[0],
+          external_weights, bias_td, src_exp_td, different_weights_for_height,
+          runtime_check, &dst_shape);
       conv_weights_desc = weights.desc;
-      conv_op = std::make_unique<ConvAppleMPP>(std::move(conv_apple_mpp));
+      conv_op = std::make_unique<ConvWaveMatrixApple>(
+          std::move(conv_wave_matrix_apple));
       conv_need_scale_zp = true;
     } else if (recommended_single_conv &&
                SupportsConvWaveMatrix(gpu_info_, conv_precision,
@@ -1221,12 +1224,12 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
       conv_weights_desc = weights.desc;
       conv_op = std::make_unique<ConvGeneric>(std::move(conv_generic));
       conv_need_scale_zp = true;
-    } else if (use_apple_mpp) {
-      ConvAppleMPP conv_mpp = CreateConvAppleMPPExternalWeights(
-          op_def.src_tensors[0], op_def.dst_tensors[0], weights.shape, bias_td,
-          src_exp_td, different_weights_for_height, runtime_check);
-      conv_weights_desc = conv_mpp.GetWeightsDescription();
-      conv_op = std::make_unique<ConvAppleMPP>(std::move(conv_mpp));
+    } else if (use_conv_wave_matrix_apple) {
+      ConvWaveMatrixApple conv = CreateConvWaveMatrixAppleExternalWeights(
+          gpu_info_, op_def.src_tensors[0], op_def.dst_tensors[0], attr,
+          bias_td, src_exp_td, different_weights_for_height, runtime_check);
+      conv_weights_desc = conv.GetWeightsDescription();
+      conv_op = std::make_unique<ConvWaveMatrixApple>(std::move(conv));
     } else {
       conv_op = SelectConvolutionWithExternalWeights(
           attr, bias_td, dst_shape, gpu_info_, op_def, conv_precision, hints_,
@@ -1247,7 +1250,7 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
   if (src_exp) {
     gpu_node.name += " + src softmax";
   }
-  gpu_node.inputs.push_back(src_handle.id);
+  gpu_node.inputs.push_back(src.id);
   for (const auto& conv_weight : conv_weights) {
     gpu_node.inputs.push_back(conv_weight.id);
   }
@@ -1336,11 +1339,17 @@ GpuModelBuilder::FullyConnectedInt8QuantizedWithSrcQuantization(
   const bool calculate_sum = weights.zero_point.has_value() || use_uint8_math;
   auto outputs = Quantize(src, src_packed_type, calculate_sum);
   auto src_quantized = outputs[0];
-  const bool use_apple_mpp = SupportsConvAppleMPP(gpu_info_, src_shape);
-  if (use_apple_mpp) {
-    src_quantized = ToDHWBCC4(src_quantized);
-  }
   auto src_params = outputs[1];
+
+  const DataType dst_conv_type =
+      use_uint8_math ? DataType::kUint32 : DataType::kInt32;
+  TensorDescriptor interm_dst = {dst_conv_type, default_storage_,
+                                 dst.tensor_desc.GetLayout()};
+
+  const bool use_conv_wave_matrix_apple =
+      weights.shape.w == 1 &&
+      SupportsConvWaveMatrixAppleInt8(gpu_info_, src_quantized.tensor_desc,
+                                      interm_dst);
 
   const uint64_t flops =
       GetConvolutionFlops(dst_shape, weights.shape) / weights.shape.h;
@@ -1350,19 +1359,21 @@ GpuModelBuilder::FullyConnectedInt8QuantizedWithSrcQuantization(
       weights.shape.DimensionsProduct() * SizeInBitsOf(DataType::kInt8) / 8;
   double flops_per_byte = 32;
   if (gpu_info_.IsApple()) {
-    flops_per_byte = use_apple_mpp ? 120 : 32;
+    flops_per_byte = use_conv_wave_matrix_apple ? 120 : 32;
   }
   const double conversion_cost =
       100.0 * (src_weights_size + dst_weights_size) / flops * flops_per_byte;
   const bool recommended_single_conv = conversion_cost > 40;
 
+  ExternalWeights external_weights = ToExternalWeights(weights);
+  const bool use_single_conv_wave_matrix_apple =
+      recommended_single_conv &&
+      SupportsConvWaveMatrixAppleInt8(gpu_info_, src_quantized.tensor_desc,
+                                      interm_dst, external_weights);
+
   std::unique_ptr<GPUOperation> conv_int8;
   WeightsDescription conv_weights_desc;
   {
-    const DataType dst_conv_type =
-        use_uint8_math ? DataType::kUint32 : DataType::kInt32;
-    TensorDescriptor interm_dst = {dst_conv_type, default_storage_,
-                                   dst.tensor_desc.GetLayout()};
     OperationDef op_def;
     op_def.src_tensors.push_back(src_quantized.tensor_desc);
     op_def.dst_tensors.push_back(interm_dst);
@@ -1370,14 +1381,13 @@ GpuModelBuilder::FullyConnectedInt8QuantizedWithSrcQuantization(
     const TensorDescriptor* zero_point_desc =
         weights.zero_point.has_value() ? &weights.zero_point->tensor_desc
                                        : nullptr;
-    ExternalWeights external_weights = ToExternalWeights(weights);
-    if (recommended_single_conv && use_apple_mpp &&
-        SupportsConvAppleMPP(gpu_info_, external_weights) &&
-        external_weights.desc.type == DataType::kUint4) {
-      auto conv_apple_mpp = CreateConvAppleMPPInt8(
-          op_def.src_tensors[0], op_def.dst_tensors[0], external_weights);
+    if (use_single_conv_wave_matrix_apple) {
+      auto conv_wave_matrix_apple = CreateConvWaveMatrixAppleInt8(
+          gpu_info_, op_def.src_tensors[0], op_def.dst_tensors[0],
+          external_weights);
       conv_weights_desc = weights.desc;
-      conv_int8 = std::make_unique<ConvAppleMPP>(std::move(conv_apple_mpp));
+      conv_int8 = std::make_unique<ConvWaveMatrixApple>(
+          std::move(conv_wave_matrix_apple));
     } else {
       conv_int8 =
           SelectConvolutionInt8(gpu_info_, op_def, src_packed_type,

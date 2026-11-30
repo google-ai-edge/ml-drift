@@ -19,10 +19,10 @@
 
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_info.h"
-#include "ml_drift/common/kernels/conv_apple_mpp.h"
 #include "ml_drift/common/kernels/conv_constants.h"
 #include "ml_drift/common/kernels/conv_generic.h"
 #include "ml_drift/common/kernels/conv_wave_matrix.h"
+#include "ml_drift/common/kernels/conv_wave_matrix_apple.h"
 #include "ml_drift/common/kernels/conv_wave_matrix_mali.h"
 #include "ml_drift/common/kernels/conv_wave_matrix_mali_f16.h"
 #include "ml_drift/common/kernels/conv_wave_memory.h"
@@ -113,6 +113,13 @@ std::unique_ptr<GPUOperation> SelectConvolutionApple(
                                          /*dst_shape=*/nullptr);
     return std::make_unique<ConvGeneric>(std::move(conv));
   }
+  if (attr.groups == 1 &&
+      SupportsConvWaveMatrixApple(gpu_info, op_def.src_tensors[0],
+                                  op_def.dst_tensors[0], precision)) {
+    ConvWaveMatrixApple conv = CreateConvWaveMatrixApple(
+        gpu_info, op_def.src_tensors[0], op_def.dst_tensors[0], attr);
+    return std::make_unique<ConvWaveMatrixApple>(std::move(conv));
+  }
   if (SupportsConvWaveMatrix(gpu_info, precision, attr) &&
       IsGoodTaskSizeForAppleConvSimd(dst_shape, attr.GetWeightsShape(),
                                      precision, gpu_info)) {
@@ -140,6 +147,15 @@ std::unique_ptr<GPUOperation> SelectConvolutionExternalWeightsApple(
         src_exp, different_weights_for_height, runtime_check);
     *weights_desc = conv.GetWeightsDescription();
     return std::make_unique<ConvGeneric>(std::move(conv));
+  }
+  if (attr.groups == 1 &&
+      SupportsConvWaveMatrixApple(gpu_info, op_def.src_tensors[0],
+                                  op_def.dst_tensors[0], precision)) {
+    ConvWaveMatrixApple conv = CreateConvWaveMatrixAppleExternalWeights(
+        gpu_info, op_def.src_tensors[0], op_def.dst_tensors[0], attr, bias_desc,
+        src_exp, different_weights_for_height, runtime_check);
+    *weights_desc = conv.GetWeightsDescription();
+    return std::make_unique<ConvWaveMatrixApple>(std::move(conv));
   }
   if (SupportsConvWaveMatrix(gpu_info, precision, attr) &&
       IsGoodTaskSizeForAppleConvSimd(dst_shape, attr.GetWeightsShape(),
@@ -374,7 +390,7 @@ std::unique_ptr<GPUOperation> SelectConvolutionWithExternalWeights(
 }
 
 bool SupportsConvolutionInt8(const GpuInfo& gpu_info, const BHWC& src_shape) {
-  return SupportsConvAppleMPP(gpu_info, src_shape) ||
+  return SupportsConvWaveMatrixAppleInt8(gpu_info) ||
          SupportsConvWaveMatrixMaliInt8(gpu_info, src_shape) ||
          SupportsConvWaveMemoryInt8(gpu_info) ||
          SupportsConvGenericInt8(gpu_info) ||
@@ -383,7 +399,7 @@ bool SupportsConvolutionInt8(const GpuInfo& gpu_info, const BHWC& src_shape) {
 
 PackedType GetConvolutionInt8SrcType(const GpuInfo& gpu_info,
                                      const BHWC& src_shape) {
-  if (SupportsConvAppleMPP(gpu_info, src_shape)) {
+  if (SupportsConvWaveMatrixAppleInt8(gpu_info)) {
     return PackedType::kInt8C4;
   } else if (SupportsConvWaveMatrixMaliInt8(gpu_info, src_shape)) {
     return PackedType::kInt8W4C4;
@@ -405,10 +421,11 @@ std::unique_ptr<GPUOperation> SelectConvolutionInt8(
     const BHWC& dst_shape) {
   BHWC src_shape = dst_shape;
   src_shape.c = weights.shape.i;
-  if (SupportsConvAppleMPP(gpu_info, src_shape)) {
-    auto conv = CreateConvAppleMPPInt8(op_def.src_tensors[0],
-                                       op_def.dst_tensors[0], weights);
-    return std::make_unique<ConvAppleMPP>(std::move(conv));
+  if (SupportsConvWaveMatrixAppleInt8(gpu_info, op_def.src_tensors[0],
+                                      op_def.dst_tensors[0])) {
+    ConvWaveMatrixApple conv = CreateConvWaveMatrixAppleInt8(
+        gpu_info, op_def.src_tensors[0], op_def.dst_tensors[0], weights);
+    return std::make_unique<ConvWaveMatrixApple>(std::move(conv));
   } else if (SupportsConvWaveMatrixMaliInt8(gpu_info, src_shape)) {
     auto conv = ConvWaveMatrixMali(gpu_info, op_def, weights);
     return std::make_unique<ConvWaveMatrixMali>(std::move(conv));
@@ -434,11 +451,12 @@ std::unique_ptr<GPUOperation> SelectConvolutionInt8(
     const BHWC& dst_shape, WeightsDescription* weights_desc) {
   BHWC src_shape = dst_shape;
   src_shape.c = weights_shape.i;
-  if (SupportsConvAppleMPP(gpu_info, src_shape)) {
-    auto conv = CreateConvAppleMPPInt8(op_def.src_tensors[0],
-                                       op_def.dst_tensors[0], weights_shape);
+  if (SupportsConvWaveMatrixAppleInt8(gpu_info, op_def.src_tensors[0],
+                                      op_def.dst_tensors[0])) {
+    ConvWaveMatrixApple conv = CreateConvWaveMatrixAppleInt8(
+        gpu_info, op_def.src_tensors[0], op_def.dst_tensors[0], weights_shape);
     *weights_desc = conv.GetWeightsDescription();
-    return std::make_unique<ConvAppleMPP>(std::move(conv));
+    return std::make_unique<ConvWaveMatrixApple>(std::move(conv));
   } else if (SupportsConvWaveMatrixMaliInt8(gpu_info, src_shape)) {
     auto conv = ConvWaveMatrixMali(gpu_info, op_def, weights_shape);
     *weights_desc = conv.GetWeightsDescription();

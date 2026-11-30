@@ -24,14 +24,13 @@
 #include "absl/status/statusor.h"
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_model_builder.h"
-#include "ml_drift/common/kernels/conv_apple_mpp.h"
 #include "ml_drift/common/kernels/conv_generic.h"
 #include "ml_drift/common/kernels/conv_wave_matrix.h"
+#include "ml_drift/common/kernels/conv_wave_matrix_apple.h"
 #include "ml_drift/common/kernels/conv_wave_memory.h"
 #include "ml_drift/common/kernels/fully_connected.h"
 #include "ml_drift/common/kernels/special/experts_remap.h"
 #include "ml_drift/common/operations.h"
-#include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/gpu_operation.h"
 #include "ml_drift/common/task/tensor_desc.h"
@@ -165,13 +164,15 @@ absl::StatusOr<GpuModelBuilder::TensorHandle> MakeConvWithPackedGroups(
   src_ids.push_back(src);
   bool weights_conversion = false;
   if (average_task_size >= 32 &&
-      SupportsConvAppleMPP(builder.gpu_info(), external_weights) &&
-      precision == CalculationsPrecision::kF16) {
-    auto conv_apple_mpp = CreateConvAppleMPPExternalWeights(
-        src.tensor_desc, dst.tensor_desc, external_weights,
+      SupportsConvWaveMatrixApple(builder.gpu_info(), src.tensor_desc,
+                                  dst.tensor_desc, precision,
+                                  external_weights)) {
+    auto conv_wave_matrix_apple = CreateConvWaveMatrixAppleExternalWeights(
+        builder.gpu_info(), src.tensor_desc, dst.tensor_desc, external_weights,
         /*bias=*/nullptr, /*src_exp=*/nullptr,
         /*different_weights_for_height=*/true, runtime_check, &dst_shape);
-    conv = std::make_unique<ConvAppleMPP>(std::move(conv_apple_mpp));
+    conv = std::make_unique<ConvWaveMatrixApple>(
+        std::move(conv_wave_matrix_apple));
   } else if (average_task_size >= 32 &&
              SupportsConvWaveMatrix(builder.gpu_info(), precision,
                                     external_weights)) {

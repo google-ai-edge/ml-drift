@@ -210,6 +210,7 @@ target_link_libraries(mld_common_gpu_model_builder
     mld_common_kernels_accumulate_input_channels
     mld_common_kernels_bitcast
     mld_common_kernels_cast
+    mld_common_kernels_conv_wave_matrix_apple
     mld_common_kernels_conv_weights_converter
     mld_common_kernels_cumsum
     mld_common_kernels_elementwise
@@ -251,14 +252,13 @@ target_link_libraries(mld_common_gpu_model_builder_moe_util
     absl::statusor
     mld_common_data_type
     mld_common_gpu_model_builder
-    mld_common_kernels_conv_apple_mpp
     mld_common_kernels_conv_generic
     mld_common_kernels_conv_wave_matrix
+    mld_common_kernels_conv_wave_matrix_apple
     mld_common_kernels_conv_wave_memory
     mld_common_kernels_fully_connected
     mld_common_kernels_special_experts_remap
     mld_common_operations
-    mld_common_precision
     mld_common_shape
     mld_common_task_gpu_operation
     mld_common_task_tensor_desc
