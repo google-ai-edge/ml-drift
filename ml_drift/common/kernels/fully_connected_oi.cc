@@ -231,8 +231,13 @@ std::string GetFullyConnectedOIO4KernelCode(
     int scale_zp_group_size) {
   const int block_spatial = conv_params.block_size.b *
                             conv_params.block_size.w * conv_params.block_size.h;
+  const int wave_size = gpu_info.IsApiOpenCl() && gpu_info.IsMali() ? 16 : 32;
+  const bool use_wave_reduce = /*DISABLED*/ false && wg_size.x % wave_size == 0;
 
   std::string c;
+  if (gpu_info.IsApiOpenCl() && use_wave_reduce) {
+    c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+  }
   c += "MAIN_FUNCTION($0) {\n";
   c += "  int local_x = ucl::GetLocalId<0>();\n";
   c += "  int local_y = ucl::GetLocalId<1>();\n";
@@ -397,25 +402,47 @@ std::string GetFullyConnectedOIO4KernelCode(
   }
   c += "  }\n";
   c += "  }  // end if dst_s < dst_slices\n";
-  const int local_batch_size =
-      fc::GetLocalBatchSize(gpu_info, precision, block_spatial, wg_size);
-  c += "  __local AccType temp";
-  if (local_batch_size != 1) {
-    c += "[" + std::to_string(local_batch_size) + "]";
+  c += "  int reduce_id = local_x;\n";
+  int3 reduce_wg_size = wg_size;
+  std::string load_check;
+  if (use_wave_reduce) {
+    for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
+      const std::string r_name = "r_sp" + std::to_string(sp_id);
+      c += "  " + r_name + ".x = ucl::SubGroupReduceAdd(" + r_name + ".x);\n";
+      c += "  " + r_name + ".y = ucl::SubGroupReduceAdd(" + r_name + ".y);\n";
+      c += "  " + r_name + ".z = ucl::SubGroupReduceAdd(" + r_name + ".z);\n";
+      c += "  " + r_name + ".w = ucl::SubGroupReduceAdd(" + r_name + ".w);\n";
+    }
+    c += "  reduce_id = local_x / " + std::to_string(wave_size) + ";\n";
+    load_check = "local_x % " + std::to_string(wave_size) + " == 0";
+    c += "  if (!(" + load_check + ")) {\n";
+    c += "    reduce_id = WG_SIZE_X;\n";  // will not be used
+    c += "  }\n";
+    reduce_wg_size.x = wg_size.x / wave_size;
   }
-  c += "[" + std::to_string(wg_size.x * wg_size.y) + "];\n";
+  if (reduce_wg_size.x > 1) {
+    const int local_batch_size = fc::GetLocalBatchSize(
+        gpu_info, precision, block_spatial, reduce_wg_size);
+    c += "  __local AccType temp";
+    if (local_batch_size != 1) {
+      c += "[" + std::to_string(local_batch_size) + "]";
+    }
+    c += "[" + std::to_string(reduce_wg_size.x * reduce_wg_size.y) + "];\n";
 
-  const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
-  for (int group = 0; group < upload_groups; ++group) {
-    const int first = group * local_batch_size;
-    const int last = std::min(block_spatial - 1, first + local_batch_size - 1);
-    c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
-                              "local_x", "WG_SIZE_X", "temp");
-    if (group != upload_groups - 1) {
-      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
+    for (int group = 0; group < upload_groups; ++group) {
+      const int first = group * local_batch_size;
+      const int last =
+          std::min(block_spatial - 1, first + local_batch_size - 1);
+      c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
+                                "reduce_id", std::to_string(reduce_wg_size.x),
+                                "temp", load_check);
+      if (group != upload_groups - 1) {
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      }
     }
   }
-  c += "  if (local_x != 0) return;\n";
+  c += "  if (local_x != 0 || dst_s >= dst_end_slice) return;\n";
   c += fc::GenerateDstWrite(conv_params.block_size, conv_params.runtime_check,
                             conv_params.has_bias, conv_params.batched_weights,
                             conv_params.runtime_batch_ids);

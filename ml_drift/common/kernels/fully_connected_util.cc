@@ -322,15 +322,22 @@ std::string GetReductionCode(int first, int last, int local_batch_size,
                              const std::string& thread_id,
                              const std::string& reduction_local_id,
                              const std::string& reduction_size,
-                             const std::string& mem_name) {
+                             const std::string& mem_name,
+                             const std::string& load_check) {
   std::string c;
   for (int sp_id = first; sp_id <= last; ++sp_id) {
     const std::string local_mem =
         local_batch_size == 1
             ? "MEM_NAME"
             : "MEM_NAME[" + std::to_string(sp_id - first) + "]";
+    if (!load_check.empty()) {
+      c += "  if (" + load_check + ") {\n";
+    }
     c += "  " + local_mem + "[T_ID * R_SIZE + R_ID] = r_sp" +
          std::to_string(sp_id) + ";\n";
+    if (!load_check.empty()) {
+      c += "  }\n";
+    }
   }
   c += "  for (int stride = R_SIZE / 2; stride > 0; stride /= 2) {\n";
   c += "    ucl::SyncThreads<WorkGroup, Local>();\n";

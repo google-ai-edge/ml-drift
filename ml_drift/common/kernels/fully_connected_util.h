@@ -73,7 +73,8 @@ std::string GetReductionCode(int first, int last, int local_batch_size,
                              const std::string& thread_id,
                              const std::string& reduction_local_id,
                              const std::string& reduction_size,
-                             const std::string& mem_name);
+                             const std::string& mem_name,
+                             const std::string& load_check = "");
 
 std::string GenerateDstWrite(const BHWC& block_size,
                              const ConvRuntimeCheckDesc& runtime_check,
