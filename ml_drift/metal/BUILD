@@ -409,6 +409,7 @@ objc_library(
         "//ml_drift/common/task:testing_util",
         "//third_party/apple_frameworks:Metal",
         "@com_google_absl//absl/random",
+        "@com_google_absl//absl/random:distributions",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/types:span",

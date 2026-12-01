@@ -57,7 +57,8 @@ absl::Status FullyConnectedPerfTest(CalculationsPrecision precision,
                                     DataType weights_type,
                                     const BHWC& src_shape, int dst_channels,
                                     OHWI scale_zp_shape = OHWI(1, 1, 1, 1),
-                                    bool sparse_2x4 = false);
+                                    bool sparse_2x4 = false,
+                                    bool use_multiple_weights = false);
 
 absl::Status FullyConnectedWeightsBatchIdsPerfTest(
     CalculationsPrecision precision, DataType weights_type,
@@ -66,7 +67,8 @@ absl::Status FullyConnectedWeightsBatchIdsPerfTest(
 
 absl::Status FullyConnectedOIPerfTest(const BHWC& src_shape, int dst_channels,
                                       int src_group_size,
-                                      DataType weights_type);
+                                      DataType weights_type,
+                                      bool use_multiple_weights = false);
 
 absl::Status FullyConnectedOIWeightsBatchIdsPerfTest(
     CalculationsPrecision precision, DataType weights_type,
