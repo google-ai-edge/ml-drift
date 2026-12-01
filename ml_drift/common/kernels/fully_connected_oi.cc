@@ -434,9 +434,39 @@ std::string GetFullyConnectedOIO4KernelCode(
       const int first = group * local_batch_size;
       const int last =
           std::min(block_spatial - 1, first + local_batch_size - 1);
-      c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
-                                "reduce_id", std::to_string(reduce_wg_size.x),
-                                "temp", load_check);
+      if (use_wave_reduce && reduce_wg_size.x <= 32) {
+        // Single-barrier linear combine across waves (also supports
+        // non-power-of-two wave counts such as 160/192/320/480/640/768
+        // threads).
+        const std::string r_size = std::to_string(reduce_wg_size.x);
+        for (int sp_id = first; sp_id <= last; ++sp_id) {
+          const std::string local_mem =
+              local_batch_size == 1
+                  ? "temp"
+                  : "temp[" + std::to_string(sp_id - first) + "]";
+          c += "  if (" + load_check + ") {\n";
+          c += "    " + local_mem + "[local_y * " + r_size +
+               " + reduce_id] = r_sp" + std::to_string(sp_id) + ";\n";
+          c += "  }\n";
+        }
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+        c += "  if (local_x == 0) {\n";
+        for (int w = 1; w < reduce_wg_size.x; ++w) {
+          for (int sp_id = first; sp_id <= last; ++sp_id) {
+            const std::string local_mem =
+                local_batch_size == 1
+                    ? "temp"
+                    : "temp[" + std::to_string(sp_id - first) + "]";
+            c += "    r_sp" + std::to_string(sp_id) + " += " + local_mem +
+                 "[local_y * " + r_size + " + " + std::to_string(w) + "];\n";
+          }
+        }
+        c += "  }\n";
+      } else {
+        c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
+                                  "reduce_id", std::to_string(reduce_wg_size.x),
+                                  "temp", load_check);
+      }
       if (group != upload_groups - 1) {
         c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
       }
