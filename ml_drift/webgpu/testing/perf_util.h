@@ -22,10 +22,21 @@
 
 namespace ml_drift {
 namespace webgpu {
+
+// Optional output of ConvolutionPerfTest.
+struct ConvolutionPerfResult {
+  // Median time of the timed runs.
+  double time_ms = 0.0;
+  // True if the ConvWaveMatrix kernel was used, false for ConvGeneric.
+  bool used_wave_matrix = false;
+};
+
 absl::Status ConvolutionPerfTest(CalculationsPrecision precision,
                                  const BHWC& src_shape = BHWC(1, 32, 32, 1024),
                                  int dst_channels = 1024,
-                                 const HW& kernel_size = HW(1, 1));
+                                 const HW& kernel_size = HW(1, 1),
+                                 bool force_conv_generic = false,
+                                 ConvolutionPerfResult* result = nullptr);
 
 absl::Status ConvolutionInt8PerfTest(const BHWC& src_shape = BHWC(1, 32, 32,
                                                                   1024),
