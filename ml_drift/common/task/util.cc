@@ -624,6 +624,30 @@ absl::Status PerformSubGroupReduceAddSelector(
   }
 }
 
+absl::Status PerformSubGroupShuffleDownSelector(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (!template_args.empty() || args.size() != 2) {
+    return absl::NotFoundError("SubGroupShuffleDown must have 2 arguments");
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    *result = "sub_group_shuffle_down(" + args[0] + ", " + args[1] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiMetal()) {
+    *result = "simd_shuffle_down(" + args[0] + ", " + args[1] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsGlsl()) {
+    *result = "subgroupShuffleDown(" + args[0] + ", " + args[1] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiWebGpu()) {
+    *result = "subgroupShuffleDown(" + args[0] + ", " + args[1] + ")";
+    return absl::OkStatus();
+  } else {
+    return absl::UnimplementedError(
+        "No support of SubGroupShuffleDown in this API.");
+  }
+}
+
 absl::Status PerformU32x4ToU8x16AsVec4x4(
     const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
     const std::vector<std::string>& args, std::string* result) {
@@ -1679,6 +1703,9 @@ absl::Status PerformSystemFunction(
   } else if (function_name == "SubGroupReduceAdd") {
     return PerformSubGroupReduceAddSelector(gpu_info, template_args, args,
                                             result);
+  } else if (function_name == "SubGroupShuffleDown") {
+    return PerformSubGroupShuffleDownSelector(gpu_info, template_args, args,
+                                              result);
   } else if (function_name == "U32x4ToU8x16AsVec4x4") {
     return PerformU32x4ToU8x16AsVec4x4(gpu_info, template_args, args, result);
   } else if (function_name == "Int32x4ToInt8x16AsVec4x4") {

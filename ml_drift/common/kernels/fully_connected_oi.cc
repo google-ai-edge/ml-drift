@@ -233,10 +233,24 @@ std::string GetFullyConnectedOIO4KernelCode(
                             conv_params.block_size.w * conv_params.block_size.h;
   const int wave_size = gpu_info.IsApiOpenCl() && gpu_info.IsMali() ? 16 : 32;
   const bool use_wave_reduce = /*DISABLED*/ false && wg_size.x % wave_size == 0;
+  const bool use_sub_wave_reduce =
+      /*DISABLED*/ false && !use_wave_reduce && wg_size.x > 1 &&
+      wg_size.x < wave_size && (wg_size.x & (wg_size.x - 1)) == 0 &&
+      wave_size % wg_size.x == 0;
 
   std::string c;
-  if (gpu_info.IsApiOpenCl() && use_wave_reduce) {
+  if (gpu_info.IsApiOpenCl() && (use_wave_reduce || use_sub_wave_reduce)) {
     c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+    if (use_sub_wave_reduce) {
+      c +=
+          "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : "
+          "enable\n";
+      if (gpu_info.SupportsExtension("cl_khr_subgroup_extended_types")) {
+        c +=
+            "#pragma OPENCL EXTENSION cl_khr_subgroup_extended_types : "
+            "enable\n";
+      }
+    }
   }
   c += "MAIN_FUNCTION($0) {\n";
   c += "  int local_x = ucl::GetLocalId<0>();\n";
@@ -405,7 +419,32 @@ std::string GetFullyConnectedOIO4KernelCode(
   c += "  int reduce_id = local_x;\n";
   int3 reduce_wg_size = wg_size;
   std::string load_check;
-  if (use_wave_reduce) {
+  if (use_sub_wave_reduce) {
+    const bool shuffle_vec4 =
+        gpu_info.IsApiMetal() || gpu_info.IsApiWebGpu() || gpu_info.IsGlsl() ||
+        (gpu_info.IsApiOpenCl() &&
+         gpu_info.SupportsExtension("cl_khr_subgroup_extended_types"));
+    for (int delta = wg_size.x / 2; delta > 0; delta /= 2) {
+      const std::string delta_str = std::to_string(delta) + "u";
+      for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
+        const std::string r_name = "r_sp" + std::to_string(sp_id);
+        if (shuffle_vec4) {
+          c += "  " + r_name + " += ucl::SubGroupShuffleDown(" + r_name + ", " +
+               delta_str + ");\n";
+        } else {
+          c += "  " + r_name + ".x += ucl::SubGroupShuffleDown(" + r_name +
+               ".x, " + delta_str + ");\n";
+          c += "  " + r_name + ".y += ucl::SubGroupShuffleDown(" + r_name +
+               ".y, " + delta_str + ");\n";
+          c += "  " + r_name + ".z += ucl::SubGroupShuffleDown(" + r_name +
+               ".z, " + delta_str + ");\n";
+          c += "  " + r_name + ".w += ucl::SubGroupShuffleDown(" + r_name +
+               ".w, " + delta_str + ");\n";
+        }
+      }
+    }
+    reduce_wg_size.x = 1;
+  } else if (use_wave_reduce) {
     for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
       const std::string r_name = "r_sp" + std::to_string(sp_id);
       c += "  " + r_name + ".x = ucl::SubGroupReduceAdd(" + r_name + ".x);\n";
