@@ -48,6 +48,12 @@ class ConvWaveMatrixMaliF16 : public GPUOperation {
     int x_block_size = 1;
     int s_block_size = 1;
     bool slices_first = false;
+    // Transpose wave-matrix outputs via cl_khr_subgroup_shuffle so each
+    // subgroup writes 16 contiguous X pixels (full 64B cache lines) on one
+    // slice row instead of stride-2 partial writes across 4 rows. Improves
+    // DRAM write bandwidth (~2x) when src + dst exceeds L2; disabled for small
+    // L2-resident textures where full-line write-no-allocate regresses speed.
+    bool use_subgroup_shuffle_write = false;
   };
 
   ConvWaveMatrixMaliF16() = default;

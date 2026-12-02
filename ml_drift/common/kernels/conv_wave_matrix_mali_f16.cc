@@ -14,6 +14,7 @@
 
 #include "ml_drift/common/kernels/conv_wave_matrix_mali_f16.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -52,6 +53,26 @@ inline bool IsConvKernelYis1(const Convolution2DAttributes& conv_attr) {
   return conv_attr.GetWeightsShape().h == 1 && conv_attr.dilations.h == 1 &&
          conv_attr.strides.h == 1 && conv_attr.padding.prepended.h == 0 &&
          conv_attr.padding.appended.h == 0;
+}
+
+bool UseSubgroupShuffleWrite(
+    const GpuInfo& gpu_info,
+    const ConvWaveMatrixMaliF16::KernelParams& kernel_params,
+    const TensorDescriptor& src_desc, const TensorDescriptor& dst_desc) {
+  if (!gpu_info.IsApiOpenCl() || !gpu_info.IsCL30OrHigher() ||
+      !gpu_info.SupportsExtension("cl_khr_subgroup_shuffle") ||
+      kernel_params.x_block_size % 2 != 0) {
+    return false;
+  }
+  if (dst_desc.GetStorageType() == TensorStorageType::kBuffer) {
+    return true;
+  }
+  const uint64_t total_bytes =
+      src_desc.GetMemorySizeInBytes() + dst_desc.GetMemorySizeInBytes();
+  // When texture shapes are known, enable coalesced writes only when src + dst
+  // exceeds Mali-G2 L2 (~4 MB); smaller textures benefit from L2 write-allocate
+  // rather than full-line write-no-allocate.
+  return total_bytes == 0 || total_bytes > (4ULL << 20);
 }
 
 std::string GetCode(const GpuInfo& gpu_info,
@@ -268,58 +289,128 @@ MAIN_FUNCTION($0) {
   if (!conv_params.y_kernel_is_1) {
     c += "  }\n";
   }
-  c += R"(
-  int DST_S = subgroup_dst_s_base + subgroup_local_id % 4;
-  int dst_s_final = 0;
-)";
-  c += "  int DST_X = subgroup_base_x + x_sub_id / 2 * 2;\n";
-
-  auto write_result = [](bool has_batch) {
-    std::string c;
-    if (has_batch) {
-      c += "      int dst_x = dst_xb_final / args.dst.Batch();\n";
-      c += "      int dst_b = dst_xb_final % args.dst.Batch();\n";
-      c += "      args.dst.Write(R, dst_x, dst_y, dst_s_final, dst_b);\n";
-    } else {
-      c += "      args.dst.Write(R, dst_xb_final, dst_y, dst_s_final);\n";
-    }
-    return c;
-  };
-
   const std::string dst_x_bound =
       conv_params.runtime_check.packed_groups.has_value()
           ? "w_group_offset + w_group_size"
           : dst_xb_size;
-  for (int s = 0; s < kernel_params.s_block_size; s++) {
-    c += "  dst_s_final = DST_S + " + std::to_string(s * 4) + ";\n";
-    c += "  if (dst_s_final < args.dst.Slices()) {\n";
-    if (conv_params.has_bias) {
-      c += "    half4 bias_val = args.biases.Read(dst_s_final);\n";
+  if (kernel_params.use_subgroup_shuffle_write) {
+    // Transpose the wave-matrix output layout (4 slices x 4 stride-2 x-pairs
+    // per write) into 16 contiguous x pixels on a single uniform slice row per
+    // write using a 2-step subgroup XOR butterfly (xor 1, then xor 2).
+    // Shuffles run unconditionally before bounds checks to stay
+    // subgroup-uniform.
+    c += R"(
+  int lane_b0 = subgroup_local_id & 1;
+  int lane_b1 = (subgroup_local_id >> 1) & 1;
+  int x_coalesced_offset = ((subgroup_local_id >> 2) * 2 + lane_b0) + lane_b1 * 8;
+  int dst_s_final = 0;
+)";
+    for (int x = 0; x < kernel_params.x_block_size; x += 2) {
+      c += "  {\n";
+      c += "    int dst_xb_final = subgroup_base_x + " + std::to_string(x * 8) +
+           " + x_coalesced_offset;\n";
+      c += "    bool in_x = dst_xb_final < " + dst_x_bound + ";\n";
+      if (has_batch) {
+        c += "    int dst_x = dst_xb_final / args.dst.Batch();\n";
+        c += "    int dst_b = dst_xb_final % args.dst.Batch();\n";
+      }
+      for (int s = 0; s < kernel_params.s_block_size; s++) {
+        std::string patch = R"(
+    {
+      ulong u00 = as_ulong((half4)(r_w$0_s$2.x, r_w$0_s$2.y, r_w$0_s$3.x, r_w$0_s$3.y));
+      ulong u01 = as_ulong((half4)(r_w$0_s$2.z, r_w$0_s$2.w, r_w$0_s$3.z, r_w$0_s$3.w));
+      ulong u10 = as_ulong((half4)(r_w$1_s$2.x, r_w$1_s$2.y, r_w$1_s$3.x, r_w$1_s$3.y));
+      ulong u11 = as_ulong((half4)(r_w$1_s$2.z, r_w$1_s$2.w, r_w$1_s$3.z, r_w$1_s$3.w));
+      ulong t0 = sub_group_shuffle_xor(lane_b0 ? u00 : u01, 1u);
+      ulong a0_even_s = lane_b0 ? t0 : u00;
+      ulong a0_odd_s = lane_b0 ? u01 : t0;
+      ulong t1 = sub_group_shuffle_xor(lane_b0 ? u10 : u11, 1u);
+      ulong a1_even_s = lane_b0 ? t1 : u10;
+      ulong a1_odd_s = lane_b0 ? u11 : t1;
+      ulong te = sub_group_shuffle_xor(lane_b1 ? a0_even_s : a1_even_s, 2u);
+      ulong to = sub_group_shuffle_xor(lane_b1 ? a0_odd_s : a1_odd_s, 2u);
+      half4 v0 = as_half4(lane_b1 ? te : a0_even_s);
+      half4 v1 = as_half4(lane_b1 ? to : a0_odd_s);
+      half4 v2 = as_half4(lane_b1 ? a1_even_s : te);
+      half4 v3 = as_half4(lane_b1 ? a1_odd_s : to);
+)";
+        c += absl::Substitute(patch, x, x + 1, s * 2 + 0, s * 2 + 1);
+        for (int s_off = 0; s_off < 4; ++s_off) {
+          c += "      dst_s_final = subgroup_dst_s_base + " +
+               std::to_string(s * 4 + s_off) + ";\n";
+          c += "      if (dst_s_final < args.dst.Slices()) {\n";
+          if (conv_params.has_bias) {
+            c += "        half4 bias_val = args.biases.Read(dst_s_final);\n";
+          }
+          c += "        if (in_x) {\n";
+          c += "          half4 R = v" + std::to_string(s_off) + ";\n";
+          if (conv_params.has_bias) {
+            c += "          R += bias_val;\n";
+          }
+          if (has_batch) {
+            c += "          args.dst.Write(R, dst_x, dst_y, dst_s_final, "
+                 "dst_b);\n";
+          } else {
+            c += "          args.dst.Write(R, dst_xb_final, dst_y, "
+                 "dst_s_final);\n";
+          }
+          c += "        }\n";
+          c += "      }\n";
+        }
+        c += "    }\n";
+      }
+      c += "  }\n";
     }
-    c += "    int dst_xb_final;\n";
-    for (int x = 0; x < kernel_params.x_block_size; x++) {
-      std::string patch = R"(
+  } else {
+    c += R"(
+  int DST_S = subgroup_dst_s_base + subgroup_local_id % 4;
+  int dst_s_final = 0;
+)";
+    c += "  int DST_X = subgroup_base_x + x_sub_id / 2 * 2;\n";
+
+    auto write_result = [](bool has_batch) {
+      std::string c;
+      if (has_batch) {
+        c += "      int dst_x = dst_xb_final / args.dst.Batch();\n";
+        c += "      int dst_b = dst_xb_final % args.dst.Batch();\n";
+        c += "      args.dst.Write(R, dst_x, dst_y, dst_s_final, dst_b);\n";
+      } else {
+        c += "      args.dst.Write(R, dst_xb_final, dst_y, dst_s_final);\n";
+      }
+      return c;
+    };
+
+    for (int s = 0; s < kernel_params.s_block_size; s++) {
+      c += "  dst_s_final = DST_S + " + std::to_string(s * 4) + ";\n";
+      c += "  if (dst_s_final < args.dst.Slices()) {\n";
+      if (conv_params.has_bias) {
+        c += "    half4 bias_val = args.biases.Read(dst_s_final);\n";
+      }
+      c += "    int dst_xb_final;\n";
+      for (int x = 0; x < kernel_params.x_block_size; x++) {
+        std::string patch = R"(
     dst_xb_final = DST_X + $0 * 8 + 0;
     if (dst_xb_final < $3) {
       half4 R = (half4)(r_w$0_s$1.x, r_w$0_s$1.y, r_w$0_s$2.x, r_w$0_s$2.y);
 )";
-      if (conv_params.has_bias) {
-        patch += "      R += bias_val;\n";
-      }
-      patch += write_result(has_batch);
-      patch += R"(    }
+        if (conv_params.has_bias) {
+          patch += "      R += bias_val;\n";
+        }
+        patch += write_result(has_batch);
+        patch += R"(    }
     dst_xb_final = DST_X + $0 * 8 + 1;
     if (dst_xb_final < $3) {
       half4 R = (half4)(r_w$0_s$1.z, r_w$0_s$1.w, r_w$0_s$2.z, r_w$0_s$2.w);
 )";
-      if (conv_params.has_bias) {
-        patch += "      R += bias_val;\n";
+        if (conv_params.has_bias) {
+          patch += "      R += bias_val;\n";
+        }
+        patch += write_result(has_batch);
+        patch += "    }\n";
+        c += absl::Substitute(patch, x, s * 2 + 0, s * 2 + 1, dst_x_bound);
       }
-      patch += write_result(has_batch);
-      patch += "    }\n";
-      c += absl::Substitute(patch, x, s * 2 + 0, s * 2 + 1, dst_x_bound);
+      c += "  }\n";
     }
-    c += "  }\n";
   }
   c += "}\n";
   return c;
@@ -352,11 +443,16 @@ ConvWaveMatrixMaliF16::ConvWaveMatrixMaliF16(const GpuInfo& gpu_info,
   kernel_params_.x_block_size = 2;
   kernel_params_.s_block_size = conv_params.weights_shape.o <= 16 ? 1 : 2;
   kernel_params_.slices_first = false;
+  kernel_params_.use_subgroup_shuffle_write =
+      UseSubgroupShuffleWrite(gpu_info, kernel_params_, src_desc, dst_desc);
   work_group_size_ = int3(16, 1, 1);
   code_ = GetCode(gpu_info, conv_params_, kernel_params_, src_desc);
   work_group_launch_order_ =
       kernel_params_.slices_first ? int3(1, 0, 2) : int3(0, 1, 2);
   compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  if (kernel_params_.use_subgroup_shuffle_write) {
+    compiler_options_.push_back(CompilerOptions::kCl30);
+  }
 
   AddSrcTensor("src", src_desc);
   AddDstTensor("dst", dst_desc);
