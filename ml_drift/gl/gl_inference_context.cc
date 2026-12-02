@@ -121,7 +121,8 @@ absl::Status GlInferenceContext::InitFromGpuModel(
     }
   }
 
-  if (gpu_info.IsMali()) {
+  if (gpu_info.IsMali() &&
+      (gpu_info.mali_info.IsMidgard() || gpu_info.mali_info.IsBifrost())) {
     // maybe clarify driver versions,
     // definitely fails on this:
     //   1) Mali-G72
