@@ -447,5 +447,45 @@ TEST(GpuInfoTest, MetalMaxArgumentLimits) {
   EXPECT_EQ(m4_info.GetMaxTextureArguments(), 128);
 }
 
+TEST(GpuInfoTest, SupportsAppleWaveMatrix16x16x16) {
+  GpuInfo m5_info;
+  GetGpuInfoFromDeviceDescription("Apple M5 Max", GpuApi::kMetal, &m5_info);
+  m5_info.metal_info.language_version = MetalLanguageVersion::kMetal4_0;
+  m5_info.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_info.metal_info.has_bugs_with_mpp = false;
+  EXPECT_TRUE(m5_info.SupportsAppleWaveMatrix16x16x16());
+
+  // Driver-bug workarounds are checked outside SupportsAppleWaveMatrix16x16x16.
+  GpuInfo m5_with_mpp_bugs = m5_info;
+  m5_with_mpp_bugs.metal_info.has_bugs_with_mpp = true;
+  EXPECT_TRUE(m5_with_mpp_bugs.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires Apple10+.
+  GpuInfo m4_info = m5_info;
+  m4_info.apple_info = AppleInfo("Apple M4 Pro");
+  EXPECT_FALSE(m4_info.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires Metal 4.0+.
+  GpuInfo m5_metal32 = m5_info;
+  m5_metal32.metal_info.language_version = MetalLanguageVersion::kMetal3_2;
+  EXPECT_FALSE(m5_metal32.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires OS support for MPP cooperative tensor inputs.
+  GpuInfo no_coop = m5_info;
+  no_coop.metal_info.supports_mpp_cooperative_tensor_inputs = false;
+  EXPECT_FALSE(no_coop.SupportsAppleWaveMatrix16x16x16());
+
+  // Non-Metal APIs and non-Apple vendors return false.
+  for (GpuApi api :
+       {GpuApi::kOpenGl, GpuApi::kOpenCl, GpuApi::kVulkan, GpuApi::kWebGpu}) {
+    GpuInfo non_metal = m5_info;
+    non_metal.gpu_api = api;
+    EXPECT_FALSE(non_metal.SupportsAppleWaveMatrix16x16x16());
+  }
+  GpuInfo non_apple = m5_info;
+  non_apple.vendor = GpuVendor::kQualcomm;
+  EXPECT_FALSE(non_apple.SupportsAppleWaveMatrix16x16x16());
+}
+
 }  // namespace
 }  // namespace ml_drift

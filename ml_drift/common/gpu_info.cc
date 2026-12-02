@@ -2167,6 +2167,13 @@ bool GpuInfo::SupportsWaveMatMulOp(
                    op_descriptor) != wave_mat_mul_ops.end();
 }
 
+bool GpuInfo::SupportsAppleWaveMatrix16x16x16() const {
+  return IsApiMetal() && IsApple() &&
+         apple_info.gpu_family >= AppleInfo::Family::kApple10 &&
+         metal_info.IsMslVersionEqualOrHigher(4, 0) &&
+         metal_info.supports_mpp_cooperative_tensor_inputs;
+}
+
 bool GpuInfo::IsApiOpenGl() const { return gpu_api == GpuApi::kOpenGl; }
 
 bool GpuInfo::IsApiOpenGl31OrAbove() const {

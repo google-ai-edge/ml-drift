@@ -1045,6 +1045,7 @@ struct GpuInfo {
                          // this GPU
 
   bool SupportsWaveMatMulOp(const WaveMatMulOpDescriptor& op_descriptor) const;
+  bool SupportsAppleWaveMatrix16x16x16() const;
 
   AdrenoInfo adreno_info;
   AMDInfo amd_info;
