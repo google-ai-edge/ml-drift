@@ -391,7 +391,10 @@ bool ThinPointwiseFuser::IsNodeSupported(const GpuInfo& gpu_info,
           !op_def_.src_tensors[0].SupportsZeroClamp(Axis::kHeight, gpu_info);
       if (precision_ == CalculationsPrecision::kF16 &&
           !kNeedExplicitClampToZero) {
-        const int kMaxChannels = 16;
+        int kMaxChannels = 16;
+        if (gpu_info.mali_info.IsMaliG2()) {
+          kMaxChannels = 32;
+        }
         return dw_shape.i <= kMaxChannels &&
                dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * kMaxChannels;
       } else {
@@ -1290,7 +1293,10 @@ bool ThinPointwiseFuserIr::IsOpSupported(const GpuInfo& gpu_info,
           !op_def_.src_tensors[0].SupportsZeroClamp(Axis::kHeight, gpu_info);
       if (precision_ == CalculationsPrecision::kF16 &&
           !kNeedExplicitClampToZero) {
-        const int kMaxChannels = 16;
+        int kMaxChannels = 16;
+        if (gpu_info.mali_info.IsMaliG2()) {
+          kMaxChannels = 32;
+        }
         return dw_shape.i <= kMaxChannels &&
                dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * kMaxChannels;
       } else {
