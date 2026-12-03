@@ -87,4 +87,32 @@ absl::Status PReLUHWCAlphaTest(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status PReLUHWCAlphaBatchTest(TestExecutionEnvironment& env,
+                                    DataType data_type,
+                                    TensorStorageType storage) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(2, 2, 1, 2);
+  src_tensor.data = {0.0f, -1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f, -7.0f};
+
+  PReLUAttributes attr;
+  Tensor<HWC, DataType::kFloat32> hwc_tensor;
+  hwc_tensor.shape = HWC(2, 1, 2);
+  hwc_tensor.data = {0.5f, -2.0f, 0.7f, 4.7f};
+  attr.alpha = hwc_tensor;
+
+  const float eps = data_type == DataType::kFloat32 ? 1e-5f : 1e-3f;
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kBHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation = CreatePReLU(env.GetGpuInfo(), op_def, attr);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(2, 2, 1, 2), &dst_tensor));
+  EXPECT_THAT(dst_tensor.data,
+              Pointwise(FloatNear(eps),
+                        {0.0f, 2.0f, -1.4f, 3.0f, -2.0f, 5.0f, -4.2f, -32.9f}));
+  return absl::OkStatus();
+}
+
 }  // namespace ml_drift
