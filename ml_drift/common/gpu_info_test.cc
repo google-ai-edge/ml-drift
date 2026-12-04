@@ -220,6 +220,19 @@ AppleInfo GetAppleInfo(const std::string& description) {
   return gpu_info.apple_info;
 }
 
+TEST(AppleInfoTest, GetAppleGpuDescriptionRoundTrips) {
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kUnknown), "");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kM1), "apple m1");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kM5Max), "apple m5 max");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kA17Pro), "apple a17 pro");
+  for (AppleGpu gpu :
+       {AppleGpu::kA7, AppleGpu::kA11, AppleGpu::kA15, AppleGpu::kA18Pro,
+        AppleGpu::kA20Pro, AppleGpu::kM1, AppleGpu::kM1Ultra, AppleGpu::kM4Max,
+        AppleGpu::kM5, AppleGpu::kM5Ultra, AppleGpu::kM6}) {
+    EXPECT_EQ(AppleInfo(GetAppleGpuDescription(gpu)).gpu_type, gpu);
+  }
+}
+
 TEST(AppleInfoTest, TestComputeUnitsCountAndFamily) {
   // M1 series
   EXPECT_EQ(GetAppleInfo("Apple M1").gpu_type, AppleGpu::kM1);

@@ -30,6 +30,7 @@
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/task/tensor_desc.h"
+#include "ml_drift/webgpu/gpu_identification.h"
 #include "ml_drift/webgpu/instance.h"
 #include "ml_drift/webgpu/webgpu_headers.h"  // IWYU pragma: keep
 
@@ -305,25 +306,18 @@ absl::Status Environment::Initialize(const wgpu::Device& device,
   device_ = device;
   queue_ = device.GetQueue();
 
-  // On web, WebGPU returns limited device information. In particular, it can
-  // report simply "apple" for vendor name and "common-3" for architecture, even
-  // for MBP M-series chips. However, since we currently only run browser-based
-  // MLDrift-WebGPU on Apple laptops and desktops (no mWeb on Apple devices), as
-  // a temporary patch to allow for closer-to-proper behavior, we can fall back
-  // to the lowest common denominator for our use case as being an M1 GPU.
-  // TODO: We should detect GPU variations on web better, either
-  // through new WebGPU APIs or perhaps using detected capabilities/features.
-  std::string_view architecture_with_overrides(adapter_info.architecture);
-  if (std::string(adapter_info.vendor) == "apple" &&
-      (architecture_with_overrides == "metal-3" ||
-       architecture_with_overrides == "common-3")) {
-    architecture_with_overrides = "m1";
-  }
-
-  const auto gpu_description = absl::StrCat(
-      std::string_view(adapter_info.vendor), " ", architecture_with_overrides,
-      " ", std::string_view(adapter_info.device), " ",
-      std::string_view(adapter_info.description));
+  // WebGPU adapters, particularly in browsers, often report only bucketed or
+  // generic GPU names (for example "apple" / "metal-3" in Chrome, or "apple"
+  // in every field in Safari). IdentifyGpu picks the specific GPU when the
+  // adapter info names one, so that kernels get tuned for it. On the web, the
+  // host can fill in the adapter info's device and description (see
+  // gpu_identification.h).
+  AdapterIdentity adapter_identity;
+  adapter_identity.vendor = std::string_view(adapter_info.vendor);
+  adapter_identity.architecture = std::string_view(adapter_info.architecture);
+  adapter_identity.device = std::string_view(adapter_info.device);
+  adapter_identity.description = std::string_view(adapter_info.description);
+  const std::string gpu_description = IdentifyGpu(adapter_identity);
   SetPlatformDescription(gpu_description);
   GetGpuInfoFromDeviceDescription(gpu_description, GpuApi::kWebGpu, &gpu_info_);
   for (const auto& requested : requested_extensions_) {

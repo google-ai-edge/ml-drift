@@ -332,6 +332,11 @@ struct AppleInfo {
   int compute_units = -1;
 };
 
+// Returns the canonical lower-case description of `gpu_type` (for example
+// "apple m5 max"), which AppleInfo parses back to `gpu_type`. Returns an empty
+// string for AppleGpu::kUnknown.
+std::string GetAppleGpuDescription(AppleGpu gpu_type);
+
 enum class BroadcomGpu {
   kUnknown,
   kVideoCore7,

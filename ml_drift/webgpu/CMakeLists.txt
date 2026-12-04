@@ -105,6 +105,15 @@ target_link_libraries(mld_webgpu_compute_pipeline_cache
     mld_webgpu_webgpu_headers
 )
 
+add_library(mld_webgpu_gpu_identification gpu_identification.cc gpu_identification.h)
+target_include_directories(mld_webgpu_gpu_identification PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_webgpu_gpu_identification
+  PUBLIC
+    absl::log
+    absl::strings
+    mld_common_gpu_info
+)
+
 add_library(mld_webgpu_environment environment.cc environment.h)
 target_include_directories(mld_webgpu_environment PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 if(NOT EMSCRIPTEN)
@@ -127,6 +136,7 @@ target_link_libraries(mld_webgpu_environment
     mld_common_task_tensor_desc
     mld_webgpu_buffer
     mld_webgpu_compute_pipeline_cache
+    mld_webgpu_gpu_identification
     mld_webgpu_instance
     mld_webgpu_webgpu_headers
 )
@@ -483,6 +493,16 @@ if(NOT CMAKE_CROSSCOMPILING)
       mld_webgpu_webgpu_headers
   )
 
+  add_executable(gpu_identification_test gpu_identification_test.cc)
+  target_include_directories(gpu_identification_test PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+  target_link_libraries(gpu_identification_test
+    PRIVATE
+      gmock
+      gtest_main
+      mld_common_gpu_info
+      mld_webgpu_gpu_identification
+  )
+
   add_executable(preprocessor_test preprocessor_test.cc)
   target_include_directories(preprocessor_test PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
   target_link_libraries(preprocessor_test
@@ -512,12 +532,14 @@ if(NOT CMAKE_CROSSCOMPILING)
 
   add_executable(mld_webgpu_webgpu_weights_manager_test ALIAS webgpu_weights_manager_test)
   add_executable(mld_webgpu_converter_test ALIAS converter_test)
+  add_executable(mld_webgpu_gpu_identification_test ALIAS gpu_identification_test)
   add_executable(mld_webgpu_inference_context_test ALIAS inference_context_test)
   add_executable(mld_webgpu_preprocessor_test ALIAS preprocessor_test)
   add_executable(mld_webgpu_spatial_tensor_test ALIAS spatial_tensor_test)
 
   gtest_discover_tests(webgpu_weights_manager_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(converter_test DISCOVERY_TIMEOUT 60)
+  gtest_discover_tests(gpu_identification_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(inference_context_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(preprocessor_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(spatial_tensor_test DISCOVERY_TIMEOUT 60)

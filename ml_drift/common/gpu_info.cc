@@ -682,8 +682,14 @@ bool AMDInfo::IsVega20() const {
   return amd_gpu == AMDGpu::kRadeonProVegaII || amd_gpu == AMDGpu::kRadeonVII;
 }
 
-AppleInfo::AppleInfo(const std::string& gpu_description) {
-  const std::vector<std::pair<std::string, AppleGpu>> kMapping = {
+namespace {
+
+using AppleGpuMapping = std::vector<std::pair<std::string, AppleGpu>>;
+
+// Lower-case descriptions recognized by AppleInfo, paired with the GPU each
+// one identifies.
+const AppleGpuMapping& GetAppleGpuMapping() {
+  static const AppleGpuMapping* const kMapping = new AppleGpuMapping{
       {"apple a7", AppleGpu::kA7},
       {"apple a8", AppleGpu::kA8},
       {"apple a8x", AppleGpu::kA8X},
@@ -726,9 +732,22 @@ AppleInfo::AppleInfo(const std::string& gpu_description) {
       {"apple m5 ultra", AppleGpu::kM5Ultra},
       {"apple m6", AppleGpu::kM6},
   };
+  return *kMapping;
+}
+
+}  // namespace
+
+std::string GetAppleGpuDescription(AppleGpu gpu_type) {
+  for (const auto& [description, gpu] : GetAppleGpuMapping()) {
+    if (gpu == gpu_type) return description;
+  }
+  return "";
+}
+
+AppleInfo::AppleInfo(const std::string& gpu_description) {
   gpu_type = AppleGpu::kUnknown;
   std::string gpu_name = "";
-  for (const auto& v : kMapping) {
+  for (const auto& v : GetAppleGpuMapping()) {
     if (gpu_description.find(v.first) != std::string::npos &&
         v.first.size() > gpu_name.size()) {
       gpu_name = v.first;
