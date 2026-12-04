@@ -20,16 +20,21 @@
 #include <vector>
 
 #include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "ml_drift/common/data_type.h"
+#include "ml_drift/common/kernel_info.h"
 #include "ml_drift/common/kernels/mean_stddev_normalization.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/gpu_operation.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/testing_ref_ops.h"
 #include "ml_drift/common/task/testing_util.h"
+#include "ml_drift/common/task/tuning_type.h"
 #include "ml_drift/common/tensor.h"
+#include "ml_drift/common/types.h"
 #include "ml_drift/common/util.h"
 
 namespace ml_drift {
@@ -297,9 +302,9 @@ absl::Status MeanStddevNormalizationLargeVectorTest(
 absl::Status HWCGroupNormalizationTest(TestExecutionEnvironment& env,
                                        DataType data_type,
                                        TensorStorageType storage,
-                                       int group_size) {
+                                       int group_size, const BHWC& shape) {
   TensorFloat32 src_tensor;
-  src_tensor.shape = BHWC(1, 6, 32, 24);
+  src_tensor.shape = shape;
   src_tensor.data.resize(src_tensor.shape.DimensionsProduct());
   for (int i = 0; i < src_tensor.data.size(); ++i) {
     src_tensor.data[i] = std::sin(i);
@@ -330,6 +335,12 @@ absl::Status HWCGroupNormalizationTest(TestExecutionEnvironment& env,
   HWCGroupNormalization operation =
       HWCGroupNormalization(op_def, env.GetGpuInfo(), src_tensor.shape,
                             kNumGroups, kVarianceBias, gamma, beta);
+  if (shape.w == 1 && shape.h > 1) {
+    // A narrow width must not leave the workgroup at 1x1.
+    const std::vector<int3> work_groups = operation.GetPossibleKernelWorkGroups(
+        TuningType::kFast, env.GetGpuInfo(), KernelInfo{});
+    EXPECT_GT(work_groups[0].y, 1);
+  }
 
   ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
       {src_tensor},

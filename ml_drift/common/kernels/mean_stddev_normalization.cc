@@ -936,13 +936,19 @@ HWCGroupNormalization::HWCGroupNormalization(
   int remaining_size = max_total_size;
   work_group_size_ = int3(1, 1, 1);
   while (remaining_size != 1) {
-    if (work_group_size_.y < work_group_size_.x &&
+    const bool can_grow_x =
+        work_group_size_.x * 2 <= gpu_info.GetMaxWorkGroupSizeForX() &&
+        work_group_size_.x * 2 <= shape.w;
+    const bool can_grow_y =
         work_group_size_.y * 2 <= gpu_info.GetMaxWorkGroupSizeForY() &&
-        work_group_size_.y * 2 <= shape.h) {
+        work_group_size_.y * 2 <= shape.h;
+    // Prefer growing X, but let Y take over once X is limited by a narrow
+    // width (e.g. W == 1), otherwise the workgroup gets stuck at 1x1.
+    if (can_grow_y &&
+        (work_group_size_.y < work_group_size_.x || !can_grow_x)) {
       work_group_size_.y *= 2;
       remaining_size /= 2;
-    } else if (work_group_size_.x * 2 <= gpu_info.GetMaxWorkGroupSizeForX() &&
-               work_group_size_.x * 2 <= shape.w) {
+    } else if (can_grow_x) {
       work_group_size_.x *= 2;
       remaining_size /= 2;
     } else {
