@@ -13,20 +13,18 @@
 # limitations under the License.
 
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test", "objc_library")
-load(
-    "//ml_drift:pytype.default.bzl",
-    "pytype_strict_binary",
-    "pytype_strict_contrib_test",
-    "pytype_strict_library",
-)
+load("//third_party/bazel_rules/rules_python/python:py_binary.bzl", "py_binary")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
+load("//third_party/bazel_rules/rules_python/python:py_test.bzl", "py_test")
 
 package(licenses = ["notice"])
 
 # Extracts weights from a HuggingFace model (safetensors).
 # bazel run //ml_drift/samples/llm:extract_weights_hf -- --model_path=/tmp/model.safetensors --output_dir=/tmp/extracted/
-pytype_strict_binary(
+py_binary(
     name = "extract_weights_hf",
     srcs = ["extract_weights_hf.py"],
+    type_checking = True,
     deps = [
         "@pypi//numpy",
         "@pypi//safetensors",
@@ -34,9 +32,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "extract_weights_hf_lib",
     srcs = ["extract_weights_hf.py"],
+    type_checking = True,
     deps = [
         "@pypi//numpy",
         "@pypi//safetensors",
@@ -44,10 +43,11 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "extract_weights_hf_test",
     size = "small",
     srcs = ["extract_weights_hf_test.py"],
+    type_checking = True,
     deps = [
         ":extract_weights_hf_lib",
         "@pypi//safetensors",
