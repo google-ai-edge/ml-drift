@@ -592,7 +592,11 @@ void InferenceContext::EncodeWithCommandQueue(id<MTLCommandQueue> command_queue,
   int node_index = 0;
   for (int i = 0; i < cb_count; ++i) {
     @autoreleasepool {
-      id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+      // All weight, activation, and external buffers are owned by
+      // InferenceContext / MemoryManager and outlive command buffer execution,
+      // so unretained references avoid per-dispatch ARC retain/release overhead.
+      id<MTLCommandBuffer> command_buffer =
+          [command_queue commandBufferWithUnretainedReferences];
       id<MTLComputeCommandEncoder> encoder =
           [command_buffer computeCommandEncoder];
       int num_tasks = 0;
