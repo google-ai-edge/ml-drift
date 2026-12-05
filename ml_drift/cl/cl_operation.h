@@ -100,6 +100,11 @@ class ClOperation {
                                    CLContext* context);
 
   int3 GetWorkGroupSize() const { return operation_->work_group_size_; }
+  // Returns the max work-group size the driver allows
+  // (CL_KERNEL_WORK_GROUP_SIZE).
+  int GetKernelMaxWorkGroupSize() const {
+    return kernel_.info_.max_work_group_size;
+  }
   void SetWorkGroupSize(const int3& wg_size);
 
   uint64_t GetConstArgsSize() const { return operation_->const_args_size_; }

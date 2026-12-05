@@ -275,6 +275,11 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
       y_size_multiplier = 2;
     }
   }
+  // WG_SIZE_X/Y are baked into the kernel source; keep them within the limit.
+  if (gpu_info.GetMaxWorkGroupTotalSize() > 0) {
+    wg_total_size =
+        std::min(wg_total_size, gpu_info.GetMaxWorkGroupTotalSize());
+  }
   int y_size = 8;
   if (is_quantized) {
     if (params.weights_type == DataType::kInt2) {
@@ -328,6 +333,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     y_size = 1;
   }
   y_size *= y_size_multiplier;
+  y_size = std::min(y_size, wg_total_size);
   int x_size = wg_total_size / y_size;
   if (total_task_size <= 64 && x_size >= 8) {
     if (is_quantized) {
