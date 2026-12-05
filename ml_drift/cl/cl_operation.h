@@ -101,7 +101,7 @@ class ClOperation {
 
   int3 GetWorkGroupSize() const { return operation_->work_group_size_; }
   // Returns the max work-group size the driver allows
-  // (CL_KERNEL_WORK_GROUP_SIZE), or 0 when unknown.
+  // (CL_KERNEL_WORK_GROUP_SIZE).
   int GetKernelMaxWorkGroupSize() const {
     return kernel_.info_.max_work_group_size;
   }

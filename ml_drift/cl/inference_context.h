@@ -171,8 +171,8 @@ class InferenceContext {
   absl::Status SetTensor(const ValueId& tensor_id, Tensor* tensor_ptr);
 
  private:
-  // Fails when a kernel's work group exceeds CL_KERNEL_WORK_GROUP_SIZE of the
-  // compiled kernel: the dispatch would fail with CL_INVALID_WORK_GROUP_SIZE.
+  // Fails when a kernel's work group exceeds its CL_KERNEL_WORK_GROUP_SIZE;
+  // the kKernelWorkGroupLimitPayload payload holds the smallest such limit.
   absl::Status CheckWorkGroupsFitKernels() const;
 
   absl::StatusOr<flatbuffers::Offset<data::InferenceContext>> Encode(

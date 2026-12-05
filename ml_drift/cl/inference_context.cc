@@ -293,8 +293,6 @@ absl::Status InferenceContext::InitFromGpuModel(
 }
 
 absl::Status InferenceContext::CheckWorkGroupsFitKernels() const {
-  // Fails when a work group exceeds its kernel's CL_KERNEL_WORK_GROUP_SIZE;
-  // the payload holds the smallest such limit.
   int over = 0;
   int min_limit = 0;
   std::string first;

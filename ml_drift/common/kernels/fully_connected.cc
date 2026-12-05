@@ -275,9 +275,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
       y_size_multiplier = 2;
     }
   }
-  // The kernel is written for this work group (WG_SIZE_X/Y), so it must not
-  // exceed the device limit (which a caller may also lower, e.g. after
-  // CL_KERNEL_WORK_GROUP_SIZE of a compiled kernel came out smaller).
+  // WG_SIZE_X/Y are baked into the kernel source; keep them within the limit.
   if (gpu_info.GetMaxWorkGroupTotalSize() > 0) {
     wg_total_size =
         std::min(wg_total_size, gpu_info.GetMaxWorkGroupTotalSize());
