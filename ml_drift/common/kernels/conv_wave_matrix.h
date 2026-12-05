@@ -47,6 +47,9 @@ class ConvWaveMatrix : public GPUOperation {
     int wave_size;
     bool load_right_transposed = false;
     bool linearized_wg = false;  // hack for WebGPU
+    // How many K-slices each Y-wave loads per K-step. Normally 1 (each wave
+    // loads one slice).
+    int k_loads_per_wave = 1;
 
     int GetX4SlicesCount() const {
       if (linear_spatial) {
@@ -54,6 +57,11 @@ class ConvWaveMatrix : public GPUOperation {
       } else {
         return work_group_size.z;
       }
+    }
+    // Source slices a work-group loads per K-step: each Y-wave loads
+    // k_loads_per_wave of them.
+    int GetSrcX4SlicesCount() const {
+      return GetX4SlicesCount() * k_loads_per_wave;
     }
   };
   struct ConvParams {

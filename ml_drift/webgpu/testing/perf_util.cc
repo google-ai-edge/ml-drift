@@ -14,6 +14,7 @@
 
 #include "ml_drift/webgpu/testing/perf_util.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iomanip>
 #include <ios>
@@ -57,7 +58,7 @@ wgpu::BackendType GetBackendType() {
 #ifdef __APPLE__
   backend_type = wgpu::BackendType::Metal;
 #elif defined(_WIN32)
-  backend_type = wgpu::BackendType::DX12;
+  backend_type = wgpu::BackendType::D3D12;
 #endif
   return backend_type;
 }
@@ -67,12 +68,16 @@ absl::Status TestConvolutionPerformance(const Convolution2DAttributes& attr,
                                         const BHWC& src_shape,
                                         const OperationDef& op_def,
                                         CalculationsPrecision precision,
-                                        ExecutionEnvironment* env) {
+                                        ExecutionEnvironment* env,
+                                        bool force_conv_generic,
+                                        ConvolutionPerfResult* result) {
   const GpuInfo& gpu_info = env->GetInfo();
   const auto dst_shape = CalculateOutputShape(src_shape, attr);
 
   std::unique_ptr<GPUOperation> conv;
-  if (SupportsConvWaveMatrix(gpu_info, precision, attr)) {
+  const bool use_wave_matrix =
+      !force_conv_generic && SupportsConvWaveMatrix(gpu_info, precision, attr);
+  if (use_wave_matrix) {
     std::cout << "Using ConvWaveMatrix" << std::endl;
     conv = std::make_unique<ConvWaveMatrix>(
         CreateConvWaveMatrix(op_def, precision, dst_shape, attr, gpu_info));
@@ -145,9 +150,11 @@ absl::Status TestConvolutionPerformance(const Convolution2DAttributes& attr,
   webgpu_op.UpdateGpuObjectBindings(env->device());
   ABSL_RETURN_IF_ERROR(webgpu_op.Compile(*env));
 
+  std::vector<double> times_ms;
   for (int i = 0; i < 5; ++i) {
     ABSL_ASSIGN_OR_RETURN(auto duration, webgpu_op.GetOperationTime(*env));
     const auto time_ms = absl::ToDoubleMilliseconds(duration);
+    times_ms.push_back(time_ms);
     const double fps = 1000.0 / time_ms;
     const double gflops_real = fps * flops_count * 1e-9;
     const double gbs_read =
@@ -160,12 +167,18 @@ absl::Status TestConvolutionPerformance(const Convolution2DAttributes& attr,
               << std::endl;
   }
 
+  if (result != nullptr) {
+    std::sort(times_ms.begin(), times_ms.end());
+    result->time_ms = times_ms[times_ms.size() / 2];
+    result->used_wave_matrix = use_wave_matrix;
+  }
   return absl::OkStatus();
 }
 
 absl::Status ConvolutionPerfTest(CalculationsPrecision precision,
                                  const BHWC& src_shape, int dst_channels,
-                                 const HW& kernel_size) {
+                                 const HW& kernel_size, bool force_conv_generic,
+                                 ConvolutionPerfResult* result) {
   ExecutionEnvironment env(GetBackendType());
   ABSL_RETURN_IF_ERROR(env.Initialize());
   const GpuInfo& gpu_info = env.GetInfo();
@@ -197,8 +210,8 @@ absl::Status ConvolutionPerfTest(CalculationsPrecision precision,
   op_def.src_tensors.push_back(src_tensor_desc);
   op_def.dst_tensors.push_back(dst_tensor_desc);
 
-  ABSL_RETURN_IF_ERROR(
-      TestConvolutionPerformance(attr, src_shape, op_def, precision, &env));
+  ABSL_RETURN_IF_ERROR(TestConvolutionPerformance(
+      attr, src_shape, op_def, precision, &env, force_conv_generic, result));
 
   return absl::OkStatus();
 }
