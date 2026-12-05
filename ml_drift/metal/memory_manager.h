@@ -49,7 +49,8 @@ class MemoryManager {
       const Environment& env, const GpuModel& gpu_model,
       const ExternalTensorsInfo& external_tensors,
       std::vector<std::unique_ptr<MetalSpatialTensor>>&
-          external_mutable_tensors);
+          external_mutable_tensors,
+      const absl::flat_hash_map<ValueId, ValueId>* buffer_aliases = nullptr);
   MetalSpatialTensor* GetSpatialTensor(Key key);
   // Can be used only with ids from mutable_tensors in external_tensors
   // Must be called after initialization and before execution
