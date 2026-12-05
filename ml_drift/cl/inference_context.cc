@@ -53,6 +53,7 @@
 #include "ml_drift/cl/serialization_generated.h"
 #include "ml_drift/cl/tensor.h"
 #include "ml_drift/common/data_type.h"
+#include "ml_drift/common/flatbuffer_verifier.h"
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/gpu_model.h"
 #include "ml_drift/common/gpu_model_builder.h"
@@ -302,8 +303,9 @@ absl::Status InferenceContext::RestoreDeserialized(
     const absl::Span<const uint8_t> serialized_model, Environment* env,
     const CreateGpuModelInfo* create_info) {
   gpu_info_ = env->device().GetInfo();
-  flatbuffers::Verifier verifier(serialized_model.data(),
-                                 serialized_model.size());
+  flatbuffers::Verifier verifier(
+      serialized_model.data(), serialized_model.size(),
+      GetFlatbufferVerifierOptions(serialized_model.size()));
   if (!data::VerifyInferenceContextBuffer(verifier)) {
     return absl::DataLossError("Deserialization failed.");
   }
@@ -939,8 +941,9 @@ InferenceContext::Encode(
 absl::Status GetInOutRefs(const absl::Span<const uint8_t> serialized_model,
                           std::vector<int64_t>* in_refs,
                           std::vector<int64_t>* out_refs) {
-  flatbuffers::Verifier verifier(serialized_model.data(),
-                                 serialized_model.size());
+  flatbuffers::Verifier verifier(
+      serialized_model.data(), serialized_model.size(),
+      GetFlatbufferVerifierOptions(serialized_model.size()));
   if (!data::VerifyInferenceContextBuffer(verifier)) {
     return absl::DataLossError("Deserialization failed.");
   }
