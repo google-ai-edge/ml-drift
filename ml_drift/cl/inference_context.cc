@@ -263,9 +263,6 @@ absl::Status InferenceContext::InitFromGpuModel(
   }
   ABSL_RETURN_IF_ERROR(Tune(tuning_type, gpu_info_, env->profiling_queue()));
   if (absl::Status fit = CheckWorkGroupsFitKernels(); !fit.ok()) {
-    // The external tensors allocated temporarily above are freed on return:
-    // leave none of them in the memory manager, which the next partition (and
-    // the caller's rebuild) shares.
     for (auto& external_tensor :
          create_info.external_tensors.mutable_tensors) {
       memory_manager_
@@ -296,12 +293,8 @@ absl::Status InferenceContext::InitFromGpuModel(
 }
 
 absl::Status InferenceContext::CheckWorkGroupsFitKernels() const {
-  // Several ops choose their work group before compiling and write it into
-  // the kernel source (loop strides, local memory sizes), so it cannot be
-  // shrunk at dispatch. The driver can then compile the kernel for fewer work
-  // items than that (Adreno lowers CL_KERNEL_WORK_GROUP_SIZE by register
-  // use), and the first dispatch fails. Report it here, at creation, with the
-  // smallest limit as a payload so the caller can rebuild with a lower cap.
+  // Fails when a work group exceeds its kernel's CL_KERNEL_WORK_GROUP_SIZE;
+  // the payload holds the smallest such limit.
   int over = 0;
   int min_limit = 0;
   std::string first;
@@ -392,8 +385,6 @@ absl::Status InferenceContext::RestoreDeserialized(
         wg_size, &env->context()));
   }
   if (absl::Status fit = CheckWorkGroupsFitKernels(); !fit.ok()) {
-    // As in InitFromGpuModel: no pointer to a temporarily allocated external
-    // tensor may outlive this call in the shared memory manager.
     for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
       memory_manager_
           ->SetExternalTensor(GetKey(external_tensor.first), nullptr)

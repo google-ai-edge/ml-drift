@@ -55,11 +55,6 @@
 namespace ml_drift {
 namespace cl {
 
-// Payload key of the status InferenceContext returns when a kernel's work
-// group is larger than CL_KERNEL_WORK_GROUP_SIZE of the compiled kernel. The
-// value is the smallest such limit among those kernels, in decimal, so a
-// caller can rebuild the GpuModel with
-// GpuInfo::opencl_info.max_work_group_total_size at or below it.
 inline constexpr char kKernelWorkGroupLimitPayload[] =
     "ml_drift/cl/kernel_work_group_limit";
 

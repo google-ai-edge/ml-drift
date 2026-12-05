@@ -100,9 +100,8 @@ class ClOperation {
                                    CLContext* context);
 
   int3 GetWorkGroupSize() const { return operation_->work_group_size_; }
-  // The work-group size the driver allows for the compiled kernel
-  // (CL_KERNEL_WORK_GROUP_SIZE), which can be below the device limit when the
-  // kernel uses many registers. 0 when not known.
+  // Returns the max work-group size the driver allows
+  // (CL_KERNEL_WORK_GROUP_SIZE), or 0 when unknown.
   int GetKernelMaxWorkGroupSize() const {
     return kernel_.info_.max_work_group_size;
   }
