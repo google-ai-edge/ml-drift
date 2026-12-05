@@ -207,12 +207,88 @@ absl::Status InferenceContext::RestoreDeserialized(
   external_tensors.immutable_tensors =
       create_info_ref.external_immutable_tensors;
   external_tensors.mutable_tensors = create_info_ref.external_mutable_tensors;
+
+  // Identify bit-identical kBuffer reshapes that can be zero-copy aliased
+  // without running a standalone Metal compute kernel.
+  absl::flat_hash_map<ValueId, ValueId> buffer_aliases;
+  absl::flat_hash_set<int> elided_node_indices;
+  {
+    absl::flat_hash_set<ValueId> excluded_dst;
+    for (const auto& p : gpu_model.input_ids_and_refs) excluded_dst.insert(p.first);
+    for (const auto& p : gpu_model.output_ids_and_refs) excluded_dst.insert(p.first);
+    for (const auto& p : external_tensors.immutable_tensors) excluded_dst.insert(p.first);
+    for (const auto& p : external_tensors.mutable_tensors) excluded_dst.insert(p.first);
+    for (const auto& p : gpu_model.const_tensors) excluded_dst.insert(p.first);
+
+    absl::flat_hash_map<ValueId, int> write_count;
+    for (const auto& n : gpu_model.nodes) {
+      for (ValueId out_id : n.outputs) write_count[out_id]++;
+    }
+
+    for (int i = 0; i < static_cast<int>(gpu_model.nodes.size()); ++i) {
+      const auto& n = gpu_model.nodes[i];
+      if (n.name != "reshape" || n.inputs.size() != 1 || n.outputs.size() != 1 ||
+          !n.optional_tag.empty()) {
+        continue;
+      }
+      ValueId src_id = n.inputs[0];
+      ValueId dst_id = n.outputs[0];
+      auto alias_it = buffer_aliases.find(src_id);
+      ValueId root_src = alias_it != buffer_aliases.end() ? alias_it->second : src_id;
+      if (excluded_dst.contains(dst_id) ||
+          external_tensors.mutable_tensors.contains(root_src) ||
+          write_count[root_src] > 1 || write_count[dst_id] != 1) {
+        continue;
+      }
+      auto src_td_it = gpu_model.tensors.find(root_src);
+      auto dst_td_it = gpu_model.tensors.find(dst_id);
+      if (src_td_it == gpu_model.tensors.end() || dst_td_it == gpu_model.tensors.end()) {
+        continue;
+      }
+      const auto& src_td = src_td_it->second;
+      const auto& dst_td = dst_td_it->second;
+      if (src_td.GetStorageType() != TensorStorageType::kBuffer ||
+          dst_td.GetStorageType() != TensorStorageType::kBuffer ||
+          src_td.GetDataType() != dst_td.GetDataType() ||
+          src_td.GetPhysicalLayout1D() != dst_td.GetPhysicalLayout1D()) {
+        continue;
+      }
+      const BHWDC s = src_td.GetBHWDCShape();
+      const BHWDC d = dst_td.GetBHWDCShape();
+      if (s.b != 1 || d.b != 1 || s.d != 1 || d.d != 1) {
+        continue;
+      }
+      const bool same_c_hw = (s.c == d.c && s.h * s.w == d.h * d.w);
+      const bool linear_c4 =
+          (src_td.GetPhysicalLayout1D() == TensorDescriptor::PhysicalLayout1D::kDHWBCC4 &&
+           s.c % 4 == 0 && d.c % 4 == 0 &&
+           s.DimensionsProduct() == d.DimensionsProduct());
+      if (!same_c_hw && !linear_c4) {
+        continue;
+      }
+      buffer_aliases[dst_id] = root_src;
+      elided_node_indices.insert(i);
+    }
+  }
+
   std::vector<std::unique_ptr<MetalSpatialTensor>> external_mutable_tensors_allocated_temporarily;
   ABSL_ASSIGN_OR_RETURN(
       model_id_, memory_manager_.AllocateMemory(environment, gpu_model, external_tensors,
-                                                external_mutable_tensors_allocated_temporarily));
+                                                external_mutable_tensors_allocated_temporarily,
+                                                &buffer_aliases));
 
   ABSL_RETURN_IF_ERROR(DecodeTasks(&environment, decoded_fb));
+
+  if (!elided_node_indices.empty()) {
+    std::vector<MetalNode> compact_nodes;
+    compact_nodes.reserve(nodes_.size() - elided_node_indices.size());
+    for (int i = 0; i < static_cast<int>(nodes_.size()); ++i) {
+      if (!elided_node_indices.contains(i)) {
+        compact_nodes.push_back(std::move(nodes_[i]));
+      }
+    }
+    nodes_ = std::move(compact_nodes);
+  }
 
   GetMutableNodes(create_info_ref.external_mutable_tensors);
 
