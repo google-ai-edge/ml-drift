@@ -13,7 +13,7 @@
 # limitations under the License.
 
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test", "objc_library")
-load("//third_party/bazel_rules/rules_python/python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 
 package(licenses = ["notice"])
 
@@ -22,7 +22,6 @@ package(licenses = ["notice"])
 py_binary(
     name = "extract_weights",
     srcs = ["extract_weights.py"],
-    type_checking = True,
     deps = [
         "@pypi//numpy",
         "@pypi//safetensors",
