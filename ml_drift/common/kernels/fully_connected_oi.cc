@@ -311,8 +311,9 @@ std::string GetFullyConnectedOIO4KernelCode(
                                       conv_params.weights_type);
   } else if (fc::IsScalarQuantized(conv_params.weights_type,
                                    conv_params.scale_zp_shape)) {
-    c += fc::ReadScaleZeroPointScalar(conv_params.has_zero_point,
-                                      conv_params.weights_type);
+    c += fc::ReadScaleZeroPointScalar(
+        conv_params.has_zero_point, conv_params.weights_type,
+        conv_params.has_scalar_scale, conv_params.has_scalar_zero_point);
   }
   const bool late_weights_scaling =
       fc::IsQuantized(conv_params.weights_type) && block_spatial == 1;
@@ -635,6 +636,10 @@ FullyConnectedOI CreateFullyConnectedOI(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.src_n = GetSrcN(weights);
   conv_params.runtime_check = runtime_check;
   conv_params.batched_weights = weights.shape.h != 1;
@@ -686,6 +691,10 @@ FullyConnectedOI CreateFullyConnectedOIWeightsBatchIds(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.src_n = GetSrcN(weights);
   conv_params.block_size =
       fc::GetBlockSize(dst_shape_ptr, conv_params.batched_weights);
@@ -715,6 +724,10 @@ FullyConnectedOI CreateFullyConnectedOIInt4Sparse2x4(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.sparse_2x4 = true;
   conv_params.src_n = 2;
 

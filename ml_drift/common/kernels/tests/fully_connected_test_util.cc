@@ -101,6 +101,118 @@ absl::Status FullyConnectedInt8Test(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status FullyConnectedInt8SingleScaleTensorTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage, int dst_channels, bool with_zero_point,
+    bool use_scalar_scale, bool use_scalar_zero_point) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, 4);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  const std::vector<int8_t> all_weights = {
+      2, 4, 6,  8,   // output 0
+      10, 12, -14, 16,  // output 1
+      4, 2, 0,  -2,  // output 2
+      6, 6, 6,  6,   // output 3
+      -2, 4, -6, 8,  // output 4
+  };
+  const std::vector<float> all_biases = {0.5f, -0.5f, 1.0f, 0.0f, 0.25f};
+  const float scale_val = 0.5f;
+  const float zp_val = with_zero_point ? 2.0f : 0.0f;
+
+  Tensor<OHWI, DataType::kInt8> weights_i8;
+  weights_i8.shape = OHWI(dst_channels, 1, 1, 4);
+  weights_i8.data.assign(all_weights.begin(),
+                         all_weights.begin() + dst_channels * 4);
+
+  Tensor<Linear, DataType::kFloat32> biases;
+  biases.shape = Linear(dst_channels);
+  biases.data.assign(all_biases.begin(), all_biases.begin() + dst_channels);
+
+  Tensor<OHWI, DataType::kFloat32> scale;
+  scale.shape = OHWI(1, 1, 1, 1);
+  scale.data = {scale_val};
+
+  Tensor<OHWI, DataType::kFloat32> zero_point;
+  zero_point.shape = OHWI(1, 1, 1, 1);
+  zero_point.data = {zp_val};
+
+  OperationDef op_def;
+  const DataType data_type = DeduceDataTypeFromPrecision(precision);
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+
+  DataType type = op_def.src_tensors[0].GetDataType();
+  TensorDescriptor bias_td =
+      CreateConstantLinearTensorDescriptor(env.GetGpuInfo(), type, biases);
+  TensorDescriptor scale_desc =
+      ScaleOrZeroPointToTensorDesc(env.GetGpuInfo(), scale, type);
+  TensorDescriptor zp_desc =
+      ScaleOrZeroPointToTensorDesc(env.GetGpuInfo(), zero_point, type);
+
+  WeightsDescription weights_desc =
+      GetFullyConnectedInt8WeightsDesc(env.GetGpuInfo(), weights_i8.shape);
+  TensorDescriptor weights_i8_td =
+      GetTensorDescriptorForWeightsLayout(weights_i8, weights_desc);
+
+  ExternalWeights external_weights;
+  external_weights.desc = weights_desc;
+  external_weights.shape = weights_i8.shape;
+  external_weights.scale_zp_shape = scale.shape;
+  if (use_scalar_scale) {
+    external_weights.scalar_scale = scale_val;
+  } else {
+    external_weights.scale = &scale_desc;
+  }
+  if (with_zero_point) {
+    if (use_scalar_zero_point) {
+      external_weights.scalar_zero_point = zp_val;
+    } else {
+      external_weights.zero_point = &zp_desc;
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(auto operation,
+                        CreateFullyConnectedExternalWeights(
+                            env.GetGpuInfo(), precision, op_def.src_tensors[0],
+                            op_def.dst_tensors[0], external_weights, &bias_td,
+                            /*dst_shape_ptr=*/nullptr));
+
+  TensorDescriptor src_td = op_def.src_tensors[0];
+  src_td.UploadData(src_tensor);
+  TensorDescriptor dst_td = op_def.dst_tensors[0];
+  dst_td.SetBHWCShape(BHWC(1, 1, 1, dst_channels));
+  std::vector<TensorDescriptor*> src_tds = {&src_td, &weights_i8_td};
+  if (!use_scalar_scale) {
+    src_tds.push_back(&scale_desc);
+  }
+  if (with_zero_point && !use_scalar_zero_point) {
+    src_tds.push_back(&zp_desc);
+  }
+  src_tds.push_back(&bias_td);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tds, {&dst_td},
+      std::make_unique<FullyConnected>(std::move(operation))));
+
+  TensorFloat32 dst_tensor;
+  dst_td.DownloadData(&dst_tensor);
+
+  std::vector<float> expected(dst_channels, 0.0f);
+  for (int o = 0; o < dst_channels; ++o) {
+    float acc = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      acc += src_tensor.data[i] *
+             (static_cast<float>(weights_i8.data[o * 4 + i]) - zp_val) *
+             scale_val;
+    }
+    expected[o] = acc + biases.data[o];
+  }
+
+  const float eps = precision == CalculationsPrecision::kF32 ? 1e-6f : 1e-2f;
+  EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), expected));
+
+  return absl::OkStatus();
+}
+
 absl::Status FullyConnectedInt8BlockwiseAttributesTest(
     TestExecutionEnvironment& env, CalculationsPrecision precision,
     TensorStorageType storage) {

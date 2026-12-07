@@ -38,7 +38,9 @@ std::string ReadScaleZeroPointLinear(const std::string& o_slice,
                                      bool has_zero_point,
                                      DataType weights_type);
 std::string ReadScaleZeroPointScalar(bool has_zero_point,
-                                     DataType weights_type);
+                                     DataType weights_type,
+                                     bool has_scalar_scale = true,
+                                     bool has_scalar_zero_point = true);
 
 std::string WeightsScaleAddBias(const std::string& w_scale,
                                 const std::string& w_bias, bool isI4O4,

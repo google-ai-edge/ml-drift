@@ -28,6 +28,9 @@ absl::Status FullyConnectedOITest(TestExecutionEnvironment& env,
 absl::Status FullyConnectedOIWi8(TestExecutionEnvironment& env,
                                  CalculationsPrecision precision,
                                  TensorStorageType storage, bool isI4O4);
+absl::Status FullyConnectedOISingleScaleTensorTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage, int dst_channels, bool with_zero_point);
 absl::Status FullyConnectedOIWi4(TestExecutionEnvironment& env,
                                  CalculationsPrecision precision,
                                  TensorStorageType storage);

@@ -54,6 +54,8 @@ class FullyConnected : public GPUOperation {
     bool batched_weights = false;
     bool has_bias = true;
     bool has_zero_point = true;  // applicable with int8/4/2 weights
+    bool has_scalar_scale = true;
+    bool has_scalar_zero_point = true;
     bool sparse_2x4 = false;
     int runtime_batch_ids = 0;
     ConvRuntimeCheckDesc runtime_check;

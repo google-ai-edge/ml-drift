@@ -56,6 +56,26 @@ TEST_P(FullyConnectedOIFloatTest, FullyConnectedOII4O4Wi8) {
       FullyConnectedOIWi8(*exec_env, precision(), storage(), /*isI4O4=*/true));
 }
 
+TEST_P(FullyConnectedOIFloatTest, FullyConnectedOISingleScaleTensorTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedOISingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/1,
+      /*with_zero_point=*/false));
+  ABSL_ASSERT_OK(FullyConnectedOISingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/1,
+      /*with_zero_point=*/true));
+  ABSL_ASSERT_OK(FullyConnectedOISingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/false));
+  ABSL_ASSERT_OK(FullyConnectedOISingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/true));
+}
+
 TEST_P(FullyConnectedOIFloatTest, FullyConnectedOIO4I4Wi8) {
   const DataType data_type = DeduceDataTypeFromPrecision(precision());
   if (!exec_env->IsStorageSupported(storage(), data_type)) {

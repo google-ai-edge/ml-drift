@@ -345,7 +345,8 @@ std::string GenerateWeightsConversionInit(
     // scalar quantization
     c += fc::ReadScaleZeroPointScalar(
         conv_params.has_zero_point,
-        fc::GetDataTypeForWeights(conv_params.weights_desc.type));
+        fc::GetDataTypeForWeights(conv_params.weights_desc.type),
+        conv_params.has_scalar_scale, conv_params.has_scalar_zero_point);
   }
   if (i4o4_blocks < kernel_params.wave_size) {
     c += "  if (spatial_id < " + std::to_string(i4o4_blocks) + ") {\n";
@@ -1444,7 +1445,12 @@ ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
   ConvWaveMatrix::ConvParams params;
   params.weights_desc = weights.desc;
   params.scale_zp_shape = weights.scale_zp_shape;
-  params.has_zero_point = weights.zero_point != nullptr;
+  params.has_zero_point =
+      weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   params.src_group_slices =
       DivideRoundUp(weights.shape.i, 4) / weights.scale_zp_shape.i;
   params.different_weights_for_height = different_weights_for_height;

@@ -47,6 +47,44 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedInt8Test) {
   ABSL_ASSERT_OK(FullyConnectedInt8Test(*exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt8SingleScaleTensorSingleChannelTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/1,
+      /*with_zero_point=*/false));
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/1,
+      /*with_zero_point=*/true));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt8SingleScaleTensorPerTensorTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/false));
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/true));
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/true, /*use_scalar_scale=*/false,
+      /*use_scalar_zero_point=*/true));
+  ABSL_ASSERT_OK(FullyConnectedInt8SingleScaleTensorTest(
+      *exec_env, precision(), storage(), /*dst_channels=*/5,
+      /*with_zero_point=*/true, /*use_scalar_scale=*/true,
+      /*use_scalar_zero_point=*/false));
+}
+
 TEST_P(FullyConnectedFloatTest, FullyConnectedInt8BlockwiseAttributesTest) {
   const DataType data_type = DeduceDataTypeFromPrecision(precision());
   if (!exec_env->IsStorageSupported(storage(), data_type)) {
