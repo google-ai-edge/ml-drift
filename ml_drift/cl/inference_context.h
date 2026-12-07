@@ -172,7 +172,8 @@ class InferenceContext {
 
  private:
   // Fails when a kernel's work group exceeds its CL_KERNEL_WORK_GROUP_SIZE;
-  // the kKernelWorkGroupLimitPayload payload holds the smallest such limit.
+  // kKernelWorkGroupLimitPayload holds the smallest such limit, and
+  // "<kKernelWorkGroupLimitPayload>/<node name>" the smallest for that name.
   absl::Status CheckWorkGroupsFitKernels() const;
 
   absl::StatusOr<flatbuffers::Offset<data::InferenceContext>> Encode(

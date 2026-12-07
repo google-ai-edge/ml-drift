@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -296,10 +297,11 @@ absl::Status InferenceContext::CheckWorkGroupsFitKernels() const {
   int over = 0;
   int min_limit = 0;
   std::string first;
+  std::map<std::string, int> node_limits;
   for (const auto& node : nodes_) {
     const int3 wg = node.cl_operation.GetWorkGroupSize();
     const int limit = node.cl_operation.GetKernelMaxWorkGroupSize();
-    const int total = wg.x * wg.y * wg.z;
+    const int64_t total = int64_t{wg.x} * wg.y * wg.z;
     if (limit <= 0 || total <= limit) continue;
     if (over == 0) {
       first = absl::StrCat("'", node.name, "' uses a work group of {", wg.x,
@@ -308,15 +310,23 @@ absl::Status InferenceContext::CheckWorkGroupsFitKernels() const {
     }
     ++over;
     min_limit = min_limit == 0 ? limit : std::min(min_limit, limit);
+    auto [it, inserted] = node_limits.emplace(node.name, limit);
+    if (!inserted) it->second = std::min(it->second, limit);
   }
   if (over == 0) return absl::OkStatus();
   absl::Status status = absl::FailedPreconditionError(absl::StrCat(
       "OpenCL work group larger than the driver allows for the compiled "
       "kernel: ",
       first,
-      over > 1 ? absl::StrCat(" (", over, " kernels in all)") : ""));
+      over > 1 ? absl::StrCat(" (", over, " kernels in all, smallest limit ",
+                              min_limit, ")")
+               : ""));
   status.SetPayload(kKernelWorkGroupLimitPayload,
                     absl::Cord(absl::StrCat(min_limit)));
+  for (const auto& [name, limit] : node_limits) {
+    status.SetPayload(absl::StrCat(kKernelWorkGroupLimitPayload, "/", name),
+                      absl::Cord(absl::StrCat(limit)));
+  }
   return status;
 }
 

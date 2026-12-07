@@ -157,6 +157,14 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
                                           params.batched_weights);
   }
   const int total_task_size = dst_slices * groups_count;
+  // WG_SIZE_X/Y are baked into the kernel source; keep them within the device
+  // limit, as a power of two for the reduction over WG_SIZE_Y.
+  const int max_wg_total_size = gpu_info.GetMaxWorkGroupTotalSize();
+  int wg_size_limit = 1;
+  while (wg_size_limit <= max_wg_total_size / 2) wg_size_limit *= 2;
+  const auto fit = [max_wg_total_size, wg_size_limit](int size) {
+    return max_wg_total_size > 0 ? std::min(size, wg_size_limit) : size;
+  };
   if (gpu_info.IsApple() && gpu_info.IsApiMetal()) {
     const int cu_count = gpu_info.GetComputeUnitsCount();
     double task_size_per_cu = static_cast<double>(total_task_size) / cu_count;
@@ -186,7 +194,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     if (dst_slices >= 1024 * 16) {
       y_size = 1;
     }
-    int wg_total_size = cu_count >= 16 ? 256 : 128;
+    int wg_total_size = fit(cu_count >= 16 ? 256 : 128);
     y_size = std::min(y_size, wg_total_size);
     x_size = wg_total_size / y_size;
     return RebalanceWorkGroupSize(x_size, y_size, wg_total_size, max_y_size,
@@ -216,7 +224,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     } else {
       y_size = 2;
     }
-    int wg_total_size = cu_count >= 64 ? 256 : 128;
+    int wg_total_size = fit(cu_count >= 64 ? 256 : 128);
     y_size = std::min(y_size, wg_total_size);
     x_size = wg_total_size / y_size;
     return RebalanceWorkGroupSize(x_size, y_size, wg_total_size, max_y_size,
@@ -275,11 +283,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
       y_size_multiplier = 2;
     }
   }
-  // WG_SIZE_X/Y are baked into the kernel source; keep them within the limit.
-  if (gpu_info.GetMaxWorkGroupTotalSize() > 0) {
-    wg_total_size =
-        std::min(wg_total_size, gpu_info.GetMaxWorkGroupTotalSize());
-  }
+  wg_total_size = fit(wg_total_size);
   int y_size = 8;
   if (is_quantized) {
     if (params.weights_type == DataType::kInt2) {
@@ -346,7 +350,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
   }
   if (total_task_size <= 64 && gpu_info.IsApple()) {
     x_size = 1;
-    y_size = 64;
+    y_size = std::min(64, wg_total_size);
   }
   return RebalanceWorkGroupSize(x_size, y_size, wg_total_size, max_y_size,
                                 dst_slices, total_task_size,
