@@ -500,5 +500,25 @@ TEST(GpuInfoTest, SupportsAppleWaveMatrix16x16x16) {
   EXPECT_FALSE(non_apple.SupportsAppleWaveMatrix16x16x16());
 }
 
+TEST(GpuInfoTest, AmdIsXclipse) {
+  GpuInfo xclipse530;
+  GetGpuInfoFromDeviceDescription("Samsung Xclipse 530", GpuApi::kOpenCl,
+                                  &xclipse530);
+  EXPECT_TRUE(xclipse530.IsAMD());
+  EXPECT_TRUE(xclipse530.amd_info.IsXclipse());
+
+  GpuInfo xclipse940;
+  GetGpuInfoFromDeviceDescription("Samsung Xclipse 940", GpuApi::kOpenCl,
+                                  &xclipse940);
+  EXPECT_TRUE(xclipse940.IsAMD());
+  EXPECT_TRUE(xclipse940.amd_info.IsXclipse());
+
+  GpuInfo radeon;
+  GetGpuInfoFromDeviceDescription("AMD Radeon RX 5700", GpuApi::kOpenCl,
+                                  &radeon);
+  EXPECT_TRUE(radeon.IsAMD());
+  EXPECT_FALSE(radeon.amd_info.IsXclipse());
+}
+
 }  // namespace
 }  // namespace ml_drift

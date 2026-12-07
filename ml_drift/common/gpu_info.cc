@@ -588,6 +588,7 @@ AMDGpu GetAMDGpu(const std::string& gpu_description) {
       {"radeon rx 5700", AMDGpu::kRadeonRX5700},
       {"radeon pro 5700", AMDGpu::kRadeonPro5700},
       {"radeon pro w5700", AMDGpu::kRadeonProW5700},
+      {"xclipse", AMDGpu::kXclipse},
   };
   for (const auto& v : kMapping) {
     if (gpu_description.find(v.first) != std::string::npos) {
@@ -681,6 +682,8 @@ bool AMDInfo::IsNavi10() const {
 bool AMDInfo::IsVega20() const {
   return amd_gpu == AMDGpu::kRadeonProVegaII || amd_gpu == AMDGpu::kRadeonVII;
 }
+
+bool AMDInfo::IsXclipse() const { return amd_gpu == AMDGpu::kXclipse; }
 
 namespace {
 

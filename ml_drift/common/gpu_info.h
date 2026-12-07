@@ -182,8 +182,8 @@ struct AdrenoInfo {
   }
 };
 
-// This has a small selection of AMD GPUs needed for the IsNavi10() and
-// IsVega20() checks in AMDInfo.
+// This has a small selection of AMD GPUs needed for the IsNavi10(),
+// IsVega20(), and IsXclipse() checks in AMDInfo.
 enum class AMDGpu {
   kUnknown,
   kRadeonProVegaII,
@@ -192,6 +192,7 @@ enum class AMDGpu {
   kRadeonRX5700,
   kRadeonPro5700,
   kRadeonProW5700,
+  kXclipse,
 };
 
 enum class AMDArchitecture {
@@ -222,6 +223,7 @@ struct AMDInfo {
   bool IsArchitectureOrNewer(AMDArchitecture arch) const;
   bool IsNavi10() const;
   bool IsVega20() const;
+  bool IsXclipse() const;
 };
 
 enum class AppleGpu {
