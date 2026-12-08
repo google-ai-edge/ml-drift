@@ -119,6 +119,33 @@ cc_library(
 )
 
 cc_library(
+    name = "conv_softmax_conv_nax",
+    srcs = ["conv_softmax_conv_nax.cc"],
+    hdrs = ["conv_softmax_conv_nax.h"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:kernel_info",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common:types",
+        "//ml_drift/common:util",
+        "//ml_drift/common/task:buffer_desc",
+        "//ml_drift/common/task:gpu_object_desc",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:tuning_type",
+        "//ml_drift/common/task:weights_conversion",
+        "//ml_drift/common/task:weights_layout",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
     name = "dw3x3_conv8to8_dw3x3_conv8to8_add_conv8to8",
     srcs = ["dw3x3_conv8to8_dw3x3_conv8to8_add_conv8to8.cc"],
     hdrs = ["dw3x3_conv8to8_dw3x3_conv8to8_add_conv8to8.h"],
