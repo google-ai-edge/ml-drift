@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,9 +32,13 @@
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/flops_util.h"
+#include "ml_drift/common/gpu_model.h"
+#include "ml_drift/common/gpu_model_builder.h"
 #include "ml_drift/common/kernels/conv_apple_mpp.h"
 #include "ml_drift/common/kernels/conv_generic.h"
 #include "ml_drift/common/kernels/conv_wave_matrix.h"
@@ -47,10 +52,17 @@
 #include "ml_drift/common/kernels/special/conv_softmax_conv.h"
 #include "ml_drift/common/kernels/special/conv_softmax_conv_nax.h"
 #include "ml_drift/common/kernels/winograd.h"
+#include "ml_drift/common/task/profiling_info.h"
+#include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/testing_ref_ops.h"
 #include "ml_drift/common/task/testing_util.h"
+#include "ml_drift/common/task/weights_conversion.h"
+#include "ml_drift/common/task/weights_layout.h"
+#include "ml_drift/common/tensor.h"
+#include "ml_drift/common/util.h"
 #include "ml_drift/metal/compute_task.h"
 #include "ml_drift/metal/environment.h"
+#include "ml_drift/metal/inference_context.h"
 #include "ml_drift/metal/metal_spatial_tensor.h"
 
 namespace ml_drift {
@@ -997,6 +1009,231 @@ absl::Status ConvSoftmaxConvPerfTest(const BHWC& src_shape, int interm_channels,
   const BHWC dst_shape(src_shape.b, src_shape.h, src_shape.w, resolved_dst_ch);
   ABSL_RETURN_IF_ERROR(
       TestConvSoftmaxConvPerformance(dst_shape, src_shape.c, interm_channels, op_def, precision));
+
+  return absl::OkStatus();
+}
+
+absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(const BHWC& src_shape,
+                                                       int interm_ch,
+                                                       bool use_multiple_weights) {
+  const auto precision = CalculationsPrecision::kF16;
+  const DataType data_type = DeduceDataTypeFromPrecision(precision);
+  const auto storage_type = TensorStorageType::kBuffer;
+
+  const auto dst_shape = src_shape;
+  const int dst_ch = dst_shape.c;
+  const OHWI b_shape(interm_ch, src_shape.h, 1, src_shape.c);
+  const OHWI c_shape(dst_ch, src_shape.h, 1, interm_ch);
+
+  const std::optional<int> interm_end_ch = std::nullopt;
+  const int effective_interm_ch = interm_end_ch.value_or(interm_ch);
+
+  Environment env;
+  const GpuInfo& gpu_info = env.GetInfo();
+
+  std::cout << "Src size(HWC) - " << src_shape.h << "x" << src_shape.w << "x" << src_shape.c
+            << std::endl;
+  std::cout << "Dst size(HWC) - " << dst_shape.h << "x" << dst_shape.w << "x" << dst_shape.c
+            << std::endl;
+  std::cout << "Interm size(HWC) - " << src_shape.h << "x" << src_shape.w << "x" << interm_ch
+            << std::endl;
+
+  const int element_size = precision == CalculationsPrecision::kF32 ? 4 : 2;
+  const int64_t conv0_flops = static_cast<int64_t>(src_shape.h) * src_shape.w *
+                              effective_interm_ch * src_shape.c * 2;
+  const int64_t conv1_flops = static_cast<int64_t>(src_shape.h) * src_shape.w * dst_ch *
+                              effective_interm_ch * 2;
+  const int64_t flops_count = conv0_flops + conv1_flops;
+
+  const int64_t dst_elements_alignedx4 =
+      static_cast<int64_t>(dst_shape.w) * dst_shape.h * AlignByN(dst_shape.c, 4);
+  const int64_t src_elements_alignedx4 =
+      static_cast<int64_t>(src_shape.w) * src_shape.h * AlignByN(src_shape.c, 4);
+  const uint64_t dst_bytes = dst_elements_alignedx4 * element_size;
+  const uint64_t src_bytes = src_elements_alignedx4 * element_size;
+  const uint64_t weight_bytes =
+      (static_cast<uint64_t>(effective_interm_ch) * src_shape.h * src_shape.c +
+       static_cast<uint64_t>(dst_ch) * src_shape.h * effective_interm_ch) *
+      element_size;
+
+  std::cout << "Weight size: " << weight_bytes * 1e-6 << " MB" << std::endl;
+
+  GpuModelBuilder builder(gpu_info, {.storage = storage_type});
+  CreateGpuModelInfo create_info = {.precision = precision, .storage_type = storage_type};
+  const auto a_tensor = builder.AddTensor(src_shape, data_type);
+
+  auto add_external_weights = [&](const OHWI& shape, WeightsLayout layout,
+                                  TensorDescriptor* gpu_desc) {
+    const WeightsDescription desc = {
+        .type = data_type, .layout = layout, .output_group_size = DivideRoundUp(shape.o, 4)};
+    *gpu_desc = GetTensorDescriptorsForWeightsLayout(shape, desc)[0];
+    UploadRandomTensorData(gpu_desc->GetBHWCShape(), gpu_desc);
+    const auto handle = builder.AddTensor(*gpu_desc);
+    create_info.external_mutable_tensors[handle.id] = handle.tensor_desc;
+    return CreateExternalWeights(handle, desc, shape);
+  };
+  TensorDescriptor b_gpu_desc, c_gpu_desc;
+  const GpuModelBuilder::Weights b_weights =
+      add_external_weights(b_shape, WeightsLayout::kOSpatialIOGroupO4I4, &b_gpu_desc);
+  const GpuModelBuilder::Weights c_weights =
+      add_external_weights(c_shape, WeightsLayout::kOSpatialIOGroupI4O4, &c_gpu_desc);
+
+  BatchedMatMulSoftmaxBatchedMatMulOptions options;
+  if (interm_end_ch.has_value()) {
+    TensorInt32 params;
+    params.shape = BHWC(1, 1, 1, 1);
+    params.data = {*interm_end_ch};
+    TensorDescriptor params_desc(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+    params_desc.UploadData(params);
+    options.runtime_check_tensor = builder.AddConstantTensor(std::move(params_desc));
+    options.interm_end_ch_index = 0;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      const auto dst_tensor,
+      builder.BatchedMatMulSoftmaxBatchedMatMul(a_tensor, b_weights, c_weights, options));
+
+  GpuModel gpu_model;
+  ABSL_RETURN_IF_ERROR(builder.GetGpuModel({a_tensor.id}, {dst_tensor.id}, &gpu_model));
+
+  InferenceContext inference_context;
+  MetalSpatialTensor b_tensor, c_tensor;
+  ABSL_RETURN_IF_ERROR(inference_context.InitFromGpuModel(create_info, &gpu_model, &env));
+  ABSL_RETURN_IF_ERROR(CreateTensor(env.device(), b_gpu_desc, &b_tensor));
+  ABSL_RETURN_IF_ERROR(CreateTensor(env.device(), c_gpu_desc, &c_tensor));
+  ABSL_RETURN_IF_ERROR(inference_context.SetTensor(b_weights.weights.id, &b_tensor));
+  ABSL_RETURN_IF_ERROR(inference_context.SetTensor(c_weights.weights.id, &c_tensor));
+
+  TensorFloat32 src_cpu;
+  src_cpu.shape = src_shape;
+  src_cpu.data.resize(src_shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(src_cpu.data));
+  ABSL_RETURN_IF_ERROR(inference_context.SetInputTensor(a_tensor.id, src_cpu));
+
+  ProfilingInfo profiling_info;
+  inference_context.Profile(env.device(), &profiling_info);
+  std::cout << profiling_info.GetDetailedReport() << std::endl;
+
+  const uint64_t bytes_read = src_bytes + weight_bytes;
+
+  id<MTLCommandQueue> command_queue = [env.device() newCommandQueue];
+  auto benchmark_model = [&](int num_inferences, double* avg_time_ms) -> absl::Status {
+    @autoreleasepool {
+      id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+      id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+      for (int j = 0; j < num_inferences; ++j) {
+        inference_context.EncodeWithEncoder(encoder);
+      }
+      [encoder endEncoding];
+      auto start = absl::Now();
+      [command_buffer commit];
+      [command_buffer waitUntilCompleted];
+      auto end = absl::Now();
+      if (command_buffer.status == MTLCommandBufferStatusError) {
+        std::string err_msg = "Metal command buffer execution failed";
+        if (command_buffer.error != nil) {
+          err_msg += ": ";
+          err_msg += [[command_buffer.error localizedDescription] UTF8String];
+        }
+        return absl::InternalError(err_msg);
+      }
+      *avg_time_ms =
+          static_cast<double>((end - start) / absl::Nanoseconds(1)) / num_inferences * 1e-6;
+      return absl::OkStatus();
+    }
+  };
+
+  double warmup_time_ms = 0.0;
+  ABSL_RETURN_IF_ERROR(benchmark_model(4, &warmup_time_ms));
+  const int inferences_per_run =
+      std::clamp(static_cast<int>(100.0 / std::max(warmup_time_ms, 1e-3)), 4, 5000);
+  ABSL_RETURN_IF_ERROR(benchmark_model(inferences_per_run, &warmup_time_ms));
+
+  const int single_weight_runs = use_multiple_weights ? 2 : 10;
+  for (int i = 0; i < single_weight_runs; ++i) {
+    double time_ms = 0.0;
+    ABSL_RETURN_IF_ERROR(benchmark_model(inferences_per_run, &time_ms));
+    const double fps = 1000.0 / time_ms;
+    const double gflops_real = fps * flops_count * 1e-9;
+    const double gbs_read = fps * bytes_read * 1e-9;
+    const double gbs_write = fps * dst_bytes * 1e-9;
+    std::cout << std::fixed << std::setprecision(4) << " Time - " << time_ms << "(ms), GFlops - "
+              << gflops_real << ", Bandwidth - " << gbs_read + gbs_write << "(GB/s), Read - "
+              << gbs_read << "(GB/s), Write - " << gbs_write << "(GB/s)" << std::endl;
+  }
+  b_tensor.Release();
+  c_tensor.Release();
+
+  // For testing weights reading from global memory. Often tensors can be cached
+  // into some cache levels. This can lead to better bandwidth in test above
+  // than theoretical or when reading from global memory. With this test we want
+  // to test the weights reading from global memory.
+  if (use_multiple_weights) {
+    constexpr uint64_t kMinTotalWeightsBytes = 128ull * 1024 * 1024;
+    const int kMultiplier =
+        weight_bytes > 0
+            ? std::max(1, static_cast<int>((kMinTotalWeightsBytes + weight_bytes - 1) /
+                                           weight_bytes))
+            : 1;
+    std::vector<MetalSpatialTensor> b_tensors_multiple(kMultiplier);
+    std::vector<MetalSpatialTensor> c_tensors_multiple(kMultiplier);
+    for (int k = 0; k < kMultiplier; ++k) {
+      ABSL_RETURN_IF_ERROR(CreateTensor(env.device(), b_gpu_desc, &b_tensors_multiple[k]));
+      ABSL_RETURN_IF_ERROR(CreateTensor(env.device(), c_gpu_desc, &c_tensors_multiple[k]));
+    }
+    std::cout << "Weight total size: " << weight_bytes * kMultiplier * 1e-6 << " MB" << std::endl;
+    auto run_multi = [&](int num_inferences, double* avg_time_ms) -> absl::Status {
+      @autoreleasepool {
+        id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+        for (int j = 0; j < num_inferences; ++j) {
+          int w_id = j % kMultiplier;
+          ABSL_RETURN_IF_ERROR(
+              inference_context.SetTensor(b_weights.weights.id, &b_tensors_multiple[w_id]));
+          ABSL_RETURN_IF_ERROR(
+              inference_context.SetTensor(c_weights.weights.id, &c_tensors_multiple[w_id]));
+          inference_context.EncodeWithEncoder(encoder);
+        }
+        [encoder endEncoding];
+        auto start = absl::Now();
+        [command_buffer commit];
+        [command_buffer waitUntilCompleted];
+        auto end = absl::Now();
+        if (command_buffer.status == MTLCommandBufferStatusError) {
+          std::string err_msg = "Metal command buffer execution failed";
+          if (command_buffer.error != nil) {
+            err_msg += ": ";
+            err_msg += [[command_buffer.error localizedDescription] UTF8String];
+          }
+          return absl::InternalError(err_msg);
+        }
+        *avg_time_ms =
+            static_cast<double>((end - start) / absl::Nanoseconds(1)) / num_inferences * 1e-6;
+        return absl::OkStatus();
+      }
+    };
+
+    double multi_warmup_time_ms = 0.0;
+    ABSL_RETURN_IF_ERROR(run_multi(kMultiplier, &multi_warmup_time_ms));
+    ABSL_RETURN_IF_ERROR(run_multi(kMultiplier, &multi_warmup_time_ms));
+    int inferences = static_cast<int>(100.0 / std::max(multi_warmup_time_ms, 1e-3));
+    inferences =
+        std::clamp(inferences, kMultiplier, std::max(kMultiplier, AlignByN(4096, kMultiplier)));
+    inferences = AlignByN(inferences, kMultiplier);
+
+    for (int i = 0; i < 6; ++i) {
+      double time_ms = 0.0;
+      ABSL_RETURN_IF_ERROR(run_multi(inferences, &time_ms));
+      const double fps = 1000.0 / time_ms;
+      const double gflops_real = fps * flops_count * 1e-9;
+      const double gbs_read = fps * bytes_read * 1e-9;
+      const double gbs_write = fps * dst_bytes * 1e-9;
+      std::cout << std::fixed << std::setprecision(4) << " Time - " << time_ms
+                << "(ms), GFlops - " << gflops_real << ", Bandwidth - " << gbs_read + gbs_write
+                << "(GB/s), Read - " << gbs_read << "(GB/s), Write - " << gbs_write << "(GB/s)"
+                << std::endl;
+    }
+  }
 
   return absl::OkStatus();
 }

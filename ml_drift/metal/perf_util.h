@@ -45,6 +45,9 @@ absl::Status ConvSoftmaxConvPerfTest(const BHWC& src_shape = BHWC(1, 16, 4096,
                                      int interm_channels = 4096,
                                      int dst_channels = -1);
 
+absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(
+    const BHWC& src_shape, int interm_ch, bool use_multiple_weights = false);
+
 // scale_zp_shape defines dequantization area
 // if scale_zp_shape = 1x1 -> scalar quantization
 // if scale_zp_shape = Ox1 -> linear per output
