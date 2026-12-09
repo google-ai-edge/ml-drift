@@ -56,11 +56,7 @@ std::unique_ptr<GPUOperation> SelectDWConvolutionAdreno(
 std::unique_ptr<GPUOperation> SelectDWConvolutionPowerVR(
     const DepthwiseConvolution2DAttributes& attr, const GpuInfo& gpu_info,
     const OperationDef& op_def, CalculationsPrecision precision) {
-  if (gpu_info.IsApiOpenCl() &&
-      IsDepthwiseConvWaveMemorySupported(gpu_info, attr)) {
-    return std::make_unique<DepthwiseConvWaveMemory>(
-        CreateDepthwiseConvWaveMemory(gpu_info, op_def, precision, attr));
-  } else if (IsDepthwiseConvTiledSupported(attr)) {
+  if (IsDepthwiseConvTiledSupported(attr)) {
     return CreateDepthwiseConvTiled(gpu_info, op_def, precision, attr);
   } else {
     return std::make_unique<DepthwiseConv>(
