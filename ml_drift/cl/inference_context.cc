@@ -19,7 +19,6 @@
 #include <cstring>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -34,6 +33,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "flatbuffers/buffer.h"
@@ -156,6 +156,19 @@ bool IsClCommandBufferRecommended(const CLDevice& device,
   return true;
 }
 
+// Prefixes the node name to an operation's error, keeping its payloads.
+absl::Status WithNodeName(const absl::Status& status,
+                          const std::string& node_name) {
+  absl::Status result(status.code(),
+                      absl::StrCat("'", node_name, "': ", status.message()));
+  status.ForEachPayload(
+      [&result](absl::string_view type_url, const absl::Cord& payload) {
+        result.SetPayload(type_url, payload);
+      });
+  result.SetPayload(kNodeNamePayload, absl::Cord(node_name));
+  return result;
+}
+
 }  // namespace
 
 CreateInferenceInfo::Options CreateFromModelHints(const ModelHints& hints) {
@@ -262,15 +275,16 @@ absl::Status InferenceContext::InitFromGpuModel(
       tuning_type = TuningType::kFast;
     }
   }
-  ABSL_RETURN_IF_ERROR(Tune(tuning_type, gpu_info_, env->profiling_queue()));
-  if (absl::Status fit = CheckWorkGroupsFitKernels(); !fit.ok()) {
+  if (absl::Status status =
+          Tune(tuning_type, gpu_info_, env->profiling_queue());
+      !status.ok()) {
     for (auto& external_tensor :
          create_info.external_tensors.mutable_tensors) {
       memory_manager_
           ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
           .IgnoreError();
     }
-    return fit;
+    return status;
   }
   ABSL_RETURN_IF_ERROR(
       BuildExecutionPlan(env, create_info.options.allow_cl_khr_command_buffer));
@@ -291,43 +305,6 @@ absl::Status InferenceContext::InitFromGpuModel(
                 builder.GetSize());
   }
   return absl::OkStatus();
-}
-
-absl::Status InferenceContext::CheckWorkGroupsFitKernels() const {
-  int over = 0;
-  int min_limit = 0;
-  std::string first;
-  std::map<std::string, int> node_limits;
-  for (const auto& node : nodes_) {
-    const int3 wg = node.cl_operation.GetWorkGroupSize();
-    const int limit = node.cl_operation.GetKernelMaxWorkGroupSize();
-    const int64_t total = int64_t{wg.x} * wg.y * wg.z;
-    if (limit <= 0 || total <= limit) continue;
-    if (over == 0) {
-      first = absl::StrCat("'", node.name, "' uses a work group of {", wg.x,
-                           ", ", wg.y, ", ", wg.z, "} = ", total,
-                           " work items, the compiled kernel allows ", limit);
-    }
-    ++over;
-    min_limit = min_limit == 0 ? limit : std::min(min_limit, limit);
-    auto [it, inserted] = node_limits.emplace(node.name, limit);
-    if (!inserted) it->second = std::min(it->second, limit);
-  }
-  if (over == 0) return absl::OkStatus();
-  absl::Status status = absl::FailedPreconditionError(absl::StrCat(
-      "OpenCL work group larger than the driver allows for the compiled "
-      "kernel: ",
-      first,
-      over > 1 ? absl::StrCat(" (", over, " kernels in all, smallest limit ",
-                              min_limit, ")")
-               : ""));
-  status.SetPayload(kKernelWorkGroupLimitPayload,
-                    absl::Cord(absl::StrCat(min_limit)));
-  for (const auto& [name, limit] : node_limits) {
-    status.SetPayload(absl::StrCat(kKernelWorkGroupLimitPayload, "/", name),
-                      absl::Cord(absl::StrCat(limit)));
-  }
-  return status;
 }
 
 absl::Status InferenceContext::AddToCommandBuffer(cl_command_buffer_khr cb) {
@@ -388,17 +365,17 @@ absl::Status InferenceContext::RestoreDeserialized(
     wg_size.x = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->x();
     wg_size.y = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->y();
     wg_size.z = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->z();
-    ABSL_RETURN_IF_ERROR(nodes_[i].cl_operation.RestoreDeserialized(
-        *env->program_cache(), fingerprint, env->GetDevicePtr()->GetInfo(),
-        wg_size, &env->context()));
-  }
-  if (absl::Status fit = CheckWorkGroupsFitKernels(); !fit.ok()) {
-    for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
-      memory_manager_
-          ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
-          .IgnoreError();
+    if (absl::Status status = nodes_[i].cl_operation.RestoreDeserialized(
+            *env->program_cache(), fingerprint, env->GetDevicePtr()->GetInfo(),
+            wg_size, &env->context());
+        !status.ok()) {
+      for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
+        memory_manager_
+            ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
+            .IgnoreError();
+      }
+      return WithNodeName(status, nodes_[i].name);
     }
-    return fit;
   }
   ABSL_RETURN_IF_ERROR(BindMemoryToOperations());
   ABSL_RETURN_IF_ERROR(UpdateParams());
@@ -566,8 +543,11 @@ absl::Status InferenceContext::Tune(TuningType tuning_type,
     if (found_cached_cl_op) {
       continue;
     }
-    ABSL_RETURN_IF_ERROR(
-        node.cl_operation.Tune(tuning_type, gpu_info, profiling_queue));
+    if (absl::Status status =
+            node.cl_operation.Tune(tuning_type, gpu_info, profiling_queue);
+        !status.ok()) {
+      return WithNodeName(status, node.name);
+    }
     tuned_ops[fingerprint].emplace_back(std::cref(node.cl_operation));
   }
   return absl::OkStatus();

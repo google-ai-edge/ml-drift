@@ -167,6 +167,8 @@ target_link_libraries(mld_cl_inference_context
     mld_common_ir_model_util
     mld_common_model
   PRIVATE
+    absl::cord
+    absl::strings
     mld_common_merge_nodes
     mld_common_operations
 )
@@ -358,6 +360,8 @@ target_link_libraries(mld_cl_cl_operation
     mld_common_gpu_info
     mld_common_task_gpu_operation
   PRIVATE
+    absl::cord
+    absl::strings
     mld_common_task_util
 )
 
@@ -411,21 +415,28 @@ target_link_libraries(cl_arguments_test
 add_executable(inference_context_test inference_context_test.cc)
 target_link_libraries(inference_context_test
   PRIVATE
+    absl::cord
     absl::log
     absl::status
     absl::status_macros
     absl::statusor
+    absl::strings
     cl_test
+    flatbuffers
     gtest_main
     mld_cl_cl_arguments
+    mld_cl_cl_operation
     mld_cl_inference_context
     mld_cl_tensor
+    mld_common_gpu_info
     mld_common_gpu_model
     mld_common_gpu_model_builder
+    mld_common_operations
     mld_common_precision
     mld_common_shape
     mld_common_task_tensor_desc
     mld_common_tensor
+    mld_common_types
 )
 
 if(NOT CMAKE_CROSSCOMPILING)

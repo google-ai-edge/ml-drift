@@ -55,8 +55,8 @@
 namespace ml_drift {
 namespace cl {
 
-inline constexpr char kKernelWorkGroupLimitPayload[] =
-    "ml_drift/cl/kernel_work_group_limit";
+// Payload naming the node whose operation failed to tune or restore.
+inline constexpr char kNodeNamePayload[] = "ml_drift/cl/node_name";
 
 struct CLNode {
   ClOperation cl_operation;
@@ -171,11 +171,6 @@ class InferenceContext {
   absl::Status SetTensor(const ValueId& tensor_id, Tensor* tensor_ptr);
 
  private:
-  // Fails when a kernel's work group exceeds its CL_KERNEL_WORK_GROUP_SIZE;
-  // kKernelWorkGroupLimitPayload holds the smallest such limit, and
-  // "<kKernelWorkGroupLimitPayload>/<node name>" the smallest for that name.
-  absl::Status CheckWorkGroupsFitKernels() const;
-
   absl::StatusOr<flatbuffers::Offset<data::InferenceContext>> Encode(
       const CLDevice& device, const ProgramCache& program_cache,
       flatbuffers::Offset<ml_drift::data::GpuModel> gpu_model_fb,

@@ -25,6 +25,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -176,7 +177,7 @@ absl::Status ClOperation::RestoreDeserialized(const ProgramCache& program_cache,
   operation_->work_group_size_ = work_group_size;
   operation_->RecalculateWorkGroupsCount();
   ABSL_RETURN_IF_ERROR(InitArgsDeserialized(gpu_info, context));
-  return absl::OkStatus();
+  return CheckWorkGroupFitsKernel();
 }
 
 absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
@@ -190,7 +191,6 @@ absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
   if (possible_dispatches.size() == 1) {
     operation_->work_group_size_ = possible_dispatches[0].work_group_size;
     operation_->RecalculateWorkGroupsCount();
-    return absl::OkStatus();
   } else {
     std::vector<int3> work_group_sizes(possible_dispatches.size());
     std::vector<int3> work_groups_counts(possible_dispatches.size());
@@ -205,8 +205,23 @@ absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
         &best_work_group_index));
     operation_->work_group_size_ = work_group_sizes[best_work_group_index];
     operation_->RecalculateWorkGroupsCount();
+  }
+  return CheckWorkGroupFitsKernel();
+}
+
+absl::Status ClOperation::CheckWorkGroupFitsKernel() const {
+  const int3& wg = operation_->work_group_size_;
+  const int64_t total = int64_t{wg.x} * wg.y * wg.z;
+  const int limit = kernel_.info_.max_work_group_size;
+  if (total <= limit) {
     return absl::OkStatus();
   }
+  absl::Status status = absl::FailedPreconditionError(absl::StrCat(
+      "Work group {", wg.x, ", ", wg.y, ", ", wg.z, "} = ", total,
+      " work items, the compiled kernel allows ", limit));
+  status.SetPayload(kKernelWorkGroupLimitPayload,
+                    absl::Cord(absl::StrCat(limit)));
+  return status;
 }
 
 void ClOperation::SetWorkGroupSize(const int3& wg_size) {
