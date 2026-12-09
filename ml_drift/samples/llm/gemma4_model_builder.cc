@@ -444,110 +444,21 @@ MAIN_FUNCTION($$0) {
 // Extracts a compact sliding window from global/ring K/V cache buffers for
 // local layers.
 void ExtractLocalCache(BuildContext& ctx, const TensorHandle& k,
-                       const TensorHandle& v, const TensorHandle& k_local,
-                       const TensorHandle& v_local, int head_dimension,
+                       const TensorHandle& v, TensorHandle* k_local,
+                       TensorHandle* v_local, int head_dimension,
                        int num_kv_heads) {
-  std::string code = absl::Substitute(R"(
-MAIN_FUNCTION($$0) {
-  int dst_cache_id = ucl::GetGlobalId<0>();
-  int kv_id = ucl::GetGlobalId<1>();
-  int head_dim_id = ucl::GetGlobalId<2>();
-  if (dst_cache_id >= args.local_cache_size ||
-      kv_id >= args.kv_heads_count ||
-      head_dim_id >= args.slices_count) {
-    return;
-  }
-
-  int ring_offset = args.params.Read($0);
-  int src_cache_id = (dst_cache_id + ring_offset) % args.ringbuffer_size;
-  {
-    // K-cache: kOSpatialIOGroupO4I4 layout
-    int dst_k_o = dst_cache_id;
-    int dst_k_o_slice = dst_k_o / 4;
-    int dst_k_o4_index = dst_k_o % 4;
-
-    int src_k_o = src_cache_id;
-    int src_k_o_slice = src_k_o / 4;
-    int src_k_o4_index = src_k_o % 4;
-
-    int k_i = head_dim_id * 4;
-    int k_i_slice = k_i / 4;
-    int k_sp = kv_id;
-    int i_slices = (args.head_size + 3) / 4;
-    int src_o_slices = (args.ringbuffer_size + 3) / 4;
-    int dst_o_slices = (args.local_cache_size + 3) / 4;
-    int src_index = ((k_sp * i_slices + k_i_slice) * src_o_slices + src_k_o_slice) * 4 + src_k_o4_index;
-    int dst_index = ((k_sp * i_slices + k_i_slice) * dst_o_slices + dst_k_o_slice) * 4 + dst_k_o4_index;
-    args.src_k::type value_k = args.src_k.Read(src_index);
-    args.local_k.WriteLinear(value_k, dst_index);
-  }
-  {
-    // V-cache: kOSpatialIOGroupI4O4 layout
-    int v_o = head_dim_id * 4;
-    int v_o_slice = v_o / 4;
-
-    int dst_v_i = dst_cache_id;
-    int dst_v_i_slice = dst_v_i / 4;
-    int dst_v_i4_index = dst_v_i % 4;
-
-    int src_v_i = src_cache_id;
-    int src_v_i_slice = src_v_i / 4;
-    int src_v_i4_index = src_v_i % 4;
-
-    int v_sp = kv_id;
-    int o_slices = (args.head_size + 3) / 4;
-    int src_i_slices = (args.ringbuffer_size + 3) / 4;
-    int dst_i_slices = (args.local_cache_size + 3) / 4;
-    int src_index = ((v_sp * src_i_slices + src_v_i_slice) * o_slices + v_o_slice) * 4 + src_v_i4_index;
-    int dst_index = ((v_sp * dst_i_slices + dst_v_i_slice) * o_slices + v_o_slice) * 4 + dst_v_i4_index;
-    args.src_v::type value_v = args.src_v.Read(src_index);
-    args.local_v.WriteLinear(value_v, dst_index);
-  }
-})",
-                                      LlmRuntimeParams::kRingOffsetIndex);
-
-  class ExtractLocalCacheOp : public GPUOperation {
-   public:
-    ExtractLocalCacheOp() = default;
-    int3 GetGridSize() const override {
-      return int3(local_cache_size_, kv_heads_count_, slices_count_);
-    }
-    int local_cache_size_ = 1;
-    int kv_heads_count_ = 1;
-    int slices_count_ = 1;
-  };
-
   const int kv_heads_count = ctx.config.batch_size * num_kv_heads;
   const int local_cache_size = GetLocalCacheSize(ctx.config, ctx.sequence_size);
-  ExtractLocalCacheOp custom_op;
-  custom_op.kv_heads_count_ = kv_heads_count;
-  custom_op.local_cache_size_ = local_cache_size;
-  custom_op.slices_count_ = (head_dimension + 3) / 4;
-  custom_op.args_.AddInt("ringbuffer_size",
-                         GetCacheSize(ctx.config, /*is_global=*/false));
-  custom_op.args_.AddInt("local_cache_size", custom_op.local_cache_size_);
-  custom_op.args_.AddInt("window_size", ctx.config.sliding_window_size);
-  custom_op.args_.AddInt("global_cache_size", ctx.config.cache_size);
-  custom_op.args_.AddInt("head_size", head_dimension);
-  custom_op.args_.AddInt("kv_heads_count", custom_op.kv_heads_count_);
-  custom_op.args_.AddInt("slices_count", custom_op.slices_count_);
-  custom_op.AddSrcTensor("src_k", k.tensor_desc);
-  custom_op.AddSrcTensor("src_v", v.tensor_desc);
-  BufferDescriptor params_buffer;
-  params_buffer.element_type = DataType::kInt32;
-  params_buffer.element_size = 1;
-  custom_op.AddSrcBuffer("params", params_buffer);
-  custom_op.AddDstTensor("local_k", k_local.tensor_desc);
-  custom_op.AddDstTensor("local_v", v_local.tensor_desc);
-  custom_op.code_ = code;
-  custom_op.read_size_ = k_local.tensor_desc.GetMemorySizeInBytes() +
-                         v_local.tensor_desc.GetMemorySizeInBytes() +
-                         ctx.params_i32.tensor_desc.GetMemorySizeInBytes();
-
-  ctx.AddGpuOperation(
-      {k, v, ctx.params_i32}, {k_local, v_local},
-      std::make_unique<ExtractLocalCacheOp>(std::move(custom_op)),
-      "extract_local_cache");
+  auto outputs_or = ctx.builder.AppendOp(
+      "ExtractLocalCache", {k, v, ctx.params_i32},
+      {{"ringbuffer_size", GetCacheSize(ctx.config, /*is_global=*/false)},
+       {"local_cache_size", local_cache_size},
+       {"head_size", head_dimension},
+       {"kv_heads_count", kv_heads_count},
+       {"ring_offset_index", LlmRuntimeParams::kRingOffsetIndex}});
+  ABSL_CHECK_OK(outputs_or);
+  *k_local = outputs_or.value()[0];
+  *v_local = outputs_or.value()[1];
 }
 
 // Standard Q/K/V layout transformation: reshapes and transposes heads/tokens.
@@ -1164,11 +1075,7 @@ TensorHandle SelfAttention(BuildContext& ctx, const TensorHandle& src,
   if (use_local_cache_without_copy) {
     cache_size = GetCacheSize(ctx.config, is_global);
   } else if (use_local_cache) {
-    k_cache = ctx.AddTensor(GetKCacheTensorDescriptor(
-        cache_dt, cache_size, kv_heads_count, head_dimension));
-    v_cache = ctx.AddTensor(GetVCacheTensorDescriptor(
-        cache_dt, cache_size, kv_heads_count, head_dimension));
-    ExtractLocalCache(ctx, k_cache_in, v_cache_in, k_cache, v_cache,
+    ExtractLocalCache(ctx, k_cache_in, v_cache_in, &k_cache, &v_cache,
                       head_dimension, num_kv_heads);
   }
 
