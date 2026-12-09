@@ -3529,13 +3529,6 @@ absl::StatusOr<GpuModelBuilder::TensorHandle> GpuModelBuilder::BatchedMatMul(
   return dst_handle;
 }
 
-GpuModelBuilder::TensorHandle GpuModelBuilder::Mask(
-    const GpuModelBuilder::TensorHandle& true_tensor,
-    GpuModelBuilder::TensorHandle* mask_tensor) {
-  if (!mask_tensor) return true_tensor;
-  return Add(true_tensor, *mask_tensor);
-}
-
 GpuModelBuilder::TensorHandle GpuModelBuilder::SelectV2(
     const GpuModelBuilder::TensorHandle& cond,
     const GpuModelBuilder::TensorHandle& if_tensor,
@@ -3775,22 +3768,36 @@ GpuModelBuilder::TensorHandle GpuModelBuilder::Pooling(
   return dst;
 }
 
-//    a_tensor   b_tensor
-//          \    /
-//          matmul
-//            |
-//         softmax   c_tensor
-//              \     /
-//              matmul
-//                |
-//              output
+//     a_tensor             b_tensor
+//          \              /
+//               matmul
+//                  |
+//          interm_post_proc  (optional)
+//                  |
+//               softmax
+//                  |
+//            interm_scale    (optional)
+//                  |
+//                  |           c_tensor
+//                   \         /
+//                      matmul
+//                        |
+//                       dst
 absl::StatusOr<GpuModelBuilder::TensorHandle>
 GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul(
     const GpuModelBuilder::TensorHandle& a_tensor,
     const GpuModelBuilder::TensorHandle& b_tensor,
     const GpuModelBuilder::TensorHandle& c_tensor,
-    GpuModelBuilder::TensorHandle* mask_tensor) {
-  if (!mask_tensor && a_tensor.tensor_desc.GetBHWCShape().w >= 1024) {
+    const BatchedMatMulSoftmaxBatchedMatMulOptions& options) {
+  if (options.weights_ring_buffer.has_value() ||
+      options.interm_end_ch_index.has_value() ||
+      options.interm_scale.has_value()) {
+    return absl::UnimplementedError(
+        "weights_ring_buffer, interm_end_ch_index and interm_scale are not "
+        "implemented for unpacked b_tensor and c_tensor.");
+  }
+  if (!options.interm_post_proc &&
+      a_tensor.tensor_desc.GetBHWCShape().w >= 1024) {
     const int src_ch = a_tensor.tensor_desc.GetBHWCShape().c;
     const int interm_ch = b_tensor.tensor_desc.GetBHWCShape().c;
     const int dst_ch = c_tensor.tensor_desc.GetBHWCShape().c;
@@ -3801,8 +3808,103 @@ GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul(
                                                            c_tensor);
     }
   }
-  return BatchedMatMulSoftmaxBatchedMatMulSeparateKernels(
-      a_tensor, b_tensor, c_tensor, mask_tensor);
+  return BatchedMatMulSoftmaxBatchedMatMulSeparateKernels(a_tensor, b_tensor,
+                                                          c_tensor, options);
+}
+
+absl::StatusOr<GpuModelBuilder::TensorHandle>
+GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul(
+    const GpuModelBuilder::TensorHandle& a_tensor,
+    const GpuModelBuilder::Weights& b_weights,
+    const GpuModelBuilder::Weights& c_weights,
+    const BatchedMatMulSoftmaxBatchedMatMulOptions& options) {
+  const int stored_ch = b_weights.shape.o;
+  if (c_weights.shape.i != stored_ch) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "c_weights.shape.i (", c_weights.shape.i,
+        ") must be equal to b_weights.shape.o (", stored_ch, ")."));
+  }
+  if ((options.interm_end_ch_index.has_value() ||
+       options.weights_ring_buffer.has_value()) &&
+      !options.runtime_check_tensor.has_value()) {
+    return absl::InvalidArgumentError(
+        "runtime_check_tensor is required by interm_end_ch_index and "
+        "weights_ring_buffer.");
+  }
+
+  GpuModelBuilder::Weights fc0_weights = b_weights;
+  GpuModelBuilder::Weights fc1_weights = c_weights;
+  ConvRuntimeCheckDesc first_fc_runtime_check;
+  SoftmaxRuntimeCheckDesc softmax_runtime_check;
+  ConvRuntimeCheckDesc second_fc_runtime_check;
+  if (options.interm_end_ch_index.has_value()) {
+    first_fc_runtime_check.dst_end_ch_index = options.interm_end_ch_index;
+    softmax_runtime_check.end_ch_index = options.interm_end_ch_index;
+    second_fc_runtime_check.src_end_ch_index = options.interm_end_ch_index;
+  }
+  if (options.weights_ring_buffer.has_value()) {
+    if (stored_ch <= 0 || options.weights_ring_buffer->window_size <= 0 ||
+        options.weights_ring_buffer->window_size > stored_ch) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("weights_ring_buffer.window_size (",
+                       options.weights_ring_buffer->window_size,
+                       ") must be in (0, ", stored_ch, "]."));
+    }
+    fc0_weights.shape.o = options.weights_ring_buffer->window_size;
+    fc1_weights.shape.i = options.weights_ring_buffer->window_size;
+    first_fc_runtime_check.ring_o_offset_index =
+        options.weights_ring_buffer->offset_index;
+    first_fc_runtime_check.ring_size = stored_ch;
+    second_fc_runtime_check.ring_i_offset_index =
+        options.weights_ring_buffer->offset_index;
+    second_fc_runtime_check.ring_size = stored_ch;
+  }
+  const GpuModelBuilder::TensorHandle* runtime_check_tensor =
+      options.runtime_check_tensor.has_value() ? &*options.runtime_check_tensor
+                                               : nullptr;
+
+  auto fully_connected = [&](const GpuModelBuilder::TensorHandle& fc_src,
+                             const GpuModelBuilder::Weights& weights,
+                             const GpuModelBuilder::TensorHandle* src_exp,
+                             const ConvRuntimeCheckDesc& runtime_check)
+      -> absl::StatusOr<GpuModelBuilder::TensorHandle> {
+    if (weights.desc.type == DataType::kUint8) {
+      if (!weights.scale.has_value()) {
+        return absl::InvalidArgumentError("kUint8 weights require scale.");
+      }
+      return FullyConnectedInt8ExternalWeights(
+          fc_src, weights, /*biases=*/nullptr, src_exp, runtime_check,
+          runtime_check_tensor);
+    }
+    return FullyConnectedExternalWeights(fc_src, weights, /*biases=*/nullptr,
+                                         src_exp, runtime_check,
+                                         runtime_check_tensor);
+  };
+
+  ABSL_ASSIGN_OR_RETURN(
+      GpuModelBuilder::TensorHandle interm,
+      fully_connected(a_tensor, fc0_weights,
+                      /*src_exp=*/nullptr, first_fc_runtime_check));
+  if (options.interm_post_proc) {
+    interm = options.interm_post_proc(interm);
+  }
+  GpuModelBuilder::TensorHandle second_fc_src = interm;
+  GpuModelBuilder::TensorHandle interm_exp;
+  const GpuModelBuilder::TensorHandle* second_fc_src_exp = nullptr;
+  if (options.interm_scale.has_value()) {
+    second_fc_src =
+        Softmax(interm, softmax_runtime_check, runtime_check_tensor);
+    second_fc_src = Multiplication(second_fc_src, *options.interm_scale);
+  } else if (UseFusedSoftmaxWithBatchedMatMul(interm)) {
+    interm_exp =
+        SoftmaxReduce(interm, softmax_runtime_check, runtime_check_tensor);
+    second_fc_src_exp = &interm_exp;
+  } else {
+    second_fc_src =
+        Softmax(interm, softmax_runtime_check, runtime_check_tensor);
+  }
+  return fully_connected(second_fc_src, fc1_weights, second_fc_src_exp,
+                         second_fc_runtime_check);
 }
 
 absl::StatusOr<GpuModelBuilder::TensorHandle>
@@ -3810,7 +3912,7 @@ GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMulSeparateKernels(
     const GpuModelBuilder::TensorHandle& a_tensor,
     const GpuModelBuilder::TensorHandle& b_tensor,
     const GpuModelBuilder::TensorHandle& c_tensor,
-    GpuModelBuilder::TensorHandle* mask_tensor) {
+    const BatchedMatMulSoftmaxBatchedMatMulOptions& options) {
   int matrix_size = a_tensor.tensor_desc.GetBHWCShape().w *
                     b_tensor.tensor_desc.GetBHWCShape().c;
   GpuModelBuilder::TensorHandle att;
@@ -3861,14 +3963,18 @@ GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMulSeparateKernels(
     for (int i = 0; i < q_tensors.size(); ++i) {
       ABSL_ASSIGN_OR_RETURN(auto tmp,
                             BatchedMatMul(q_tensors[i], k_tensors[i]));
-      tmp = Mask(tmp, mask_tensor);
+      if (options.interm_post_proc) {
+        tmp = options.interm_post_proc(tmp);
+      }
       ABSL_ASSIGN_OR_RETURN(dsts[i], SoftmaxBatchedMatMul(tmp, v_tensors[i]));
     }
 
     att = Concat(dsts, Axis::kHeight);
   } else {
     ABSL_ASSIGN_OR_RETURN(att, BatchedMatMul(a_tensor, b_tensor));
-    att = Mask(att, mask_tensor);
+    if (options.interm_post_proc) {
+      att = options.interm_post_proc(att);
+    }
     ABSL_ASSIGN_OR_RETURN(att, SoftmaxBatchedMatMul(att, c_tensor));
   }
   return att;

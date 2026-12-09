@@ -95,9 +95,15 @@ absl::Status MakeScaledDotProductAttention(
                      mask.tensor_desc.GetBHWCShape().w,
                      mask.tensor_desc.GetBHWCShape().c});
     }
+    BatchedMatMulSoftmaxBatchedMatMulOptions options;
+    // interm_post_proc is called with the output of the first FC, so the mask
+    // is applied before the softmax.
+    options.interm_post_proc = [&](GpuModelBuilder::TensorHandle interm) {
+      return model_builder->Add(interm, mask);
+    };
     ABSL_ASSIGN_OR_RETURN(out,
                           model_builder->BatchedMatMulSoftmaxBatchedMatMul(
-                              q_scaled, k_transposed, v_transposed, &mask));
+                              q_scaled, k_transposed, v_transposed, options));
   }
   out =
       model_builder->Reshape(out, BHWC{n, out.tensor_desc.GetBHWCShape().h / n,

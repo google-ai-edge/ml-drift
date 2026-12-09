@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -56,6 +57,35 @@ struct GpuModelBuilderOptions {
   ModelHints hints;
   TensorStorageType storage = TensorStorageType::kBuffer;
   bool use_f32_accum_for_f16_convolutions = false;
+};
+
+// Optional modifiers for GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul().
+struct BatchedMatMulSoftmaxBatchedMatMulOptions {
+  // Reads a contiguous window of `window_size` positions from both weights:
+  //   physical_pos = (logical_pos + offset) % stored_size.
+  struct RingBuffer {
+    // Index in `runtime_check_tensor` of the starting `offset`.
+    int offset_index = 0;
+
+    int window_size = 0;
+  };
+  std::optional<RingBuffer> weights_ring_buffer;
+
+  // Index in `runtime_check_tensor` of the end interm channel: only the interm
+  // channels before this index are used.
+  std::optional<int> interm_end_ch_index;
+
+  // Int32 tensor. Must be set if `interm_end_ch_index` or
+  // `weights_ring_buffer` is set.
+  std::optional<TensorHandle> runtime_check_tensor;
+
+  // Optional steps, skipped if not set.
+
+  // Called with the output of the first FC: adds the nodes that process it
+  // (e.g. soft cap, mask).
+  std::function<TensorHandle(TensorHandle)> interm_post_proc;
+  // The multiplier for the softmax output.
+  std::optional<TensorHandle> interm_scale;
 };
 
 class GpuModelBuilder {
@@ -412,23 +442,63 @@ class GpuModelBuilder {
   bool UseFusedSoftmaxWithBatchedMatMul(
       const TensorHandle& softmax_input) const;
 
-  //    a_tensor   b_tensor
-  //    1xBxMxN    1xBxNxK
-  //          \    /
-  //          matmul
-  //          1xBxMxK
-  //            |
-  //         softmax   c_tensor
-  //         1xBxMxK   1xBxKxL
-  //              \     /
-  //              matmul
-  //              1xBxMxL
-  //                |
-  //              output
+  //     a_tensor             b_tensor
+  //   bhwc(1,B,M,N)        bhwc(1,B,N,K)
+  //          \              /
+  //               matmul
+  //            bhwc(1,B,M,K)
+  //                  |
+  //          interm_post_proc  (optional)
+  //                  |
+  //               softmax
+  //            bhwc(1,B,M,K)
+  //                  |
+  //            interm_scale    (optional)
+  //                  |
+  //                  |           c_tensor
+  //                  |         bhwc(1,B,K,L)
+  //                   \         /
+  //                      matmul
+  //                   bhwc(1,B,M,L)
+  //                        |
+  //                       output
+  //
+  // Note: b_tensor and c_tensor are not packed to specialized weight layouts
+  // (WeightsDescription.WeightsLayout) yet.
+  //
   // See BatchedMatMul for dimensions mapping.
   absl::StatusOr<TensorHandle> BatchedMatMulSoftmaxBatchedMatMul(
       const TensorHandle& a_tensor, const TensorHandle& b_tensor,
-      const TensorHandle& c_tensor, TensorHandle* mask_tensor = nullptr);
+      const TensorHandle& c_tensor,
+      const BatchedMatMulSoftmaxBatchedMatMulOptions& options = {});
+
+  //     a_tensor             b_weights
+  //   bhwc(1,B,M,N)        OHWI(K,B,1,N)
+  //          \              /
+  //               matmul
+  //            bhwc(1,B,M,K)
+  //                  |
+  //          interm_post_proc  (optional)
+  //                  |
+  //               softmax
+  //            bhwc(1,B,M,K)
+  //                  |
+  //            interm_scale    (optional)
+  //                  |
+  //                  |           c_weights
+  //                  |         OHWI(L,B,1,K)
+  //                   \         /
+  //                      matmul
+  //                   bhwc(1,B,M,L)
+  //                        |
+  //                       output
+  //
+  // Note: the b_weights and c_weights are packed weights with
+  // Weights.WeightsDescription.WeightsLayout.
+  absl::StatusOr<TensorHandle> BatchedMatMulSoftmaxBatchedMatMul(
+      const TensorHandle& a_tensor, const Weights& b_weights,
+      const Weights& c_weights,
+      const BatchedMatMulSoftmaxBatchedMatMulOptions& options = {});
 
   TensorHandle SelectV2(const TensorHandle& cond, const TensorHandle& if_tensor,
                         const TensorHandle& else_tensor);
@@ -595,13 +665,12 @@ class GpuModelBuilder {
 
   absl::StatusOr<TensorHandle> BatchedMatMulSoftmaxBatchedMatMulSeparateKernels(
       const TensorHandle& a_tensor, const TensorHandle& b_tensor,
-      const TensorHandle& c_tensor, TensorHandle* mask_tensor);
+      const TensorHandle& c_tensor,
+      const BatchedMatMulSoftmaxBatchedMatMulOptions& options);
 
   absl::StatusOr<TensorHandle> FullyConnectedExternalSpatialWeights(
       const TensorHandle& src, const TensorHandle& weights,
       const TensorHandle* biases);
-
-  TensorHandle Mask(const TensorHandle& true_tensor, TensorHandle* mask_tensor);
 
   TensorHandle ConcatInternal(const std::vector<TensorHandle>& srcs, Axis axis);
   BHWC GetOutputShapeConcat(const std::vector<TensorHandle>& srcs, Axis axis);
