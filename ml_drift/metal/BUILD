@@ -394,6 +394,7 @@ objc_library(
         "//ml_drift/common:flops_util",
         "//ml_drift/common:gpu_model",
         "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:model_hints",
         "//ml_drift/common:precision",
         "//ml_drift/common:shape",
         "//ml_drift/common:tensor",

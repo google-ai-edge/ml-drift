@@ -52,6 +52,7 @@
 #include "ml_drift/common/kernels/special/conv_softmax_conv.h"
 #include "ml_drift/common/kernels/special/conv_softmax_conv_nax.h"
 #include "ml_drift/common/kernels/winograd.h"
+#include "ml_drift/common/model_hints.h"
 #include "ml_drift/common/task/profiling_info.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/testing_ref_ops.h"
@@ -1025,8 +1026,12 @@ absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(const BHWC& src_shape,
   const OHWI b_shape(interm_ch, src_shape.h, 1, src_shape.c);
   const OHWI c_shape(dst_ch, src_shape.h, 1, interm_ch);
 
-  const std::optional<int> interm_end_ch = std::nullopt;
-  const int effective_interm_ch = interm_end_ch.value_or(interm_ch);
+  // Same runtime check as the LLM decode attention: the int32 runtime params tensor holds the
+  // number of active interm channels at index 2. Half of the cache is active.
+  constexpr int kNumRuntimeParams = 5;
+  constexpr int kIntermEndChIndex = 2;
+  const int interm_end_ch = interm_ch / 2;
+  const int effective_interm_ch = interm_end_ch;
 
   Environment env;
   const GpuInfo& gpu_info = env.GetInfo();
@@ -1058,9 +1063,18 @@ absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(const BHWC& src_shape,
 
   std::cout << "Weight size: " << weight_bytes * 1e-6 << " MB" << std::endl;
 
-  GpuModelBuilder builder(gpu_info, {.storage = storage_type});
-  CreateGpuModelInfo create_info = {.precision = precision, .storage_type = storage_type};
+  // Same hints as the LLM inference.
+  ModelHints hints;
+  hints.Add(ModelHints::kFastTuning);
+  hints.Add(ModelHints::kNoWinogradOptimizations);
+  hints.Add(ModelHints::kEnableHostMappedPointer);
+  GpuModelBuilder builder(gpu_info, {.hints = hints, .storage = storage_type});
+  CreateGpuModelInfo create_info = {
+      .precision = precision, .storage_type = storage_type, .hints = hints};
   const auto a_tensor = builder.AddTensor(src_shape, data_type);
+  TensorDescriptor params_desc(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+  params_desc.SetBHWCShape(BHWC(1, 1, 1, kNumRuntimeParams));
+  const auto params_tensor = builder.AddTensor(params_desc);
 
   auto add_external_weights = [&](const OHWI& shape, WeightsLayout layout,
                                   TensorDescriptor* gpu_desc) {
@@ -1079,22 +1093,16 @@ absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(const BHWC& src_shape,
       add_external_weights(c_shape, WeightsLayout::kOSpatialIOGroupI4O4, &c_gpu_desc);
 
   BatchedMatMulSoftmaxBatchedMatMulOptions options;
-  if (interm_end_ch.has_value()) {
-    TensorInt32 params;
-    params.shape = BHWC(1, 1, 1, 1);
-    params.data = {*interm_end_ch};
-    TensorDescriptor params_desc(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
-    params_desc.UploadData(params);
-    options.runtime_check_tensor = builder.AddConstantTensor(std::move(params_desc));
-    options.interm_end_ch_index = 0;
-  }
+  options.runtime_check_tensor = params_tensor;
+  options.interm_end_ch_index = kIntermEndChIndex;
 
   ABSL_ASSIGN_OR_RETURN(
       const auto dst_tensor,
       builder.BatchedMatMulSoftmaxBatchedMatMul(a_tensor, b_weights, c_weights, options));
 
   GpuModel gpu_model;
-  ABSL_RETURN_IF_ERROR(builder.GetGpuModel({a_tensor.id}, {dst_tensor.id}, &gpu_model));
+  ABSL_RETURN_IF_ERROR(
+      builder.GetGpuModel({a_tensor.id, params_tensor.id}, {dst_tensor.id}, &gpu_model));
 
   InferenceContext inference_context;
   MetalSpatialTensor b_tensor, c_tensor;
@@ -1109,6 +1117,12 @@ absl::Status BatchedMatMulSoftmaxBatchedMatMulPerfTest(const BHWC& src_shape,
   src_cpu.data.resize(src_shape.DimensionsProduct());
   FillRandomFloat(absl::MakeSpan(src_cpu.data));
   ABSL_RETURN_IF_ERROR(inference_context.SetInputTensor(a_tensor.id, src_cpu));
+
+  TensorInt32 params_cpu;
+  params_cpu.shape = BHWC(1, 1, 1, kNumRuntimeParams);
+  params_cpu.data.assign(kNumRuntimeParams, 0);
+  params_cpu.data[kIntermEndChIndex] = interm_end_ch;
+  ABSL_RETURN_IF_ERROR(inference_context.SetInputTensor(params_tensor.id, params_cpu));
 
   ProfilingInfo profiling_info;
   inference_context.Profile(env.device(), &profiling_info);
