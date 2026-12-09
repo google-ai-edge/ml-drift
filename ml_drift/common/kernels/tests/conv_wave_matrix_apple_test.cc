@@ -418,5 +418,49 @@ INSTANTIATE_TEST_SUITE_P(
       return absl::StrReplaceAll(ToString(info.param), {{":", ""}});
     });
 
+class ConvWaveMatrixAppleLargeExtentTest : public Test {
+ public:
+  void SetUp() override {
+    const TensorDescriptor fp16_desc{DataType::kFloat16,
+                                     TensorStorageType::kBuffer, Layout::kHWC};
+    if (!SupportsConvWaveMatrixApple(exec_env->GetGpuInfo(), fp16_desc,
+                                     fp16_desc, CalculationsPrecision::kF16)) {
+      GTEST_SKIP() << "ConvWaveMatrixApple is not supported on this device.";
+    }
+    if (!exec_env->IsStorageSupported(TensorStorageType::kBuffer,
+                                      DataType::kFloat16)) {
+      GTEST_SKIP() << "Unsupported storage: "
+                   << ToString(TensorStorageType::kBuffer);
+    }
+  }
+};
+
+// Boundary tests for channel extents around 2^16 = 65536 (regression coverage
+// for the macOS 26.3 MPP global device-tensor extent bug).
+TEST_F(ConvWaveMatrixAppleLargeExtentTest, ExternalWfloatDstChannels65532) {
+  ABSL_ASSERT_OK(ConvWaveMatrixAppleExternalWfloatTest(
+      *exec_env, TensorStorageType::kBuffer, BHWC(1, 1, 1, 32), 65532));
+}
+
+TEST_F(ConvWaveMatrixAppleLargeExtentTest, ExternalWfloatDstChannels65536) {
+  ABSL_ASSERT_OK(ConvWaveMatrixAppleExternalWfloatTest(
+      *exec_env, TensorStorageType::kBuffer, BHWC(1, 1, 1, 32), 65536));
+}
+
+TEST_F(ConvWaveMatrixAppleLargeExtentTest, ExternalWfloatDstChannels65537) {
+  ABSL_ASSERT_OK(ConvWaveMatrixAppleExternalWfloatTest(
+      *exec_env, TensorStorageType::kBuffer, BHWC(1, 1, 1, 32), 65537));
+}
+
+TEST_F(ConvWaveMatrixAppleLargeExtentTest, ExternalWfloatSrcChannels65532) {
+  ABSL_ASSERT_OK(ConvWaveMatrixAppleExternalWfloatTest(
+      *exec_env, TensorStorageType::kBuffer, BHWC(1, 1, 4, 65532), 16));
+}
+
+TEST_F(ConvWaveMatrixAppleLargeExtentTest, ExternalWfloatSrcChannels65536) {
+  ABSL_ASSERT_OK(ConvWaveMatrixAppleExternalWfloatTest(
+      *exec_env, TensorStorageType::kBuffer, BHWC(1, 1, 4, 65536), 16));
+}
+
 }  // namespace
 }  // namespace ml_drift
