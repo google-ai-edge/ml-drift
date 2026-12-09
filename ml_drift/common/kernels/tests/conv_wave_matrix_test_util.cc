@@ -50,12 +50,17 @@ namespace ml_drift {
 using ::testing::FloatNear;
 using ::testing::Pointwise;
 
-absl::Status ConvWaveMatrix1x1Test(TestExecutionEnvironment& env,
-                                   CalculationsPrecision precision,
-                                   TensorStorageType storage) {
+namespace {
+
+// 1x1 convolution test for one shape.
+absl::Status ConvWaveMatrix1x1ShapeTest(TestExecutionEnvironment& env,
+                                        CalculationsPrecision precision,
+                                        TensorStorageType storage,
+                                        const BHWC& src_shape,
+                                        int dst_channels) {
   TensorFloat32 src_tensor;
-  src_tensor.shape = BHWC(1, 32, 32, 256);
-  const BHWC dst_shape(1, 32, 32, 256);
+  src_tensor.shape = src_shape;
+  const BHWC dst_shape(src_shape.b, src_shape.h, src_shape.w, dst_channels);
   src_tensor.data.resize(src_tensor.shape.DimensionsProduct());
   for (int i = 0; i < src_tensor.data.size(); ++i) {
     src_tensor.data[i] = sin(0.01f * i);
@@ -97,6 +102,26 @@ absl::Status ConvWaveMatrix1x1Test(TestExecutionEnvironment& env,
       dst_shape, &dst_tensor_gpu));
   EXPECT_THAT(dst_tensor_gpu.data,
               Pointwise(FloatNear(eps), dst_ref_tensor.data));
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status ConvWaveMatrix1x1Test(TestExecutionEnvironment& env,
+                                   CalculationsPrecision precision,
+                                   TensorStorageType storage) {
+  // The last three shapes cover other Intel FP16 tiles than the first one.
+  const struct {
+    BHWC src_shape;
+    int dst_channels;
+  } kShapes[] = {{BHWC(1, 32, 32, 256), 256},
+                 {BHWC(1, 4, 4, 64), 96},
+                 {BHWC(1, 56, 56, 64), 96},
+                 {BHWC(1, 28, 28, 64), 160}};
+  for (const auto& shape : kShapes) {
+    ABSL_RETURN_IF_ERROR(ConvWaveMatrix1x1ShapeTest(
+        env, precision, storage, shape.src_shape, shape.dst_channels));
+  }
   return absl::OkStatus();
 }
 
