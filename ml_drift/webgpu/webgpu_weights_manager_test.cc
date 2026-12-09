@@ -34,6 +34,7 @@
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_layout.h"
 #include "ml_drift/common/tensor.h"
+#include "ml_drift/webgpu/compute_pipeline_cache.h"
 #include "ml_drift/webgpu/execution_environment.h"
 #include "ml_drift/webgpu/inference_context.h"
 #include "ml_drift/webgpu/spatial_tensor.h"
@@ -132,6 +133,32 @@ TEST(WebGpuWeightsManagerTest,
         batch_exec_output.data,
         testing::Pointwise(testing::FloatNear(2e-5), ic_exec_output.data));
   }
+}
+
+TEST(WebGpuWeightsManagerTest, ReusesComputePipelineCacheAcrossWeights) {
+  ExecutionEnvironment env(GetBackendType());
+  ABSL_ASSERT_OK(env.Initialize({.enable_host_mapped_pointer = true}));
+
+  const OHWI weights_shape(100, 1, 1, 100);
+  const WeightsDescription weights_desc = {
+      .type = DataType::kFloat32,
+      .layout = WeightsLayout::kOSpatialIOGroupO4I4,
+      .output_group_size = 16,
+  };
+  const std::vector<float> raw_data(weights_shape.DimensionsProduct(), 1.0f);
+
+  WebGpuWeightsManager weights_manager;
+  for (int w = 0; w < 8; ++w) {
+    weights_manager.RegisterWeightsConversion(
+        {static_cast<ValueId>(w)}, weights_desc, weights_shape,
+        DataType::kFloat32, raw_data.data());
+  }
+
+  ABSL_ASSERT_OK(weights_manager.PrepareWeightsInBatches(
+      env, WeightsManager::ScheduleStrategy::kDefaultBatch, 0));
+
+  EXPECT_EQ(env.GetComputePipelineCache()->GetShaderCount(), 1);
+  EXPECT_EQ(env.GetComputePipelineCache()->GetPipelineCount(), 1);
 }
 
 }  // namespace

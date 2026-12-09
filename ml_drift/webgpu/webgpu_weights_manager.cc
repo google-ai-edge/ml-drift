@@ -65,7 +65,8 @@ absl::Status SubmitGpuOperations(
     ABSL_RETURN_IF_ERROR(webgpu_op.SetDstTensor(0, dst));
     ABSL_RETURN_IF_ERROR(webgpu_op.Update(env.device()));
     webgpu_op.UpdateGpuObjectBindings(env.device());
-    ABSL_RETURN_IF_ERROR(webgpu_op.TuneAndCompile(env, TuningType::kFast));
+    ABSL_RETURN_IF_ERROR(webgpu_op.TuneAndCompile(
+        env, TuningType::kFast, env.GetComputePipelineCache()));
     ABSL_RETURN_IF_ERROR(webgpu_op.Encode(compute_encoder));
   }
   compute_encoder.End();

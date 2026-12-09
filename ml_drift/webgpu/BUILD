@@ -133,6 +133,7 @@ cc_test(
     srcs = ["webgpu_weights_manager_test.cc"],
     tags = ["requires-gpu-sm90-full"],
     deps = [
+        ":compute_pipeline_cache",
         ":execution_environment",
         ":inference_context",
         ":spatial_tensor",
