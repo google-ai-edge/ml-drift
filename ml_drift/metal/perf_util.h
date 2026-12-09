@@ -40,7 +40,10 @@ absl::Status ConvMoEPerfTest(int seq_size, int src_channels, int dst_channels,
                              int num_experts, int num_active_experts,
                              DataType weights_type);
 
-absl::Status ConvSoftmaxConvPerfTest();
+absl::Status ConvSoftmaxConvPerfTest(const BHWC& src_shape = BHWC(1, 16, 4096,
+                                                                  40),
+                                     int interm_channels = 4096,
+                                     int dst_channels = -1);
 
 // scale_zp_shape defines dequantization area
 // if scale_zp_shape = 1x1 -> scalar quantization

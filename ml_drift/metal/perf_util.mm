@@ -45,6 +45,7 @@
 #include "ml_drift/common/kernels/quantize_and_dequantize.h"
 #include "ml_drift/common/kernels/softmax.h"
 #include "ml_drift/common/kernels/special/conv_softmax_conv.h"
+#include "ml_drift/common/kernels/special/conv_softmax_conv_nax.h"
 #include "ml_drift/common/kernels/winograd.h"
 #include "ml_drift/common/task/testing_ref_ops.h"
 #include "ml_drift/common/task/testing_util.h"
@@ -212,18 +213,30 @@ absl::Status TestConvSoftmaxConvPerformance(const BHWC& dst_shape, int src_ch0, 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights0;
   weights0.shape = OHWI(src_ch1, 1, dst_shape.h, src_ch0);
   weights0.data.resize(weights0.shape.DimensionsProduct());
-  FillRandomFloat(absl::MakeSpan(weights0.data));
+  FillRandomFloat(absl::MakeSpan(weights0.data), -0.25f, 0.25f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights1;
   weights1.shape = OHWI(dst_shape.c, 1, dst_shape.h, src_ch1);
   weights1.data.resize(weights1.shape.DimensionsProduct());
-  FillRandomFloat(absl::MakeSpan(weights1.data));
+  FillRandomFloat(absl::MakeSpan(weights1.data), -0.25f, 0.25f);
 
-  ConvSoftmaxConv::WeightsDesc weights_desc;
-  weights_desc.constant = true;
-  weights_desc.weights0 = &weights0;
-  weights_desc.weights1 = &weights1;
-  std::unique_ptr<GPUOperation> conv = std::make_unique<ConvSoftmaxConv>(
-      CreateConvSoftmaxConv(device.GetInfo(), op_def, precision, weights_desc));
+  const bool use_nax = IsConvSoftmaxConvNaxSupported(device.GetInfo(), op_def, precision, src_ch0,
+                                                     src_ch1, dst_shape.c);
+  std::unique_ptr<GPUOperation> conv;
+  if (use_nax) {
+    ConvSoftmaxConvNax::WeightsDesc weights_desc;
+    weights_desc.constant = true;
+    weights_desc.weights0 = &weights0;
+    weights_desc.weights1 = &weights1;
+    conv = std::make_unique<ConvSoftmaxConvNax>(CreateConvSoftmaxConvNax(
+        device.GetInfo(), op_def, weights_desc, /*softmax=*/true, /*f32_accum=*/false));
+  } else {
+    ConvSoftmaxConv::WeightsDesc weights_desc;
+    weights_desc.constant = true;
+    weights_desc.weights0 = &weights0;
+    weights_desc.weights1 = &weights1;
+    conv = std::make_unique<ConvSoftmaxConv>(
+        CreateConvSoftmaxConv(device.GetInfo(), op_def, precision, weights_desc));
+  }
 
   MetalSpatialTensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
@@ -234,29 +247,31 @@ absl::Status TestConvSoftmaxConvPerformance(const BHWC& dst_shape, int src_ch0, 
   descriptor_with_shape.SetBHWCShape(dst_shape);
   ABSL_RETURN_IF_ERROR(CreateTensor(device.device(), descriptor_with_shape, &dst));
 
-  std::cout << "Src size(HWC) - " << src_shape.h << "x" << src_shape.w << "x" << src_shape.c
-            << std::endl;
-  std::cout << "Dst size(HWC) - " << dst_shape.h << "x" << dst_shape.w << "x" << dst_shape.c
-            << std::endl;
-  std::cout << "Attention attributes : " << std::endl;
+  std::cout << "Kernel: " << (use_nax ? "ConvSoftmaxConvNax" : "ConvSoftmaxConv") << std::endl;
+  std::cout << "Src size(BHWC) - " << src_shape.b << "x" << src_shape.h << "x" << src_shape.w << "x"
+            << src_shape.c << ", Interm - " << src_ch1 << std::endl;
+  std::cout << "Dst size(BHWC) - " << dst_shape.b << "x" << dst_shape.h << "x" << dst_shape.w << "x"
+            << dst_shape.c << std::endl;
 
   ABSL_RETURN_IF_ERROR(conv->AssembleCode(device.GetInfo()));
 
   const int float_size = precision == CalculationsPrecision::kF32 ? 4 : 2;
+  const int64_t total_m = static_cast<int64_t>(dst.Batch()) * dst.Width();
   const int64_t conv0_flops_per_element = weights0.shape.i * 2;
-  const int64_t conv0_dst_elements = dst.Width() * dst.Height() * weights0.shape.o;
+  const int64_t conv0_dst_elements = total_m * dst.Height() * weights0.shape.o;
   const int64_t conv0_flops_count = conv0_dst_elements * conv0_flops_per_element;
   const int64_t conv1_flops_per_element = weights1.shape.i * 2;
-  const int64_t conv1_dst_elements = dst.Width() * dst.Height() * weights1.shape.o;
+  const int64_t conv1_dst_elements = total_m * dst.Height() * weights1.shape.o;
   const int64_t conv1_flops_count = conv1_dst_elements * conv1_flops_per_element;
   const int64_t flops_count = conv0_flops_count + conv1_flops_count;
 
-  const int64_t dst_elements_alignedx4 = dst.Width() * dst.Height() * dst.Slices() * 4;
-  const int64_t src_elements_alignedx4 = src.Width() * src.Height() * src.Slices() * 4;
+  const int64_t dst_elements_alignedx4 = total_m * dst.Height() * dst.Slices() * 4;
+  const int64_t src_elements_alignedx4 = total_m * src.Height() * src.Slices() * 4;
   const uint64_t dst_bytes = dst_elements_alignedx4 * float_size;
   const uint64_t src_bytes = src_elements_alignedx4 * float_size;
-  const uint64_t weight_bytes =
-      (weights0.shape.DimensionsProduct() + weights1.shape.DimensionsProduct()) * float_size;
+  const uint64_t weight_bytes = static_cast<uint64_t>(weights0.shape.DimensionsProduct() +
+                                                      weights1.shape.DimensionsProduct()) *
+                                float_size;
 
   ComputeTask gpu_task;
   gpu_task.Init(std::move(conv));
@@ -264,6 +279,7 @@ absl::Status TestConvSoftmaxConvPerformance(const BHWC& dst_shape, int src_ch0, 
   ABSL_RETURN_IF_ERROR(gpu_task.SetSrcTensor(&src, 0));
   ABSL_RETURN_IF_ERROR(gpu_task.SetDstTensor(&dst, 0));
   ABSL_RETURN_IF_ERROR(gpu_task.UpdateParams());
+  ABSL_RETURN_IF_ERROR(gpu_task.Tune(TuningType::kFast, &device));
 
   id<MTLCommandQueue> command_queue = [device.device() newCommandQueue];
   for (int i = 0; i < 5; ++i) {
@@ -969,15 +985,18 @@ absl::Status ConvMoEPerfTest(int seq_size, int src_channels, int dst_channels, i
   return absl::OkStatus();
 }
 
-absl::Status ConvSoftmaxConvPerfTest() {
+absl::Status ConvSoftmaxConvPerfTest(const BHWC& src_shape, int interm_channels, int dst_channels) {
   const auto precision = CalculationsPrecision::kF16;
+  const int resolved_dst_ch = dst_channels > 0 ? dst_channels : src_shape.c;
+  const Layout layout = src_shape.b > 1 ? Layout::kBHWC : Layout::kHWC;
   OperationDef op_def;
   auto data_type = DeduceDataTypeFromPrecision(precision);
-  op_def.src_tensors.push_back({data_type, TensorStorageType::kBuffer, Layout::kHWC});
-  op_def.dst_tensors.push_back({data_type, TensorStorageType::kBuffer, Layout::kHWC});
+  op_def.src_tensors.push_back({data_type, TensorStorageType::kBuffer, layout});
+  op_def.dst_tensors.push_back({data_type, TensorStorageType::kBuffer, layout});
 
+  const BHWC dst_shape(src_shape.b, src_shape.h, src_shape.w, resolved_dst_ch);
   ABSL_RETURN_IF_ERROR(
-      TestConvSoftmaxConvPerformance(BHWC(1, 16, 4096, 40), 40, 4096, op_def, precision));
+      TestConvSoftmaxConvPerformance(dst_shape, src_shape.c, interm_channels, op_def, precision));
 
   return absl::OkStatus();
 }
