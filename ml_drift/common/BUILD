@@ -36,6 +36,24 @@ cc_library(
 )
 
 cc_library(
+    name = "flatbuffer_verifier",
+    hdrs = ["flatbuffer_verifier.h"],
+    deps = ["@flatbuffers//:runtime_cc"],
+)
+
+cc_test(
+    name = "flatbuffer_verifier_test",
+    srcs = ["flatbuffer_verifier_test.cc"],
+    deps = [
+        ":flatbuffer_verifier",
+        ":gpu_model_cc_fbs",
+        "//ml_drift/common/task:serialization_base_cc_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_library(
     name = "gpu_info",
     srcs = ["gpu_info.cc"],
     hdrs = ["gpu_info.h"],

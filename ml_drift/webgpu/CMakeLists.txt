@@ -319,6 +319,7 @@ target_link_libraries(mld_webgpu_inference_context
     absl::time
     flatbuffers
     mld_common_data_type
+    mld_common_flatbuffer_verifier
     mld_common_gpu_info
     mld_common_gpu_model
     mld_common_gpu_model_cc_fbs
