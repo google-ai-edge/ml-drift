@@ -864,12 +864,10 @@ class WeightsManager {
     // The batch size will be fixed with a default value.
     kDefaultBatch,
 
-    // The total weight size in each batch is capped at the size of the largest
-    // individual weight, though we have a minimum batch size to avoid too many
-    // small batches.
-    //
-    // This strategy is LLM friendly, because LLM's un-embedding matrix is
-    // larger than other weights.
+    // Caps each batch's total weight size at min(256 MiB, 10% of total shared
+    // tensor size), falling back to the largest individual weight when that cap
+    // is 0. Individual weights exceeding the cap are placed in single-op
+    // batches without inflating subsequent batches.
     kBatchByMaxWeightSize,
   };
 

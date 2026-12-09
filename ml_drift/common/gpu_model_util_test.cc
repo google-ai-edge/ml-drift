@@ -14,6 +14,7 @@
 
 #include "ml_drift/common/gpu_model_util.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <variant>
@@ -766,6 +767,60 @@ TEST(GpuModelUtilTest,
   EXPECT_THAT(
       GraphToGpuModel(graph, create_info, gpu_info, &gpu_model),
       ::absl_testing::StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+struct TestWeightsManager : public WeightsManager {
+  using WeightsManager::BatchGpuOperations;
+};
+
+std::vector<WeightsManager::WeightsPrepOperationInfo> MakeWeightPrepOps(
+    const std::vector<size_t>& sizes) {
+  std::vector<WeightsManager::WeightsPrepOperationInfo> ops;
+  ops.reserve(sizes.size());
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    ops.push_back({.main_model_weight_id = static_cast<ValueId>(i),
+                   .size = sizes[i]});
+  }
+  return ops;
+}
+
+std::vector<size_t> GetBatchSizes(
+    const std::vector<std::vector<WeightsManager::WeightsPrepOperationInfo>>&
+        batches) {
+  std::vector<size_t> batch_sizes;
+  batch_sizes.reserve(batches.size());
+  for (const auto& batch : batches) {
+    batch_sizes.push_back(batch.size());
+  }
+  return batch_sizes;
+}
+
+TEST(GpuModelUtilTest,
+     WeightsManagerBatchByMaxWeightSizeDoesNotInflateForOutlier) {
+  constexpr size_t kMiB = 1024 * 1024;
+  // Cap is 200 MiB / 10 = 20 MiB. The 128 MiB outlier gets its own batch
+  // without inflating the cap for the remaining 10 MiB weights.
+  auto batches = TestWeightsManager::BatchGpuOperations(
+      MakeWeightPrepOps(
+          {128 * kMiB, 10 * kMiB, 10 * kMiB, 10 * kMiB, 10 * kMiB}),
+      WeightsManager::ScheduleStrategy::kBatchByMaxWeightSize, 200 * kMiB);
+  EXPECT_THAT(GetBatchSizes(batches), ::testing::ElementsAre(1, 2, 2));
+
+  // Cap saturates at 256 MiB for large models even with a >256 MiB outlier.
+  auto large_batches = TestWeightsManager::BatchGpuOperations(
+      MakeWeightPrepOps({300 * kMiB, 200 * kMiB, 200 * kMiB}),
+      WeightsManager::ScheduleStrategy::kBatchByMaxWeightSize,
+      size_t{3000} * kMiB);
+  EXPECT_THAT(GetBatchSizes(large_batches), ::testing::ElementsAre(1, 1, 1));
+}
+
+TEST(GpuModelUtilTest,
+     WeightsManagerBatchByMaxWeightSizeFallsBackWhenTotalSizeIsZero) {
+  auto batches = TestWeightsManager::BatchGpuOperations(
+      MakeWeightPrepOps({30, 10, 10, 20}),
+      WeightsManager::ScheduleStrategy::kBatchByMaxWeightSize,
+      /*total_shared_tensor_size=*/0);
+  EXPECT_THAT(GetBatchSizes(batches), ::testing::ElementsAre(1, 2, 1));
 }
 
 }  // namespace
