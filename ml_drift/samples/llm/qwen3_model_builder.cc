@@ -332,87 +332,19 @@ TensorDescriptor GetVCacheTensorDescriptor(DataType data_type, int cache_size,
 // v:       {1, batch_size * number_of_kv_heads, sequence_size, head_dimension}
 // cache_k: {1, 1, 1, linear_elements_o4i4}
 // cache_v: {1, 1, 1, linear_elements_i4o4}
-void UpdateKVCache(BuildContext& ctx, const TensorHandle& k,
-                   const TensorHandle& v, const TensorHandle& cache_k,
-                   const TensorHandle& cache_v) {
-  std::string code = absl::Substitute(R"(
-MAIN_FUNCTION($$0) {
-  int X = ucl::GetGlobalId<0>();
-  int Y = ucl::GetGlobalId<1>();
-  int S = ucl::GetGlobalId<2>();
-  if (X >= args.src_k.Width() || Y >= args.batch_size || S >= args.src_k.Slices()) {
-    return;
-  }
-  int token_index_offset = args.params.Read($0);
-  int active_tokens = args.params.Read($1);
-  int token_index = token_index_offset + X;
-  if (token_index >= args.cache_size || token_index >= active_tokens) {
-    return;
-  }
-
-  args.src_k::type value_k = args.src_k.Read(X, Y, S);
-  args.src_v::type value_v = args.src_v.Read(X, Y, S);
-  {
-    // cache_k - kOSpatialIOGroupO4I4 layout, O - cache_size, I - head_size
-    int k_o = token_index;
-    int k_o_slice = k_o / 4;
-    int k_o4_index = k_o % 4;
-    int k_i = S * 4;
-    int k_i_slice = k_i / 4;
-    int k_sp = Y;
-    int i_slices = (args.head_size + 3) / 4;
-    int o_slices = (args.cache_size + 3) / 4;
-    int k_index = ((k_sp * i_slices + k_i_slice) * o_slices + k_o_slice) * 4 + k_o4_index;
-    args.cache_k.WriteLinear(value_k, k_index);
-  }
-  {
-    // cache_v - kOSpatialIOGroupI4O4 layout, O - head_size, I - cache_size
-    int v_o = S * 4;
-    int v_o_slice = v_o / 4;
-    int v_i = token_index;
-    int v_i_slice = v_i / 4;
-    int v_i4_index = v_i % 4;
-    int v_sp = Y;
-    int i_slices = (args.cache_size + 3) / 4;
-    int o_slices = (args.head_size + 3) / 4;
-    int v_index = ((v_sp * i_slices + v_i_slice) * o_slices + v_o_slice) * 4 + v_i4_index;
-    args.cache_v.WriteLinear(value_v, v_index);
-  }
-})",
-                                      LlmRuntimeParams::kTokenOffsetIndex,
-                                      LlmRuntimeParams::kActiveTokensIndex);
-
-  class AddValuesToCacheOp : public GPUOperation {
-   public:
-    AddValuesToCacheOp() = default;
-    int3 GetGridSize() const override {
-      return int3(src_[0]->Width(), batch_size_, src_[0]->Slices());
-    }
-    int batch_size_ = 1;
-  };
-
+absl::Status UpdateKVCache(BuildContext& ctx, const TensorHandle& k,
+                           const TensorHandle& v, const TensorHandle& cache_k,
+                           const TensorHandle& cache_v) {
   const int kv_heads_count = k.tensor_desc.GetBHWCShape().h;
-  AddValuesToCacheOp custom_op;
-  custom_op.batch_size_ = kv_heads_count;
-  custom_op.args_.AddInt("cache_size", ctx.config.cache_size);
-  custom_op.args_.AddInt("batch_size", kv_heads_count);
-  custom_op.args_.AddInt("head_size", ctx.config.head_dimension);
-  custom_op.AddSrcTensor("src_k", k.tensor_desc);
-  custom_op.AddSrcTensor("src_v", v.tensor_desc);
-  BufferDescriptor params_buffer;
-  params_buffer.element_type = DataType::kInt32;
-  params_buffer.element_size = 1;
-  custom_op.AddSrcBuffer("params", params_buffer);
-  custom_op.AddDstTensor("cache_k", cache_k.tensor_desc);
-  custom_op.AddDstTensor("cache_v", cache_v.tensor_desc);
-  custom_op.code_ = code;
-  custom_op.write_size_ = k.tensor_desc.GetMemorySizeInBytes() +
-                          v.tensor_desc.GetMemorySizeInBytes();
-
-  ctx.AddGpuOperation(
-      {k, v, ctx.params_i32}, {cache_k, cache_v},
-      std::make_unique<AddValuesToCacheOp>(std::move(custom_op)),
-      "cache_update");
+  return ctx.builder
+      .AppendOp("UpdateKVCache", {k, v, ctx.params_i32, cache_k, cache_v},
+                {{"cache_size", ctx.config.cache_size},
+                 {"global_cache_size", ctx.config.cache_size},
+                 {"batch_size", kv_heads_count},
+                 {"head_size", ctx.config.head_dimension},
+                 {"token_offset_index", LlmRuntimeParams::kTokenOffsetIndex},
+                 {"active_tokens_index", LlmRuntimeParams::kActiveTokensIndex}})
+      .status();
 }
 
 // Standard Q/K/V layout transformation: reshapes and transposes heads/tokens.
@@ -853,12 +785,13 @@ TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
 //   4. Compute scaled dot-product attention scores with causal masking
 //   5. Apply softmax and weighted sum over V
 //   6. Output linear projection (.o_proj)
-TensorHandle SelfAttention(BuildContext& ctx, const TensorHandle& src,
-                           const TensorHandle& attention_mask,
-                           const TensorHandle& position_ids,
-                           const std::string& name, int layer_i,
-                           const TensorHandle& k_cache_in,
-                           const TensorHandle& v_cache_in) {
+absl::StatusOr<TensorHandle> SelfAttention(BuildContext& ctx,
+                                           const TensorHandle& src,
+                                           const TensorHandle& attention_mask,
+                                           const TensorHandle& position_ids,
+                                           const std::string& name, int layer_i,
+                                           const TensorHandle& k_cache_in,
+                                           const TensorHandle& v_cache_in) {
   const int q_channels = ctx.config.head_dimension * ctx.config.number_of_heads;
   const int kv_channels =
       ctx.config.head_dimension * ctx.config.number_of_kv_heads;
@@ -888,7 +821,7 @@ TensorHandle SelfAttention(BuildContext& ctx, const TensorHandle& src,
     q = ctx.SplitRoPEConcat(q, position_ids, rope_attr);
     k = ctx.SplitRoPEConcat(k, position_ids, rope_attr);
 
-    UpdateKVCache(ctx, k, v, k_cache_in, v_cache_in);
+    ABSL_RETURN_IF_ERROR(UpdateKVCache(ctx, k, v, k_cache_in, v_cache_in));
   }
 
   const int cache_size = ctx.config.cache_size;
@@ -949,19 +882,18 @@ TensorHandle SelfAttention(BuildContext& ctx, const TensorHandle& src,
 // A single Transformer layer in Qwen 3:
 //   1. Attention block with RMSNorm before attention, with residual link.
 //   2. MLP (FeedForward) block with RMSNorm before MLP, with residual link.
-TensorHandle TransformerLayer(BuildContext& ctx, const TensorHandle& src,
-                              const TensorHandle& attention_mask,
-                              const TensorHandle& position_ids,
-                              const std::string& name, int layer_i,
-                              const TensorHandle& k_cache_in,
-                              const TensorHandle& v_cache_in) {
+absl::StatusOr<TensorHandle> TransformerLayer(
+    BuildContext& ctx, const TensorHandle& src,
+    const TensorHandle& attention_mask, const TensorHandle& position_ids,
+    const std::string& name, int layer_i, const TensorHandle& k_cache_in,
+    const TensorHandle& v_cache_in) {
   TensorHandle residual = src;
 
   // 1. Attention Block
   TensorHandle x = RMSNorm(ctx, src, absl::StrCat(name, ".input_layernorm"));
-  x = SelfAttention(ctx, x, attention_mask, position_ids,
-                    absl::StrCat(name, ".self_attn"), layer_i, k_cache_in,
-                    v_cache_in);
+  ABSL_ASSIGN_OR_RETURN(x, SelfAttention(ctx, x, attention_mask, position_ids,
+                                         absl::StrCat(name, ".self_attn"),
+                                         layer_i, k_cache_in, v_cache_in));
   x = ctx.Add(x, residual);
 
   // 2. Feed-Forward / MLP Block
@@ -1080,9 +1012,10 @@ absl::Status Qwen3ModelBuilder::BuildModelInternal(
 
   // 3. Transformer Layers Stack
   for (int i = 0; i < config_.stack_size; ++i) {
-    x = TransformerLayer(ctx, x, attention_mask, position_ids,
-                         absl::StrCat("model.layers.", i), i,
-                         k_caches_in_handles[i], v_caches_in_handles[i]);
+    ABSL_ASSIGN_OR_RETURN(
+        x, TransformerLayer(ctx, x, attention_mask, position_ids,
+                            absl::StrCat("model.layers.", i), i,
+                            k_caches_in_handles[i], v_caches_in_handles[i]));
   }
 
   // 4. Final Normalization
