@@ -23,6 +23,7 @@
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/kernels/tests/kernel_test.h"
 #include "ml_drift/common/kernels/tests/mean_stddev_normalization_test_util.h"
+#include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/testing_util.h"
 
@@ -45,8 +46,20 @@ TEST_P(MeanStddevGroupTest, HWCGroupNormalizationTest) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
                  << " storage type: " << ToString(storage);
   }
-  ABSL_ASSERT_OK(
-      HWCGroupNormalizationTest(*exec_env, data_type, storage, group_size));
+  ABSL_ASSERT_OK(HWCGroupNormalizationTest(*exec_env, data_type, storage, group_size,
+                                      BHWC(1, 6, 32, 24)));
+}
+
+TEST_P(MeanStddevGroupTest, HWCGroupNormalizationNarrowTest) {
+  auto [data_type, storage, group_size] = GetParam();
+  if (!exec_env->IsStorageSupported(storage, data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage);
+  }
+  ABSL_ASSERT_OK(HWCGroupNormalizationTest(*exec_env, data_type, storage, group_size,
+                                      BHWC(1, 300, 1, 24)));
+  ABSL_ASSERT_OK(HWCGroupNormalizationTest(*exec_env, data_type, storage, group_size,
+                                      BHWC(1, 150, 2, 24)));
 }
 
 TEST_P(MeanStddevGroupTest, HWCGroupNormalizationBatchTest) {

@@ -233,10 +233,24 @@ std::string GetFullyConnectedOIO4KernelCode(
                             conv_params.block_size.w * conv_params.block_size.h;
   const int wave_size = gpu_info.IsApiOpenCl() && gpu_info.IsMali() ? 16 : 32;
   const bool use_wave_reduce = /*DISABLED*/ false && wg_size.x % wave_size == 0;
+  const bool use_sub_wave_reduce =
+      /*DISABLED*/ false && !use_wave_reduce && wg_size.x > 1 &&
+      wg_size.x < wave_size && (wg_size.x & (wg_size.x - 1)) == 0 &&
+      wave_size % wg_size.x == 0;
 
   std::string c;
-  if (gpu_info.IsApiOpenCl() && use_wave_reduce) {
+  if (gpu_info.IsApiOpenCl() && (use_wave_reduce || use_sub_wave_reduce)) {
     c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+    if (use_sub_wave_reduce) {
+      c +=
+          "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : "
+          "enable\n";
+      if (gpu_info.SupportsExtension("cl_khr_subgroup_extended_types")) {
+        c +=
+            "#pragma OPENCL EXTENSION cl_khr_subgroup_extended_types : "
+            "enable\n";
+      }
+    }
   }
   c += "MAIN_FUNCTION($0) {\n";
   c += "  int local_x = ucl::GetLocalId<0>();\n";
@@ -297,8 +311,9 @@ std::string GetFullyConnectedOIO4KernelCode(
                                       conv_params.weights_type);
   } else if (fc::IsScalarQuantized(conv_params.weights_type,
                                    conv_params.scale_zp_shape)) {
-    c += fc::ReadScaleZeroPointScalar(conv_params.has_zero_point,
-                                      conv_params.weights_type);
+    c += fc::ReadScaleZeroPointScalar(
+        conv_params.has_zero_point, conv_params.weights_type,
+        conv_params.has_scalar_scale, conv_params.has_scalar_zero_point);
   }
   const bool late_weights_scaling =
       fc::IsQuantized(conv_params.weights_type) && block_spatial == 1;
@@ -405,7 +420,32 @@ std::string GetFullyConnectedOIO4KernelCode(
   c += "  int reduce_id = local_x;\n";
   int3 reduce_wg_size = wg_size;
   std::string load_check;
-  if (use_wave_reduce) {
+  if (use_sub_wave_reduce) {
+    const bool shuffle_vec4 =
+        gpu_info.IsApiMetal() || gpu_info.IsApiWebGpu() || gpu_info.IsGlsl() ||
+        (gpu_info.IsApiOpenCl() &&
+         gpu_info.SupportsExtension("cl_khr_subgroup_extended_types"));
+    for (int delta = wg_size.x / 2; delta > 0; delta /= 2) {
+      const std::string delta_str = std::to_string(delta) + "u";
+      for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
+        const std::string r_name = "r_sp" + std::to_string(sp_id);
+        if (shuffle_vec4) {
+          c += "  " + r_name + " += ucl::SubGroupShuffleDown(" + r_name + ", " +
+               delta_str + ");\n";
+        } else {
+          c += "  " + r_name + ".x += ucl::SubGroupShuffleDown(" + r_name +
+               ".x, " + delta_str + ");\n";
+          c += "  " + r_name + ".y += ucl::SubGroupShuffleDown(" + r_name +
+               ".y, " + delta_str + ");\n";
+          c += "  " + r_name + ".z += ucl::SubGroupShuffleDown(" + r_name +
+               ".z, " + delta_str + ");\n";
+          c += "  " + r_name + ".w += ucl::SubGroupShuffleDown(" + r_name +
+               ".w, " + delta_str + ");\n";
+        }
+      }
+    }
+    reduce_wg_size.x = 1;
+  } else if (use_wave_reduce) {
     for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
       const std::string r_name = "r_sp" + std::to_string(sp_id);
       c += "  " + r_name + ".x = ucl::SubGroupReduceAdd(" + r_name + ".x);\n";
@@ -434,9 +474,39 @@ std::string GetFullyConnectedOIO4KernelCode(
       const int first = group * local_batch_size;
       const int last =
           std::min(block_spatial - 1, first + local_batch_size - 1);
-      c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
-                                "reduce_id", std::to_string(reduce_wg_size.x),
-                                "temp", load_check);
+      if (use_wave_reduce && reduce_wg_size.x <= 32) {
+        // Single-barrier linear combine across waves (also supports
+        // non-power-of-two wave counts such as 160/192/320/480/640/768
+        // threads).
+        const std::string r_size = std::to_string(reduce_wg_size.x);
+        for (int sp_id = first; sp_id <= last; ++sp_id) {
+          const std::string local_mem =
+              local_batch_size == 1
+                  ? "temp"
+                  : "temp[" + std::to_string(sp_id - first) + "]";
+          c += "  if (" + load_check + ") {\n";
+          c += "    " + local_mem + "[local_y * " + r_size +
+               " + reduce_id] = r_sp" + std::to_string(sp_id) + ";\n";
+          c += "  }\n";
+        }
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+        c += "  if (local_x == 0) {\n";
+        for (int w = 1; w < reduce_wg_size.x; ++w) {
+          for (int sp_id = first; sp_id <= last; ++sp_id) {
+            const std::string local_mem =
+                local_batch_size == 1
+                    ? "temp"
+                    : "temp[" + std::to_string(sp_id - first) + "]";
+            c += "    r_sp" + std::to_string(sp_id) + " += " + local_mem +
+                 "[local_y * " + r_size + " + " + std::to_string(w) + "];\n";
+          }
+        }
+        c += "  }\n";
+      } else {
+        c += fc::GetReductionCode(first, last, local_batch_size, "local_y",
+                                  "reduce_id", std::to_string(reduce_wg_size.x),
+                                  "temp", load_check);
+      }
       if (group != upload_groups - 1) {
         c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
       }
@@ -566,6 +636,10 @@ FullyConnectedOI CreateFullyConnectedOI(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.src_n = GetSrcN(weights);
   conv_params.runtime_check = runtime_check;
   conv_params.batched_weights = weights.shape.h != 1;
@@ -617,6 +691,10 @@ FullyConnectedOI CreateFullyConnectedOIWeightsBatchIds(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.src_n = GetSrcN(weights);
   conv_params.block_size =
       fc::GetBlockSize(dst_shape_ptr, conv_params.batched_weights);
@@ -646,6 +724,10 @@ FullyConnectedOI CreateFullyConnectedOIInt4Sparse2x4(
   conv_params.has_bias = bias != nullptr;
   conv_params.has_zero_point =
       weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.sparse_2x4 = true;
   conv_params.src_n = 2;
 

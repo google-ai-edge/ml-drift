@@ -26,6 +26,10 @@ namespace ml_drift {
 absl::Status FullyConnectedInt8Test(TestExecutionEnvironment& env,
                                     CalculationsPrecision precision,
                                     TensorStorageType storage);
+absl::Status FullyConnectedInt8SingleScaleTensorTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage, int dst_channels, bool with_zero_point,
+    bool use_scalar_scale = false, bool use_scalar_zero_point = false);
 absl::Status FullyConnectedInt8BlockwiseAttributesTest(
     TestExecutionEnvironment& env, CalculationsPrecision precision,
     TensorStorageType storage);

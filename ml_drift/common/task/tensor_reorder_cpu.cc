@@ -42,6 +42,8 @@
 #include <immintrin.h>  // NOLINT
 #if defined(_MSC_VER)
 #include <intrin.h>
+#else
+#include <cpuid.h>
 #endif
 #define MLD_TENSOR_REORDER_X86_F16C 1
 #else
@@ -808,23 +810,43 @@ void ConstantPadImpl(const T* src, T* dst, absl::Span<const size_t> shape,
 }
 
 #if MLD_TENSOR_REORDER_X86_F16C
+#if !defined(_MSC_VER)
+__attribute__((target("xsave"), noinline)) uint64_t ReadXcr0() {
+  return _xgetbv(0);
+}
+#endif
+
 // True if the CPU has AVX and F16C and the OS preserves the YMM registers.
 bool HasAvxAndF16c() {
+  // Query CPUID directly rather than calling __builtin_cpu_supports(): the
+  // builtin references compiler-rt's __cpu_model, which fails to link in
+  // MSVC-style builds and pulls in __cpu_indicator_init as a static
+  // initializer on Linux/ELF builds.
+  uint32_t ecx = 0;
 #if defined(_MSC_VER)
-  // __builtin_cpu_supports() needs compiler runtime symbols (__cpu_model) that
-  // are not linked in MSVC-style builds, so query CPUID directly.
   int info[4];
+  __cpuid(info, 0);
+  if (info[0] < 1) return false;
   __cpuid(info, 1);
-  constexpr int kOsxsave = 1 << 27;
-  constexpr int kAvx = 1 << 28;
-  constexpr int kF16c = 1 << 29;
-  constexpr int kNeeded = kOsxsave | kAvx | kF16c;
-  if ((info[2] & kNeeded) != kNeeded) return false;
-  // XCR0 bits 1 and 2: the OS saves the XMM and YMM state.
-  return (_xgetbv(0) & 0x6) == 0x6;
+  ecx = static_cast<uint32_t>(info[2]);
 #else
-  return __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+  unsigned int eax = 0, ebx = 0, ecx_u = 0, edx = 0;
+  if (!__get_cpuid(1, &eax, &ebx, &ecx_u, &edx)) return false;
+  ecx = ecx_u;
 #endif
+  constexpr uint32_t kXsave = 1u << 26;
+  constexpr uint32_t kOsxsave = 1u << 27;
+  constexpr uint32_t kAvx = 1u << 28;
+  constexpr uint32_t kF16c = 1u << 29;
+  constexpr uint32_t kNeeded = kXsave | kOsxsave | kAvx | kF16c;
+  if ((ecx & kNeeded) != kNeeded) return false;
+  // XCR0 bits 1 and 2: the OS saves the XMM and YMM state.
+#if defined(_MSC_VER)
+  const uint64_t xcr0 = _xgetbv(0);
+#else
+  const uint64_t xcr0 = ReadXcr0();
+#endif
+  return (xcr0 & 0x6) == 0x6;
 }
 
 __attribute__((target("avx,f16c"))) void ConvertF32ToF16F16c(const float* src,

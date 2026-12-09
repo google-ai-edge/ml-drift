@@ -139,6 +139,28 @@ cc_test(
     ],
 )
 
+mld_kernel_test(
+    name = "conv_softmax_conv_nax_test",
+    srcs = ["conv_softmax_conv_nax_test.cc"],
+    platforms = [
+        "ios",
+        "mac",
+    ],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:conv_softmax_conv_nax",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:testing_ref_ops",
+        "//ml_drift/common/task:testing_util",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 cc_test(
     name = "dw7x7_conv2to6_concat_conv8to8_test",
     srcs = [

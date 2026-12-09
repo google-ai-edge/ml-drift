@@ -182,8 +182,8 @@ struct AdrenoInfo {
   }
 };
 
-// This has a small selection of AMD GPUs needed for the IsNavi10() and
-// IsVega20() checks in AMDInfo.
+// This has a small selection of AMD GPUs needed for the IsNavi10(),
+// IsVega20(), and IsXclipse() checks in AMDInfo.
 enum class AMDGpu {
   kUnknown,
   kRadeonProVegaII,
@@ -192,6 +192,7 @@ enum class AMDGpu {
   kRadeonRX5700,
   kRadeonPro5700,
   kRadeonProW5700,
+  kXclipse,
 };
 
 enum class AMDArchitecture {
@@ -222,6 +223,7 @@ struct AMDInfo {
   bool IsArchitectureOrNewer(AMDArchitecture arch) const;
   bool IsNavi10() const;
   bool IsVega20() const;
+  bool IsXclipse() const;
 };
 
 enum class AppleGpu {
@@ -331,6 +333,11 @@ struct AppleInfo {
   Family GetGpuFamily() const;
   int compute_units = -1;
 };
+
+// Returns the canonical lower-case description of `gpu_type` (for example
+// "apple m5 max"), which AppleInfo parses back to `gpu_type`. Returns an empty
+// string for AppleGpu::kUnknown.
+std::string GetAppleGpuDescription(AppleGpu gpu_type);
 
 enum class BroadcomGpu {
   kUnknown,
@@ -1045,6 +1052,7 @@ struct GpuInfo {
                          // this GPU
 
   bool SupportsWaveMatMulOp(const WaveMatMulOpDescriptor& op_descriptor) const;
+  bool SupportsAppleWaveMatrix16x16x16() const;
 
   AdrenoInfo adreno_info;
   AMDInfo amd_info;

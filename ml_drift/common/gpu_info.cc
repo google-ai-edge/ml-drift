@@ -588,6 +588,7 @@ AMDGpu GetAMDGpu(const std::string& gpu_description) {
       {"radeon rx 5700", AMDGpu::kRadeonRX5700},
       {"radeon pro 5700", AMDGpu::kRadeonPro5700},
       {"radeon pro w5700", AMDGpu::kRadeonProW5700},
+      {"xclipse", AMDGpu::kXclipse},
   };
   for (const auto& v : kMapping) {
     if (gpu_description.find(v.first) != std::string::npos) {
@@ -682,8 +683,16 @@ bool AMDInfo::IsVega20() const {
   return amd_gpu == AMDGpu::kRadeonProVegaII || amd_gpu == AMDGpu::kRadeonVII;
 }
 
-AppleInfo::AppleInfo(const std::string& gpu_description) {
-  const std::vector<std::pair<std::string, AppleGpu>> kMapping = {
+bool AMDInfo::IsXclipse() const { return amd_gpu == AMDGpu::kXclipse; }
+
+namespace {
+
+using AppleGpuMapping = std::vector<std::pair<std::string, AppleGpu>>;
+
+// Lower-case descriptions recognized by AppleInfo, paired with the GPU each
+// one identifies.
+const AppleGpuMapping& GetAppleGpuMapping() {
+  static const AppleGpuMapping* const kMapping = new AppleGpuMapping{
       {"apple a7", AppleGpu::kA7},
       {"apple a8", AppleGpu::kA8},
       {"apple a8x", AppleGpu::kA8X},
@@ -726,9 +735,22 @@ AppleInfo::AppleInfo(const std::string& gpu_description) {
       {"apple m5 ultra", AppleGpu::kM5Ultra},
       {"apple m6", AppleGpu::kM6},
   };
+  return *kMapping;
+}
+
+}  // namespace
+
+std::string GetAppleGpuDescription(AppleGpu gpu_type) {
+  for (const auto& [description, gpu] : GetAppleGpuMapping()) {
+    if (gpu == gpu_type) return description;
+  }
+  return "";
+}
+
+AppleInfo::AppleInfo(const std::string& gpu_description) {
   gpu_type = AppleGpu::kUnknown;
   std::string gpu_name = "";
-  for (const auto& v : kMapping) {
+  for (const auto& v : GetAppleGpuMapping()) {
     if (gpu_description.find(v.first) != std::string::npos &&
         v.first.size() > gpu_name.size()) {
       gpu_name = v.first;
@@ -2165,6 +2187,13 @@ bool GpuInfo::SupportsWaveMatMulOp(
     const WaveMatMulOpDescriptor& op_descriptor) const {
   return std::find(wave_mat_mul_ops.begin(), wave_mat_mul_ops.end(),
                    op_descriptor) != wave_mat_mul_ops.end();
+}
+
+bool GpuInfo::SupportsAppleWaveMatrix16x16x16() const {
+  return IsApiMetal() && IsApple() &&
+         apple_info.gpu_family >= AppleInfo::Family::kApple10 &&
+         metal_info.IsMslVersionEqualOrHigher(4, 0) &&
+         metal_info.supports_mpp_cooperative_tensor_inputs;
 }
 
 bool GpuInfo::IsApiOpenGl() const { return gpu_api == GpuApi::kOpenGl; }

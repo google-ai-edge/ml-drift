@@ -68,6 +68,8 @@ class ConvWaveMatrix : public GPUOperation {
     WeightsDescription weights_desc;         // only used for ExternalWeights
     OHWI scale_zp_shape = OHWI(1, 1, 1, 1);  // only used for ExternalWeights
     bool has_zero_point = false;             // only used for ExternalWeights
+    bool has_scalar_scale = false;           // only used for ExternalWeights
+    bool has_scalar_zero_point = false;      // only used for ExternalWeights
     int src_group_slices = 0;                // only used for ExternalWeights
     CalculationsPrecision precision = CalculationsPrecision::kF32;
     DataType weights_data_type;

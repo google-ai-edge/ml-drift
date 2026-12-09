@@ -533,7 +533,9 @@ class ConvCodeGenerator {
           // scalar quantization
           c += fc::ReadScaleZeroPointScalar(
               conv_params_.has_zero_point,
-              fc::GetDataTypeForWeights(conv_params_.weights_desc.type));
+              fc::GetDataTypeForWeights(conv_params_.weights_desc.type),
+              conv_params_.has_scalar_scale,
+              conv_params_.has_scalar_zero_point);
         }
       }
     }
@@ -3990,7 +3992,12 @@ ConvGeneric CreateConvGenericExternalWeights(
   ConvGeneric::ConvParams conv_params;
   conv_params.weights_desc = weights.desc;
   conv_params.scale_zp_shape = weights.scale_zp_shape;
-  conv_params.has_zero_point = weights.zero_point != nullptr;
+  conv_params.has_zero_point =
+      weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+  conv_params.has_scalar_scale =
+      weights.scale == nullptr && weights.scalar_scale.has_value();
+  conv_params.has_scalar_zero_point =
+      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
   conv_params.src_group_slices =
       DivideRoundUp(weights.shape.i, 4) / weights.scale_zp_shape.i;
   conv_params.weights_data_type = DeduceDataTypeFromPrecision(precision);

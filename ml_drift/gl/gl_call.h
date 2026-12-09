@@ -17,6 +17,7 @@
 
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -99,14 +100,20 @@ absl::Status CallAndCheckError(const std::string& context, F func,
 #define ML_DRIFT_INTERNAL_STRINGIFY(x) ML_DRIFT_INTERNAL_STRINGIFY_HELPER(x)
 #define ML_DRIFT_FILE_LINE __FILE__ ":" ML_DRIFT_INTERNAL_STRINGIFY(__LINE__)
 
-#define ML_DRIFT_CALL_GL(method, ...)                  \
-  ::ml_drift::gl::gl_call_internal::CallAndCheckError( \
-      #method " in " ML_DRIFT_FILE_LINE, method,       \
+#define ML_DRIFT_CALL_GL(method, ...)                         \
+  ::ml_drift::gl::gl_call_internal::CallAndCheckError(        \
+      #method " in " ML_DRIFT_FILE_LINE,                      \
+      [](auto&&... args) -> decltype(auto) {                  \
+        return method(std::forward<decltype(args)>(args)...); \
+      },                                                      \
       ::ml_drift::gl::GetOpenGlErrors, __VA_ARGS__)
 
-#define ML_DRIFT_CALL_EGL(method, ...)                 \
-  ::ml_drift::gl::gl_call_internal::CallAndCheckError( \
-      #method " in " ML_DRIFT_FILE_LINE, method,       \
+#define ML_DRIFT_CALL_EGL(method, ...)                        \
+  ::ml_drift::gl::gl_call_internal::CallAndCheckError(        \
+      #method " in " ML_DRIFT_FILE_LINE,                      \
+      [](auto&&... args) -> decltype(auto) {                  \
+        return method(std::forward<decltype(args)>(args)...); \
+      },                                                      \
       ::ml_drift::gl::GetEglError, __VA_ARGS__)
 
 }  // namespace gl

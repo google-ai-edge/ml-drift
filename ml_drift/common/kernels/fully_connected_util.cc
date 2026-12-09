@@ -122,14 +122,26 @@ std::string ReadScaleZeroPointLinear(const std::string& o_slice,
 }
 
 std::string ReadScaleZeroPointScalar(bool has_zero_point,
-                                     DataType weights_type) {
+                                     DataType weights_type,
+                                     bool has_scalar_scale,
+                                     bool has_scalar_zero_point) {
   std::string c;
   const int range_shift = GetRangeShift(weights_type);
-  c += "  w_scale = "
-       "ucl::Convert<Type>(ucl::Init<float4>(args.scale));\n";
+  if (has_scalar_scale) {
+    c += "  w_scale = "
+         "ucl::Convert<Type>(ucl::Init<float4>(args.scale));\n";
+  } else {
+    c += "  w_scale = args.weights_scale.Read(0);\n";
+    c += "  w_scale = ucl::Init<Type>(w_scale.x);\n";
+  }
   if (has_zero_point) {
-    c += "  Type w_zp = "
-         "ucl::Convert<Type>(ucl::Init<float4>(args.zero_point));\n";
+    if (has_scalar_zero_point) {
+      c += "  Type w_zp = "
+           "ucl::Convert<Type>(ucl::Init<float4>(args.zero_point));\n";
+    } else {
+      c += "  Type w_zp = args.weights_zero_point.Read(0);\n";
+      c += "  w_zp = ucl::Init<Type>(w_zp.x);\n";
+    }
     c += "  w_bias = -w_scale * (ucl::Init<Type>(" +
          std::to_string(range_shift) + ") + w_zp);\n";
   } else {

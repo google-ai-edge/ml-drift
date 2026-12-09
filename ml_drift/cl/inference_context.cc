@@ -191,6 +191,13 @@ void InferenceContext::ExecutionHints::Init(const GpuInfo& gpu_info) {
     flush_period =
         gpu_info.powervr_info.IsBetterThan(PowerVRGpu::kRogueGm9xxx) ? 16 : 4;
   }
+  if (gpu_info.IsAMD() && gpu_info.amd_info.IsXclipse()) {
+    need_flush = true;
+    flush_periodically = true;
+    // Samsung Xclipse OpenCL drivers can silently drop or corrupt kernel
+    // dispatches when large graphs are enqueued without periodic flushing.
+    flush_period = 64;
+  }
   // clvk has inside to know when to flush, do not do it at the application
   // level.
   if (gpu_info.IsApiOpenCl() && gpu_info.opencl_info.IsCLVK()) {

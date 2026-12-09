@@ -220,6 +220,19 @@ AppleInfo GetAppleInfo(const std::string& description) {
   return gpu_info.apple_info;
 }
 
+TEST(AppleInfoTest, GetAppleGpuDescriptionRoundTrips) {
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kUnknown), "");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kM1), "apple m1");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kM5Max), "apple m5 max");
+  EXPECT_EQ(GetAppleGpuDescription(AppleGpu::kA17Pro), "apple a17 pro");
+  for (AppleGpu gpu :
+       {AppleGpu::kA7, AppleGpu::kA11, AppleGpu::kA15, AppleGpu::kA18Pro,
+        AppleGpu::kA20Pro, AppleGpu::kM1, AppleGpu::kM1Ultra, AppleGpu::kM4Max,
+        AppleGpu::kM5, AppleGpu::kM5Ultra, AppleGpu::kM6}) {
+    EXPECT_EQ(AppleInfo(GetAppleGpuDescription(gpu)).gpu_type, gpu);
+  }
+}
+
 TEST(AppleInfoTest, TestComputeUnitsCountAndFamily) {
   // M1 series
   EXPECT_EQ(GetAppleInfo("Apple M1").gpu_type, AppleGpu::kM1);
@@ -445,6 +458,66 @@ TEST(GpuInfoTest, MetalMaxArgumentLimits) {
   EXPECT_EQ(m4_info.GetMaxBufferArguments(), 31);
   EXPECT_EQ(m4_info.GetMaxImageArguments(), 128);
   EXPECT_EQ(m4_info.GetMaxTextureArguments(), 128);
+}
+
+TEST(GpuInfoTest, SupportsAppleWaveMatrix16x16x16) {
+  GpuInfo m5_info;
+  GetGpuInfoFromDeviceDescription("Apple M5 Max", GpuApi::kMetal, &m5_info);
+  m5_info.metal_info.language_version = MetalLanguageVersion::kMetal4_0;
+  m5_info.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_info.metal_info.has_bugs_with_mpp = false;
+  EXPECT_TRUE(m5_info.SupportsAppleWaveMatrix16x16x16());
+
+  // Driver-bug workarounds are checked outside SupportsAppleWaveMatrix16x16x16.
+  GpuInfo m5_with_mpp_bugs = m5_info;
+  m5_with_mpp_bugs.metal_info.has_bugs_with_mpp = true;
+  EXPECT_TRUE(m5_with_mpp_bugs.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires Apple10+.
+  GpuInfo m4_info = m5_info;
+  m4_info.apple_info = AppleInfo("Apple M4 Pro");
+  EXPECT_FALSE(m4_info.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires Metal 4.0+.
+  GpuInfo m5_metal32 = m5_info;
+  m5_metal32.metal_info.language_version = MetalLanguageVersion::kMetal3_2;
+  EXPECT_FALSE(m5_metal32.SupportsAppleWaveMatrix16x16x16());
+
+  // Requires OS support for MPP cooperative tensor inputs.
+  GpuInfo no_coop = m5_info;
+  no_coop.metal_info.supports_mpp_cooperative_tensor_inputs = false;
+  EXPECT_FALSE(no_coop.SupportsAppleWaveMatrix16x16x16());
+
+  // Non-Metal APIs and non-Apple vendors return false.
+  for (GpuApi api :
+       {GpuApi::kOpenGl, GpuApi::kOpenCl, GpuApi::kVulkan, GpuApi::kWebGpu}) {
+    GpuInfo non_metal = m5_info;
+    non_metal.gpu_api = api;
+    EXPECT_FALSE(non_metal.SupportsAppleWaveMatrix16x16x16());
+  }
+  GpuInfo non_apple = m5_info;
+  non_apple.vendor = GpuVendor::kQualcomm;
+  EXPECT_FALSE(non_apple.SupportsAppleWaveMatrix16x16x16());
+}
+
+TEST(GpuInfoTest, AmdIsXclipse) {
+  GpuInfo xclipse530;
+  GetGpuInfoFromDeviceDescription("Samsung Xclipse 530", GpuApi::kOpenCl,
+                                  &xclipse530);
+  EXPECT_TRUE(xclipse530.IsAMD());
+  EXPECT_TRUE(xclipse530.amd_info.IsXclipse());
+
+  GpuInfo xclipse940;
+  GetGpuInfoFromDeviceDescription("Samsung Xclipse 940", GpuApi::kOpenCl,
+                                  &xclipse940);
+  EXPECT_TRUE(xclipse940.IsAMD());
+  EXPECT_TRUE(xclipse940.amd_info.IsXclipse());
+
+  GpuInfo radeon;
+  GetGpuInfoFromDeviceDescription("AMD Radeon RX 5700", GpuApi::kOpenCl,
+                                  &radeon);
+  EXPECT_TRUE(radeon.IsAMD());
+  EXPECT_FALSE(radeon.amd_info.IsXclipse());
 }
 
 }  // namespace

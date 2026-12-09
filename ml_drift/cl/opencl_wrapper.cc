@@ -204,7 +204,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void LoadOpenCLFunctionExtensions(
 }
 
 #ifdef __WINDOWS__
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void LoadOpenCLFunctions(HMODULE libopencl) {
+void LoadOpenCLFunctions(HMODULE libopencl) {
 #else
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void LoadOpenCLFunctions(void* libopencl,
                                                         bool use_wrapper) {

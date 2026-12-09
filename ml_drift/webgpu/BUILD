@@ -229,6 +229,28 @@ cc_test(
 )
 
 cc_library(
+    name = "gpu_identification",
+    srcs = ["gpu_identification.cc"],
+    hdrs = ["gpu_identification.h"],
+    deps = [
+        "//ml_drift/common:gpu_info",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "gpu_identification_test",
+    srcs = ["gpu_identification_test.cc"],
+    deps = [
+        ":gpu_identification",
+        "//ml_drift/common:gpu_info",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "environment",
     srcs = ["environment.cc"],
     hdrs = ["environment.h"],
@@ -239,6 +261,7 @@ cc_library(
     deps = [
         ":buffer",
         ":compute_pipeline_cache",
+        ":gpu_identification",
         ":instance",
         ":webgpu_headers",
         "//ml_drift/common:data_type",

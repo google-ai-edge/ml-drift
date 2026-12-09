@@ -15,8 +15,9 @@
 #include "ml_drift/cl/testing/perf_util.h"
 
 #include <algorithm>
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <ios>
 #include <iostream>
@@ -25,6 +26,8 @@
 #include <variant>
 #include <vector>
 
+#include "absl/random/distributions.h"
+#include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/time/clock.h"
@@ -69,6 +72,74 @@
 
 namespace ml_drift {
 namespace cl {
+namespace {
+
+void FillRandomFloat(absl::Span<float> data, float low = -1.0f,
+                     float high = 1.0f) {
+  absl::BitGen gen;
+  for (float& v : data) {
+    v = absl::Uniform<float>(gen, low, high);
+  }
+}
+
+void FillRandomInt8(absl::Span<int8_t> data, int low, int high) {
+  absl::BitGen gen;
+  for (int8_t& v : data) {
+    v = static_cast<int8_t>(
+        absl::Uniform<int>(absl::IntervalClosedClosed, gen, low, high));
+  }
+}
+
+void FillRandomUint8(absl::Span<uint8_t> data, int low, int high) {
+  absl::BitGen gen;
+  for (uint8_t& v : data) {
+    v = static_cast<uint8_t>(
+        absl::Uniform<int>(absl::IntervalClosedClosed, gen, low, high));
+  }
+}
+
+void FillRandomQuantizedWeights(DataType weights_type,
+                                absl::Span<int8_t> data) {
+  if (weights_type == DataType::kInt4) {
+    FillRandomInt8(data, -8, 7);
+  } else if (weights_type == DataType::kInt2) {
+    FillRandomInt8(data, -2, 1);
+  } else {
+    FillRandomInt8(data, -128, 127);
+  }
+}
+
+void UploadRandomTensorData(const BHWC& shape, TensorDescriptor* desc) {
+  desc->SetBHWCShape(shape);
+  if (desc->GetDataType() == DataType::kFloat16 ||
+      desc->GetDataType() == DataType::kFloat32) {
+    ml_drift::Tensor<BHWC, DataType::kFloat32> cpu_tensor;
+    cpu_tensor.shape = shape;
+    cpu_tensor.data.resize(shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(cpu_tensor.data));
+    desc->UploadData(cpu_tensor);
+    return;
+  }
+  // For integer and packed quantized spatial tensors (e.g. kInt32/kUint32
+  // holding packed int8/int4 lanes), fill all storage bytes uniformly so every
+  // packed lane has non-zero random bits.
+  absl::BitGen gen;
+  std::vector<uint8_t> raw_data(desc->GetMemorySizeInBytes());
+  using WordType = absl::BitGen::result_type;
+  size_t i = 0;
+  for (; i + sizeof(WordType) <= raw_data.size(); i += sizeof(WordType)) {
+    const WordType v = gen();
+    std::memcpy(raw_data.data() + i, &v, sizeof(WordType));
+  }
+  for (; i < raw_data.size(); ++i) {
+    raw_data[i] = static_cast<uint8_t>(
+        absl::Uniform<int>(absl::IntervalClosedClosed, gen, 0, 255));
+  }
+  desc->UploadDataRaw(absl::MakeConstSpan(raw_data));
+}
+
+}  // namespace
+
 // For Bandwidth parameter we have rough estimation, because we don't use in
 // calculations different levels of caches(we don't know values for this
 // parameters and even if we knew it, it would be very complex and not universal
@@ -115,7 +186,7 @@ absl::Status TestConvolutionPerformance(const Convolution2DAttributes& attr,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env->context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -191,9 +262,11 @@ absl::Status TestConvSoftmaxConvPerformance(const BHWC& dst_shape, int src_ch0,
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights0;
   weights0.shape = OHWI(src_ch1, 1, dst_shape.h, src_ch0);
   weights0.data.resize(weights0.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights0.data));
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights1;
   weights1.shape = OHWI(dst_shape.c, 1, dst_shape.h, src_ch1);
   weights1.data.resize(weights1.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights1.data));
 
   ConvSoftmaxConv::WeightsDesc weights_desc;
   weights_desc.constant = true;
@@ -205,7 +278,7 @@ absl::Status TestConvSoftmaxConvPerformance(const BHWC& dst_shape, int src_ch0,
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
   const BHWC src_shape = BHWC(dst_shape.b, dst_shape.h, dst_shape.w, src_ch0);
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env->context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -305,7 +378,7 @@ absl::Status TestDepthwiseConvPerformance(
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env->context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -392,8 +465,10 @@ absl::Status ConvolutionPerfTest(CalculationsPrecision precision,
   attr_weights.shape =
       OHWI(dst_channels, kernel_size.h, kernel_size.w, src_shape.c);
   attr_weights.data.resize(attr_weights.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr_weights.data));
   attr.bias.shape = Linear(dst_channels);
   attr.bias.data.resize(attr.bias.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr.bias.data));
 
   OperationDef op_def;
   auto data_type = DeduceDataTypeFromPrecision(precision);
@@ -432,8 +507,10 @@ absl::Status ConvolutionWinogradPerfTest(CalculationsPrecision precision,
       attr.weights.emplace<ml_drift::Tensor<OHWI, DataType::kFloat32>>();
   attr_weights.shape = OHWI(dst_channels, 3, 3, src_shape.c);
   attr_weights.data.resize(attr_weights.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr_weights.data));
   attr.bias.shape = Linear(dst_channels);
   attr.bias.data.resize(attr.bias.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr.bias.data));
 
   OperationDef op_def;
   auto data_type = DeduceDataTypeFromPrecision(precision);
@@ -491,7 +568,7 @@ absl::Status ConvolutionWinogradPerfTest(CalculationsPrecision precision,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -605,12 +682,15 @@ absl::Status ConvolutionInt8PerfTest(const BHWC& src_shape, int dst_channels) {
   ml_drift::Tensor<OHWI, DataType::kInt8> weights;
   weights.shape = OHWI(dst_channels, 1, 1, src_shape.c);
   weights.data.resize(weights.shape.DimensionsProduct());
+  FillRandomInt8(absl::MakeSpan(weights.data), -128, 127);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_scale;
   weights_scale.shape = Linear(dst_channels);
   weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_zero_point;
   weights_zero_point.shape = Linear(dst_channels);
   weights_zero_point.data.resize(weights_zero_point.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zero_point.data));
 
   const GpuInfo& gpu_info = env.GetDevicePtr()->GetInfo();
 
@@ -649,6 +729,7 @@ absl::Status ConvolutionInt8PerfTest(const BHWC& src_shape, int dst_channels) {
     ml_drift::TensorFloat32 src_params;
     src_params.shape = BHWC(src_shape.b, src_shape.h, src_shape.w, 3);
     src_params.data.resize(src_params.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(src_params.data), 0.01f, 1.0f);
     src_params_td =
         TensorDescriptor{DataType::kFloat32, src_storage_type, layout};
     src_params_td.UploadData(src_params);
@@ -675,8 +756,8 @@ absl::Status ConvolutionInt8PerfTest(const BHWC& src_shape, int dst_channels) {
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(
-      GetShapeForPackedType(src_shape, quantized_type));
+  UploadRandomTensorData(GetShapeForPackedType(src_shape, quantized_type),
+                         &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = dst_tensor_desc;
@@ -801,18 +882,22 @@ absl::Status ConvolutionInt8GroupedPerfTest(const BHWC& src_shape,
   ml_drift::Tensor<OHWI, DataType::kInt8> weights;
   weights.shape = OHWI(dst_channels, 1, 1, src_shape.c);
   weights.data.resize(weights.shape.DimensionsProduct());
+  FillRandomInt8(absl::MakeSpan(weights.data), -128, 127);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_scale;
   weights_scale.shape = Linear(dst_channels);
   weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_zero_point;
   weights_zero_point.shape = Linear(dst_channels);
   weights_zero_point.data.resize(weights_zero_point.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zero_point.data));
 
   const int quant_i_groups = weights.shape.i / group_size;
   ml_drift::TensorFloat32 src_params;
   src_params.shape =
       BHWC(src_shape.b, src_shape.h, src_shape.w, quant_i_groups * 4);
   src_params.data.resize(src_params.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(src_params.data), 0.01f, 1.0f);
   TensorDescriptor src_params_td{DataType::kFloat32, storage_type, layout};
   src_params_td.UploadData(src_params);
 
@@ -855,7 +940,7 @@ absl::Status ConvolutionInt8GroupedPerfTest(const BHWC& src_shape,
 
     Tensor src, dst;
     TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-    descriptor_with_shape.SetBHWCShape(src_packed_shape);
+    UploadRandomTensorData(src_packed_shape, &descriptor_with_shape);
     ABSL_RETURN_IF_ERROR(
         CreateTensor(env.context(), descriptor_with_shape, &src));
     descriptor_with_shape = dequant_dst;
@@ -951,21 +1036,17 @@ absl::Status ConvolutionSf16Wi4BatchedPerfTest(const BHWC& src_shape,
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i4;
   weights_i4.shape = OHWI(dst_channels, scale_zp_shape.h, 1, src_channels);
   weights_i4.data.resize(weights_i4.shape.DimensionsProduct());
-  for (int i = 0; i < weights_i4.data.size(); ++i) {
-    weights_i4.data[i] = (i % 15) - 7;
-  }
+  FillRandomInt8(absl::MakeSpan(weights_i4.data), -8, 7);
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scales;
   weights_scales.shape = scale_zp_shape;
   weights_scales.data.resize(weights_scales.shape.DimensionsProduct());
-  for (int i = 0; i < weights_scales.data.size(); ++i) {
-    weights_scales.data[i] = 1.0f / 8.0f;
-  }
+  FillRandomFloat(absl::MakeSpan(weights_scales.data), 0.01f, 1.0f);
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zero_point;
   weights_zero_point.shape = weights_scales.shape;
-  weights_zero_point.data.resize(weights_scales.shape.DimensionsProduct(),
-                                 0.0f);
+  weights_zero_point.data.resize(weights_scales.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zero_point.data));
 
   Layout layout = src_shape.b == 1 ? Layout::kHWC : Layout::kBHWC;
   auto storage_type = GetFastestStorageType(gpu_info);
@@ -1012,7 +1093,7 @@ absl::Status ConvolutionSf16Wi4BatchedPerfTest(const BHWC& src_shape,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = src_tensor_desc;
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
 
@@ -1127,13 +1208,15 @@ absl::Status ConvolutionInt4PerfTest(const BHWC& src_shape, int dst_channels) {
   ml_drift::Tensor<OHWI, DataType::kInt8> weights;
   weights.shape = OHWI(dst_channels, 1, 1, src_shape.c);
   weights.data.resize(weights.shape.DimensionsProduct());
-  weights.data.resize(weights.shape.DimensionsProduct());
+  FillRandomInt8(absl::MakeSpan(weights.data), -8, 7);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_scale;
   weights_scale.shape = Linear(dst_channels);
   weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<Linear, DataType::kFloat32> weights_zero_point;
   weights_zero_point.shape = Linear(dst_channels);
   weights_zero_point.data.resize(weights_zero_point.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zero_point.data));
 
   std::unique_ptr<GPUOperation> conv;
   if (SupportsConvGenericInt4(gpu_info, src_shape)) {
@@ -1152,6 +1235,7 @@ absl::Status ConvolutionInt4PerfTest(const BHWC& src_shape, int dst_channels) {
     ml_drift::TensorFloat32 src_params;
     src_params.shape = BHWC(src_shape.b, src_shape.h, src_shape.w, 3);
     src_params.data.resize(src_params.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(src_params.data), 0.01f, 1.0f);
     src_params_td = TensorDescriptor{DataType::kFloat32, storage_type, layout};
     src_params_td.UploadData(src_params);
 
@@ -1177,7 +1261,7 @@ absl::Status ConvolutionInt4PerfTest(const BHWC& src_shape, int dst_channels) {
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_packed_shape);
+  UploadRandomTensorData(src_packed_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = dst_tensor_desc;
@@ -1291,20 +1375,30 @@ absl::Status ConvMoEPerfTest(int seq_size, int src_channels, int dst_channels,
   op_def.src_tensors.push_back(src_tensor_desc);
   op_def.dst_tensors.push_back(dst_tensor_desc);
 
+  const bool is_quantized = SizeInBitsOf(weights_type) < 16;
+
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_f32;
   weights_f32.shape = OHWI(dst_channels, num_experts, 1, src_shape.c);
-  weights_f32.data.resize(weights_f32.shape.DimensionsProduct());
+  if (!is_quantized) {
+    weights_f32.data.resize(weights_f32.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(weights_f32.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = OHWI(dst_channels, num_experts, 1, src_shape.c);
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+  if (is_quantized) {
+    weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(weights_type, absl::MakeSpan(weights_i8.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scale;
   weights_scale.shape = OHWI(dst_channels, num_experts, 1, 1);
-  weights_scale.data.resize(weights_scale.shape.DimensionsProduct(), 1.0f);
+  weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zp;
   weights_zp.shape = OHWI(dst_channels, num_experts, 1, 1);
-  weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
+  weights_zp.data.resize(weights_zp.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zp.data));
 
   WeightsDescription weights_desc;
   if (weights_type == DataType::kFloat16 ||
@@ -1324,8 +1418,6 @@ absl::Status ConvMoEPerfTest(int seq_size, int src_channels, int dst_channels,
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_scale, data_type);
   TensorDescriptor zp_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
-
-  const bool is_quantized = SizeInBitsOf(weights_type) < 16;
 
   Tensor scale_tensor;
   Tensor zp_tensor;
@@ -1389,7 +1481,7 @@ absl::Status ConvMoEPerfTest(int seq_size, int src_channels, int dst_channels,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -1523,7 +1615,7 @@ absl::Status SoftmaxPerfTest(const BHWC& shape, bool reduce_only) {
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(shape);
+  UploadRandomTensorData(shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -1594,36 +1686,32 @@ absl::Status FullyConnectedOptimalWGSize(CalculationsPrecision precision,
                                          int dst_channels, OHWI scale_zp_shape,
                                          bool sparse_2x4) {
   const bool use_zero_point = false;
+  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
   const OHWI weights_shape(dst_channels, scale_zp_shape.h, 1,
                            src_shape.c / (sparse_2x4 ? 2 : 1));
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights;
   weights.shape = weights_shape;
-  weights.data.resize(weights.shape.DimensionsProduct());
-  // Initialize weights with non uniform values. Uniform values can be optimized
-  // in textures and show too good performance???
-  for (int i = 0; i < weights.data.size(); ++i) {
-    weights.data[i] = i;
+  if (!is_quantized && !sparse_2x4) {
+    weights.data.resize(weights.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(weights.data));
   }
 
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = weights_shape;
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
-  for (int i = 0; i < weights_i8.data.size(); ++i) {
-    weights_i8.data[i] = (i % 256) - 128;
+  if (is_quantized || sparse_2x4) {
+    weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(sparse_2x4 ? DataType::kInt4 : weights_type,
+                               absl::MakeSpan(weights_i8.data));
   }
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scale;
   weights_scale.shape = scale_zp_shape;
-  weights_scale.data.resize(weights_scale.shape.DimensionsProduct(), 1.0f);
-  for (int i = 0; i < weights_scale.data.size(); ++i) {
-    weights_scale.data[i] = std::sin(i);
-  }
+  weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zp;
   weights_zp.shape = scale_zp_shape;
-  weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
-  for (int i = 0; i < weights_zp.data.size(); ++i) {
-    weights_zp.data[i] = std::cos(i);
-  }
+  weights_zp.data.resize(weights_zp.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zp.data));
 
   Environment env;
   ABSL_RETURN_IF_ERROR(CreateEnvironment(&env));
@@ -1644,7 +1732,7 @@ absl::Status FullyConnectedOptimalWGSize(CalculationsPrecision precision,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -1711,6 +1799,7 @@ absl::Status FullyConnectedOptimalWGSize(CalculationsPrecision precision,
     ml_drift::Tensor<OHWI, DataType::kUint8> weights_indices;
     weights_indices.shape = weights_i8.shape;
     weights_indices.data.resize(weights_indices.shape.DimensionsProduct());
+    FillRandomUint8(absl::MakeSpan(weights_indices.data), 0, 3);
 
     const int elements_count =
         GetTotalElementsCountForLayout(weights_desc, weights_i8.shape);
@@ -1771,8 +1860,6 @@ absl::Status FullyConnectedOptimalWGSize(CalculationsPrecision precision,
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_scale, data_type);
   TensorDescriptor zp_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
-
-  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
 
   Tensor scale_tensor;
   Tensor zp_tensor;
@@ -1960,36 +2047,32 @@ absl::Status FullyConnectedPerfTest(CalculationsPrecision precision,
                                     const BHWC& src_shape, int dst_channels,
                                     OHWI scale_zp_shape, bool sparse_2x4) {
   const bool use_zero_point = false;
+  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
   const OHWI weights_shape(dst_channels, scale_zp_shape.h, 1,
                            src_shape.c / (sparse_2x4 ? 2 : 1));
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights;
   weights.shape = weights_shape;
-  weights.data.resize(weights.shape.DimensionsProduct());
-  // Initialize weights with non uniform values. Uniform values can be optimized
-  // in textures and show too good performance???
-  for (int i = 0; i < weights.data.size(); ++i) {
-    weights.data[i] = i;
+  if (!is_quantized && !sparse_2x4) {
+    weights.data.resize(weights.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(weights.data));
   }
 
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = weights_shape;
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
-  for (int i = 0; i < weights_i8.data.size(); ++i) {
-    weights_i8.data[i] = (i % 256) - 128;
+  if (is_quantized || sparse_2x4) {
+    weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(sparse_2x4 ? DataType::kInt4 : weights_type,
+                               absl::MakeSpan(weights_i8.data));
   }
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scale;
   weights_scale.shape = scale_zp_shape;
-  weights_scale.data.resize(weights_scale.shape.DimensionsProduct(), 1.0f);
-  for (int i = 0; i < weights_scale.data.size(); ++i) {
-    weights_scale.data[i] = std::sin(i);
-  }
+  weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zp;
   weights_zp.shape = scale_zp_shape;
-  weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
-  for (int i = 0; i < weights_zp.data.size(); ++i) {
-    weights_zp.data[i] = std::cos(i);
-  }
+  weights_zp.data.resize(weights_zp.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zp.data));
 
   Environment env;
   ABSL_RETURN_IF_ERROR(CreateEnvironment(&env));
@@ -2010,7 +2093,7 @@ absl::Status FullyConnectedPerfTest(CalculationsPrecision precision,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -2067,6 +2150,7 @@ absl::Status FullyConnectedPerfTest(CalculationsPrecision precision,
     ml_drift::Tensor<OHWI, DataType::kUint8> weights_indices;
     weights_indices.shape = weights_i8.shape;
     weights_indices.data.resize(weights_indices.shape.DimensionsProduct());
+    FillRandomUint8(absl::MakeSpan(weights_indices.data), 0, 3);
 
     const int elements_count =
         GetTotalElementsCountForLayout(weights_desc, weights_i8.shape);
@@ -2127,8 +2211,6 @@ absl::Status FullyConnectedPerfTest(CalculationsPrecision precision,
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_scale, data_type);
   TensorDescriptor zp_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
-
-  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
 
   Tensor scale_tensor;
   Tensor zp_tensor;
@@ -2284,20 +2366,30 @@ absl::Status FullyConnectedWeightsBatchIdsPerfTest(
     const BHWC& src_shape, int dst_channels, int batch_size,
     int active_ids_size, OHWI scale_zp_shape) {
   const bool use_zero_point = false;
+  const bool is_quantized =
+      weights_type != DataType::kFloat16 && weights_type != DataType::kFloat32;
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights;
   weights.shape = OHWI(dst_channels, batch_size, 1, src_shape.c);
-  weights.data.resize(weights.shape.DimensionsProduct());
+  if (!is_quantized) {
+    weights.data.resize(weights.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(weights.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = OHWI(dst_channels, batch_size, 1, src_shape.c);
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+  if (is_quantized) {
+    weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(weights_type, absl::MakeSpan(weights_i8.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scale;
   weights_scale.shape = scale_zp_shape;
-  weights_scale.data.resize(weights_scale.shape.DimensionsProduct(), 1.0f);
+  weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zp;
   weights_zp.shape = scale_zp_shape;
-  weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
+  weights_zp.data.resize(weights_zp.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zp.data));
 
   Environment env;
   ABSL_RETURN_IF_ERROR(CreateEnvironment(&env));
@@ -2316,7 +2408,7 @@ absl::Status FullyConnectedWeightsBatchIdsPerfTest(
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -2397,9 +2489,6 @@ absl::Status FullyConnectedWeightsBatchIdsPerfTest(
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_scale, data_type);
   TensorDescriptor zp_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
-
-  const bool is_quantized =
-      weights_type != DataType::kFloat16 && weights_type != DataType::kFloat32;
 
   Tensor scale_tensor;
   Tensor zp_tensor;
@@ -2488,15 +2577,22 @@ absl::Status FullyConnectedOIPerfTest(const BHWC& src_shape, int dst_channels,
   const bool use_zero_point = false;
   const OHWI weights_shape(dst_channels, 1, 1,
                            src_shape.c / (sparse_2x4 ? 2 : 1));
+  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
   FullyConnectedAttributes attr;
-  attr.weights = MakeSyntheticTensor(weights_shape);
-  attr.weights.data.resize(attr.weights.shape.DimensionsProduct());
-  attr.bias = MakeZeroTensor(Linear(dst_channels));
+  attr.weights.shape = weights_shape;
+  if (!is_quantized) {
+    attr.weights = MakeSyntheticTensor(weights_shape);
+  }
+  attr.bias = MakeSyntheticTensor(Linear(dst_channels));
 
   FullyConnectedInt8Attributes attr_i8;
   attr_i8.weights.shape = weights_shape;
-  attr_i8.weights.data.resize(attr_i8.weights.shape.DimensionsProduct());
-  attr_i8.bias = MakeZeroTensor(Linear(dst_channels));
+  if (is_quantized) {
+    attr_i8.weights.data.resize(attr_i8.weights.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(sparse_2x4 ? DataType::kInt4 : weights_type,
+                               absl::MakeSpan(attr_i8.weights.data));
+  }
+  attr_i8.bias = MakeSyntheticTensor(Linear(dst_channels));
 
   OHWI scale_zp_shape(dst_channels, 1, 1, src_shape.c / src_group_size);
   auto weights_scales = MakeSyntheticTensor(scale_zp_shape);
@@ -2516,7 +2612,7 @@ absl::Status FullyConnectedOIPerfTest(const BHWC& src_shape, int dst_channels,
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -2605,6 +2701,7 @@ absl::Status FullyConnectedOIPerfTest(const BHWC& src_shape, int dst_channels,
       ml_drift::Tensor<OHWI, DataType::kUint8> weights_indices;
       weights_indices.shape = weights_shape;
       weights_indices.data.resize(weights_indices.shape.DimensionsProduct());
+      FillRandomUint8(absl::MakeSpan(weights_indices.data), 0, 3);
 
       const int elements_count = GetTotalElementsCountForLayout(
           external_weights.desc, attr_i8.weights.shape);
@@ -2757,7 +2854,6 @@ absl::Status FullyConnectedOIPerfTest(const BHWC& src_shape, int dst_channels,
               << "(GB/s), Write - " << gbs_write << "(GB/s)" << std::endl;
   }
 
-  const bool is_quantized = SizeInBitsOf(weights_type) <= 8;
   const bool kUseMultipleWeights = false;
   if (kUseMultipleWeights) {
     const int kMultiplier = 32;
@@ -2834,20 +2930,30 @@ absl::Status FullyConnectedOIWeightsBatchIdsPerfTest(
   ABSL_RETURN_IF_ERROR(CreateEnvironment(&env));
 
   const bool use_zero_point = false;
+  const bool is_quantized =
+      weights_type != DataType::kFloat16 && weights_type != DataType::kFloat32;
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights;
   weights.shape = OHWI(dst_channels, batch_size, 1, src_shape.c);
-  weights.data.resize(weights.shape.DimensionsProduct());
+  if (!is_quantized) {
+    weights.data.resize(weights.shape.DimensionsProduct());
+    FillRandomFloat(absl::MakeSpan(weights.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = OHWI(dst_channels, batch_size, 1, src_shape.c);
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+  if (is_quantized) {
+    weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+    FillRandomQuantizedWeights(weights_type, absl::MakeSpan(weights_i8.data));
+  }
 
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scale;
   weights_scale.shape = scale_zp_shape;
-  weights_scale.data.resize(weights_scale.shape.DimensionsProduct(), 1.0f);
+  weights_scale.data.resize(weights_scale.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_scale.data), 0.01f, 1.0f);
   ml_drift::Tensor<OHWI, DataType::kFloat32> weights_zp;
   weights_zp.shape = scale_zp_shape;
-  weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
+  weights_zp.data.resize(weights_zp.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(weights_zp.data));
 
   const GpuInfo& gpu_info = env.device().GetInfo();
 
@@ -2864,7 +2970,7 @@ absl::Status FullyConnectedOIWeightsBatchIdsPerfTest(
 
   Tensor src, dst;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];
@@ -2968,9 +3074,6 @@ absl::Status FullyConnectedOIWeightsBatchIdsPerfTest(
   TensorDescriptor zp_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
 
-  const bool is_quantized =
-      weights_type != DataType::kFloat16 && weights_type != DataType::kFloat32;
-
   Tensor scale_tensor;
   Tensor zp_tensor;
   if (is_quantized) {
@@ -3053,8 +3156,10 @@ absl::Status DepthwiseConvPerfTest(const BHWC& src_shape, const HW& kernel_size,
       attr.weights.emplace<ml_drift::Tensor<OHWI, DataType::kFloat32>>();
   attr_weights.shape = OHWI(1, kernel_size.h, kernel_size.w, src_shape.c);
   attr_weights.data.resize(attr_weights.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr_weights.data));
   attr.bias.shape = Linear(src_shape.c);
   attr.bias.data.resize(attr.bias.shape.DimensionsProduct());
+  FillRandomFloat(absl::MakeSpan(attr.bias.data));
 
   const auto precision = CalculationsPrecision::kF16;
   OperationDef op_def;
@@ -3104,7 +3209,7 @@ absl::Status QuantizationPerfTest(const BHWC& src_shape, DataType src_type,
 
   Tensor src, dst, params;
   TensorDescriptor descriptor_with_shape = op_def.src_tensors[0];
-  descriptor_with_shape.SetBHWCShape(src_shape);
+  UploadRandomTensorData(src_shape, &descriptor_with_shape);
   ABSL_RETURN_IF_ERROR(
       CreateTensor(env.context(), descriptor_with_shape, &src));
   descriptor_with_shape = op_def.dst_tensors[0];

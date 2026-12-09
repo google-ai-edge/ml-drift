@@ -223,4 +223,44 @@ TEST(ParseSystemFunction, TestInt32x4ToInt8x16AsVec4x4) {
 )");
 }
 
+TEST(ParseSystemFunction, TestSubGroupShuffleDown) {
+  std::string result;
+  GpuInfo gpu_info;
+  EXPECT_EQ(
+      PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {}, {}, &result),
+      absl::NotFoundError("SubGroupShuffleDown must have 2 arguments"));
+  EXPECT_EQ(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {"float"}, &result),
+            absl::NotFoundError("SubGroupShuffleDown must have 2 arguments"));
+  EXPECT_EQ(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result),
+            absl::UnimplementedError(
+                "No support of SubGroupShuffleDown in this API."));
+
+  gpu_info.gpu_api = GpuApi::kOpenCl;
+  ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result));
+  EXPECT_EQ(result, "sub_group_shuffle_down(a, 4u)");
+
+  gpu_info.gpu_api = GpuApi::kMetal;
+  ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result));
+  EXPECT_EQ(result, "simd_shuffle_down(a, 4u)");
+
+  gpu_info.gpu_api = GpuApi::kVulkan;
+  ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result));
+  EXPECT_EQ(result, "subgroupShuffleDown(a, 4u)");
+
+  gpu_info.gpu_api = GpuApi::kOpenGl;
+  ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result));
+  EXPECT_EQ(result, "subgroupShuffleDown(a, 4u)");
+
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
+                                  {}, &result));
+  EXPECT_EQ(result, "subgroupShuffleDown(a, 4u)");
+}
+
 }  // namespace ml_drift
