@@ -86,7 +86,6 @@ std::string GetCode(const GpuInfo& gpu_info,
     launch_remap[wg_order.x] = 0;
     launch_remap[wg_order.y] = 1;
     launch_remap[wg_order.z] = 2;
-    std::string result;
     const std::string sid = std::to_string(id);
     if (wg_order[id] == id) {
       return "ucl::GetGlobalId<" + sid + ">()";
