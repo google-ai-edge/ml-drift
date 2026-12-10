@@ -603,7 +603,10 @@ std::string GenerateConvolution(
                                   std::to_string(conv_params.Is8Bit() ? 4 : 1) +
                                   ")) / " + std::to_string(wm_k_slices) + ")";
   if (!weights_conversion) {
-    const std::string weights_dst_s = "min(DST_S, args.weight_o_slices_xN - 1)";
+    // DST_S counts groups of o_group_size_xN xN slices; clamp it to the last
+    // group of the weights so that padded waves do not read past the end.
+    const std::string weights_dst_s = "min(DST_S, args.weight_o_slices_xN / " +
+                                      std::to_string(o_group_size_xN) + " - 1)";
     std::string weights_offset;
     if (conv_params.different_weights_for_height) {
       const std::string weights_batch_size =
