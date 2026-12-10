@@ -164,7 +164,6 @@ std::string GenerateConvolutionConstantCode(const GpuInfo& gpu_info,
   }
   for (int src_s = 0; src_s < src_slices; ++src_s) {
     for (int ky = 0; ky < weights_shape.h; ++ky) {
-      std::string s_y = absl::StrCat("(start_y + ", ky, " * args.dilation_y)");
       c += "  {\n";
       if (src_local_memory_caching) {
         c += "    int y_c = local_y + args.padding_y + " + std::to_string(ky) +

@@ -311,7 +311,6 @@ std::string GenerateSrcCaching(const GpuInfo& gpu_info,
     c += "    src_y = clamp(src_y, 0, args.src_tensor.Height() - 1);\n";
     my_multiplier = " * ucl::Convert<SType>(iny)";
   }
-  std::string ly = "ucl::GetLocalId<1>()";
   for (int gr_x = 0; gr_x < groups_x; ++gr_x) {
     c +=
         "    src_x = tile_x + args.padding_x + " + std::to_string(gr_x) + ";\n";
