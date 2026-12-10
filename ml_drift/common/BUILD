@@ -563,6 +563,7 @@ cc_library(
         ":op_attrs",
         ":tensor_handle",
         "//ml_drift/common/task:gpu_operation",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],

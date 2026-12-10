@@ -396,6 +396,7 @@ add_library(mld_common_op_base INTERFACE op_base.h)
 target_include_directories(mld_common_op_base INTERFACE $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_op_base
   INTERFACE
+    absl::check
     absl::status
     absl::strings
     mld_common_demangle

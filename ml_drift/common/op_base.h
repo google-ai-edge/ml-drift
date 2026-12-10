@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "ml_drift/common/demangle.h"
@@ -71,6 +72,74 @@ class OpBaseImpl {
 
     return raw_op;
   }
+
+  // Appends a linkable elementwise operation to the provided GpuModelBuilder
+  // graph. Prefer this over `AppendNewOp` for 1- or 2-input elementwise ops:
+  // unlike a standalone kernel, you only provide the per-4-channel math body
+  // in `code`, and ML Drift handles:
+  // - Kernel boilerplate (`MAIN_FUNCTION`, thread IDs, batch/depth unpacking,
+  //   bounds checks) and dispatch grid sizing (`kWBToX_HDToY_SToZ`)
+  // - Registering `srcs` and `dst` and generating tensor `.Read()`/`.Write()`
+  //   calls (no `AddSrcTensor`/`AddDstTensor` needed)
+  // - Broadcasting `srcs[1]` automatically when `srcs.size() > 1` and `code`
+  //   references `in2_value` (`kLinear`, size-1 dims, and tiled dims)
+  // - Marking the op linkable so `MergeNodes` can fuse it into adjacent kernels
+  //   (with automatic `args.<name>` renaming across fused ops)
+  // - Inferring the operation name and attaching `attrs` for shader
+  //   auto-binding
+  //
+  // Inside `code`, `in_value`, optional `in2_value`, and `out_value` are
+  // pre-declared 4-channel vectors (e.g., `float4`, `half4`), `MLD_OP_ATTR`
+  // fields are bound as `args.<name>`, and `X_COORD`/`Y_COORD`/`Z_COORD`/
+  // `S_COORD`/`B_COORD` are available if position info is needed. Do not write
+  // `MAIN_FUNCTION` or reference `args.src_tensor`/`args.dst_tensor`, as `code`
+  // may be inlined into another kernel during fusion. See `op_api.h` for the
+  // full guide and an example.
+  //
+  // Requires `1 <= srcs.size() <= 2`.
+  //
+  // graph: Model builder graph to append the new operation to.
+  // attrs: Configuration attributes for the operation.
+  // srcs:  1 or 2 input tensor handles (`srcs[0]` aligns 1:1 with `dst`;
+  //        `srcs[1]`, if present, is broadcast automatically when needed).
+  // dst:   Output tensor handle (allocated via `graph.AddTensors(...)`).
+  // code:  UCL elementwise snippet computing `out_value`.
+  // returns: Pointer to the newly allocated and staged GPUOperation (e.g., to
+  //          set `flops_` or attach manual shader args).
+  template <typename BuilderType>
+  GPUOperation* AppendNewElementwiseOp(BuilderType& graph, const OpAttrs& attrs,
+                                       const std::vector<TensorHandle>& srcs,
+                                       const TensorHandle& dst,
+                                       std::string code) const {
+    ABSL_CHECK(!srcs.empty() && srcs.size() <= 2)
+        << "AppendNewElementwiseOp requires 1 or 2 source tensors";
+    OperationDef op_def;
+    op_def.src_tensors.reserve(srcs.size());
+    for (const auto& src : srcs) {
+      op_def.src_tensors.push_back(src.tensor_desc);
+    }
+    op_def.dst_tensors.push_back(dst.tensor_desc);
+
+    ElementwiseDescriptor op_desc;
+    op_desc.code = std::move(code);
+
+    GPUOperation op =
+        srcs.size() == 2
+            ? CreateGpuOperation(op_def, std::move(op_desc),
+                                 srcs[1].tensor_desc.GetBHWDCShape(),
+                                 dst.tensor_desc.GetBHWDCShape())
+            : CreateGpuOperation(op_def, std::move(op_desc));
+    auto op_ptr = std::make_unique<GPUOperation>(std::move(op));
+    auto* raw_op = op_ptr.get();
+
+    attrs.AttachTo(raw_op);
+
+    std::string op_name = ml_drift::Demangle(typeid(*this).name());
+    graph.AddGpuOperation(srcs, {dst}, std::move(op_ptr), op_name);
+
+    return raw_op;
+  }
+
   template <typename BuilderType>
   void AddSrcTensor(BuilderType& graph, GPUOperation* op, std::string_view name,
                     const TensorHandle& handle) const {
@@ -122,10 +191,12 @@ struct HasExpectedBuild<Derived, std::void_t<decltype(&Derived::Build)>>
 
 }  // namespace internal
 
-// Base class for operations, used via CRTP. Derive as
-// `class MyOp : public OpBase<MyOp>`, optionally declare attributes with
-// MLD_OP_ATTRS(...), implement Build() below, and register the op with
-// MLD_REGISTER_OP(MyOp). See op_api.h for a complete example.
+// CRTP base class for custom GPU operations (`class MyOp : public
+// OpBase<MyOp>`). Subclasses optionally declare `Attrs` via
+// `MLD_OP_ATTRS(...)`, implement a non-virtual `Build()` method with the
+// signature below (verified at compile time by `MLD_REGISTER_OP`), and pass
+// `attrs` to `AppendNewOp` or `AppendNewElementwiseOp` to attach auto-bound
+// shader arguments:
 //
 //   absl::Status Build(GpuModelBuilder& graph,
 //                      const std::vector<TensorHandle>& inputs,
