@@ -1755,8 +1755,7 @@ bool GpuInfo::SupportsAcceleratedDp4a() const {
            (amd_info.IsArchitectureOrNewer(AMDArchitecture::kRdna1) &&
             !amd_info.IsNavi10());
   } else if (IsMali()) {
-    return mali_info.IsValhall() || mali_info.IsMaliG1() ||
-           mali_info.IsMaliG2();
+    return mali_info.generation >= MaliInfo::Gen::kValhallV1;
   } else if (IsBroadcom()) {
     return broadcom_info.IsVideoCore7();
   }
