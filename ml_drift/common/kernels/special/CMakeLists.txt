@@ -88,6 +88,8 @@ add_library(mld_common_kernels_special_dw7x7_conv2to6_concat_conv8to8 dw7x7_conv
 target_include_directories(mld_common_kernels_special_dw7x7_conv2to6_concat_conv8to8 PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_dw7x7_conv2to6_concat_conv8to8
   PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
     absl::status
     absl::status_macros
     absl::statusor
@@ -101,6 +103,7 @@ target_link_libraries(mld_common_kernels_special_dw7x7_conv2to6_concat_conv8to8
     mld_common_operations
     mld_common_precision
     mld_common_shape
+    mld_common_subgraph_matcher
     mld_common_task_buffer_desc
     mld_common_task_gpu_object_desc
     mld_common_task_gpu_operation

@@ -863,3 +863,35 @@ cc_library(
         "@com_google_absl//absl/strings",
     ],
 )
+
+cc_library(
+    name = "subgraph_matcher",
+    srcs = ["subgraph_matcher.cc"],
+    hdrs = ["subgraph_matcher.h"],
+    deps = [
+        ":ir_model",
+        ":model",
+        ":operations",
+        ":shape",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "subgraph_matcher_test",
+    srcs = ["subgraph_matcher_test.cc"],
+    deps = [
+        ":data_type",
+        ":ir_model",
+        ":model",
+        ":operations",
+        ":shape",
+        ":subgraph_matcher",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

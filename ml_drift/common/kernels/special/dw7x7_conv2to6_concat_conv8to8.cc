@@ -14,10 +14,10 @@
 
 #include "ml_drift/common/kernels/special/dw7x7_conv2to6_concat_conv8to8.h"
 
-#include <any>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_replace.h"
@@ -37,6 +38,7 @@
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/subgraph_matcher.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/gpu_object_desc.h"
 #include "ml_drift/common/task/gpu_operation.h"
@@ -61,6 +63,99 @@ bool IsConvKernelYis1(const Convolution2DAttributes& conv_attr) {
 
 bool IsConv1x1(const Convolution2DAttributes& conv_attr) {
   return IsConvKernelXis1(conv_attr) && IsConvKernelYis1(conv_attr);
+}
+
+bool HoldsFloatWeights(const Convolution2DAttributes& attr) {
+  return std::holds_alternative<Tensor<OHWI, DataType::kFloat32>>(attr.weights);
+}
+
+bool IsSupportedDw7x7(const DepthwiseConvolution2DAttributes& attr) {
+  const OHWI& shape = attr.GetWeightsShape();
+  return HoldsFloatWeights(attr) && attr.groups == 1 &&
+         attr.bias.data.size() >= 2 && shape.w == 7 && shape.h == 7 &&
+         shape.i == 2 && shape.o == 1 && attr.strides.w == 2 &&
+         attr.strides.h == 2 && attr.dilations.w == 1 &&
+         attr.dilations.h == 1 && attr.padding.prepended.w == 2 &&
+         attr.padding.prepended.h == 2;
+}
+
+bool IsSupportedConv1x1(const Convolution2DAttributes& attr, int in_channels,
+                        int out_channels) {
+  const OHWI& shape = attr.GetWeightsShape();
+  return HoldsFloatWeights(attr) && attr.groups == 1 && IsConv1x1(attr) &&
+         shape.i == in_channels && shape.o == out_channels &&
+         static_cast<int>(attr.bias.data.size()) >= out_channels;
+}
+
+bool HasLinearFloat32Alpha(const PReLUAttributes& attr, int min_channels) {
+  const auto* alpha =
+      std::get_if<Tensor<Linear, DataType::kFloat32>>(&attr.alpha);
+  return alpha != nullptr &&
+         static_cast<int>(alpha->data.size()) >= min_channels;
+}
+
+bool IsSupportedMaxPool2x2(const Pooling2DAttributes& attr) {
+  return attr.type == PoolingType::kMax && !attr.output_indices &&
+         attr.kernel.w == 2 && attr.kernel.h == 2 && attr.strides.w == 2 &&
+         attr.strides.h == 2 && attr.padding.prepended.w == 0 &&
+         attr.padding.prepended.h == 0;
+}
+
+bool IsChannelConcat(const ConcatAttributes& attr) {
+  return attr.axis == Axis::kChannels;
+}
+
+struct DW7x7Pattern {
+  SubgraphPattern pattern;
+  PatternTensor src;
+  PatternOp dw;
+  PatternOp conv1;
+  PatternOp prelu1;
+  PatternOp pooling;
+  PatternOp concat;
+  PatternOp conv2;
+  PatternOp prelu2;
+};
+
+const DW7x7Pattern& GetDW7x7Pattern() {
+  static const DW7x7Pattern* const kInstance = []() {
+    auto* p = new DW7x7Pattern();
+    PatternBuilder b;
+    p->src = b.Input("src");
+    p->dw = b.Op("dw", OperationType::kDepthwiseConvolution, {p->src},
+                 MatchAttr<DepthwiseConvolution2DAttributes>(IsSupportedDw7x7));
+    p->conv1 = b.Op("conv1", OperationType::kConvolution2D, {p->dw.output},
+                    MatchAttr<Convolution2DAttributes>(
+                        [](const Convolution2DAttributes& attr) {
+                          return IsSupportedConv1x1(attr, 2, 6);
+                        }));
+    p->prelu1 =
+        b.Op("prelu1", OperationType::kPrelu, {p->conv1.output},
+             MatchAttr<PReLUAttributes>([](const PReLUAttributes& attr) {
+               return HasLinearFloat32Alpha(attr, 6);
+             }));
+    p->pooling = b.Op("pooling", OperationType::kPooling2D, {p->src},
+                      MatchAttr<Pooling2DAttributes>(IsSupportedMaxPool2x2));
+    p->concat = b.Op("concat", OperationType::kConcat,
+                     {p->prelu1.output, p->pooling.output},
+                     MatchAttr<ConcatAttributes>(IsChannelConcat));
+    p->conv2 = b.Op("conv2", OperationType::kConvolution2D, {p->concat.output},
+                    MatchAttr<Convolution2DAttributes>(
+                        [](const Convolution2DAttributes& attr) {
+                          return IsSupportedConv1x1(attr, 8, 8);
+                        }));
+    p->prelu2 =
+        b.Op("prelu2", OperationType::kPrelu, {p->conv2.output},
+             MatchAttr<PReLUAttributes>([](const PReLUAttributes& attr) {
+               return HasLinearFloat32Alpha(attr, 8);
+             }));
+    b.AllowExternalUse(p->concat.output);
+    b.AllowExternalUse(p->prelu2.output);
+    b.SetAnchor(p->dw);
+    p->pattern = b.Build();
+    return p;
+  }();
+  return *kInstance;
 }
 
 std::string GenerateConvolutionCode(const OperationDef& op_def) {
@@ -265,224 +360,111 @@ GPUOperation CreateDW7x7Conv2To6ConcatConv8to8(
   return result;
 }
 
+namespace {
+
+absl::Status TryDW7x7Conv2To6ConcatConv8to8Impl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
+  if (!IsDW7x7Conv2To6ConcatConv8to8Supported(gpu_info)) {
+    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  }
+
+  const DW7x7Pattern& p = GetDW7x7Pattern();
+  const OperationType first_type = view.OpType(first_op_id);
+  PatternOp anchor;
+  if (first_type == OperationType::kDepthwiseConvolution) {
+    anchor = p.dw;
+  } else if (first_type == OperationType::kPooling2D) {
+    anchor = p.pooling;
+  } else {
+    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  }
+
+  const std::optional<SubgraphMatch> match =
+      p.pattern.Match(view, anchor, first_op_id, is_consumed);
+  if (!match.has_value()) {
+    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  }
+
+  const GraphView::TensorId src_id = *match->Tensor(p.src);
+  const GraphView::TensorId dw_out_id = *match->Tensor(p.dw.output);
+  const GraphView::TensorId conv1_out_id = *match->Tensor(p.conv1.output);
+  const GraphView::TensorId concat_out_id = *match->Tensor(p.concat.output);
+  const GraphView::TensorId conv2_out_id = *match->Tensor(p.conv2.output);
+  const GraphView::TensorId prelu2_out_id = *match->Tensor(p.prelu2.output);
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src_id)));
+  if (model_builder->GetConvPrecision(src_handle.tensor_desc.GetDataType()) !=
+          CalculationsPrecision::kF16 ||
+      src_handle.tensor_desc.GetStorageType() !=
+          TensorStorageType::kSingleTexture2D) {
+    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle out0_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(concat_out_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle out1_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(prelu2_out_id)));
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back(src_handle.tensor_desc);
+  op_def.dst_tensors.push_back(out0_handle.tensor_desc);
+  op_def.dst_tensors.push_back(out1_handle.tensor_desc);
+
+  const auto* dw_attr =
+      match->Attr<DepthwiseConvolution2DAttributes>(view, p.dw);
+  const auto* conv1_attr = match->Attr<Convolution2DAttributes>(view, p.conv1);
+  const auto* prelu1_attr = match->Attr<PReLUAttributes>(view, p.prelu1);
+  const auto* conv2_attr = match->Attr<Convolution2DAttributes>(view, p.conv2);
+  const auto* prelu2_attr = match->Attr<PReLUAttributes>(view, p.prelu2);
+
+  GPUOperation op = CreateDW7x7Conv2To6ConcatConv8to8(
+      op_def, *dw_attr, *conv1_attr, *prelu1_attr, *conv2_attr, *prelu2_attr);
+  op.flops_ = GetDepthwiseConvolutionFlops(view.TensorShape(dw_out_id),
+                                           dw_attr->GetWeightsShape());
+  op.flops_ += GetConvolutionFlops(view.TensorShape(conv1_out_id),
+                                   conv1_attr->GetWeightsShape());
+  op.flops_ += GetConvolutionFlops(view.TensorShape(conv2_out_id),
+                                   conv2_attr->GetWeightsShape());
+
+  model_builder->AddGpuOperation(
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(src_id)},
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(concat_out_id),
+          static_cast<GpuModelBuilder::ValueId>(prelu2_out_id)},
+      std::make_unique<GPUOperation>(std::move(op)),
+      "dw7x7->conv1x1->pooling->conv1x1");
+
+  *matched_ops = match->matched_ops();
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status TryDW7x7Conv2To6ConcatConv8to8(
     const GpuInfo& gpu_info, const GraphFloat32& graph, NodeId first_node_id,
     const std::set<NodeId>& consumed_nodes,
     std::set<NodeId>* new_consumed_nodes, GpuModelBuilder* model_builder) {
-  if (!gpu_info.SupportsExtension("cl_qcom_accelerated_image_ops")) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  GraphFloat32View view(graph);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryDW7x7Conv2To6ConcatConv8to8Impl(
+      gpu_info, view, first_node_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_nodes.find(static_cast<NodeId>(op_id)) !=
+               consumed_nodes.end();
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_nodes->insert(static_cast<NodeId>(op_id));
   }
-  auto* dw_node = graph.GetNode(first_node_id);
-  if (dw_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(dw_node->operation.type) !=
-      OperationType::kDepthwiseConvolution) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto dw_inputs = graph.FindInputs(dw_node->id);
-  if (dw_inputs.empty()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  ABSL_ASSIGN_OR_RETURN(auto dw_handle,
-                        model_builder->GetTensor(dw_inputs[0]->id));
-
-  if (model_builder->GetConvPrecision(dw_handle.tensor_desc.GetDataType()) !=
-      CalculationsPrecision::kF16) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  DepthwiseConvolution2DAttributes* dw_attr =
-      std::any_cast<DepthwiseConvolution2DAttributes>(
-          &dw_node->operation.attributes);
-  const OHWI& dw_weights_shape = dw_attr->GetWeightsShape();
-  const bool kGoodDwWeights =
-      dw_weights_shape.w == 7 && dw_weights_shape.h == 7 &&
-      dw_weights_shape.i == 2 && dw_weights_shape.o == 1;
-  const bool kGoodDwDilation =
-      dw_attr->dilations.w == 1 && dw_attr->dilations.h == 1;
-  const bool kGoodDwPadding =
-      dw_attr->padding.prepended.w == 2 && dw_attr->padding.prepended.h == 2;
-  if (!kGoodDwWeights || !kGoodDwDilation || !kGoodDwPadding) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  if (dw_handle.tensor_desc.GetStorageType() !=
-      TensorStorageType::kSingleTexture2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto dw_outputs = graph.FindOutputs(dw_node->id);
-  auto consumers = graph.FindConsumers(dw_outputs[0]->id);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* conv1_node = consumers[0];
-  if (conv1_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(conv1_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(conv1_node->operation.type) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  Convolution2DAttributes* conv1_attr =
-      std::any_cast<Convolution2DAttributes>(&conv1_node->operation.attributes);
-  const OHWI& conv1_weights_shape = conv1_attr->GetWeightsShape();
-  if (!IsConv1x1(*conv1_attr) || conv1_weights_shape.i != 2 ||
-      conv1_weights_shape.o != 6) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv1_outputs = graph.FindOutputs(conv1_node->id);
-  consumers = graph.FindConsumers(conv1_outputs[0]->id);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* prelu1_node = consumers[0];
-  if (prelu1_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(prelu1_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(prelu1_node->operation.type) !=
-      OperationType::kPrelu) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto prelu1_outputs = graph.FindOutputs(prelu1_node->id);
-  consumers = graph.FindConsumers(prelu1_outputs[0]->id);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* concat_node = consumers[0];
-  if (concat_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(concat_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(concat_node->operation.type) !=
-      OperationType::kConcat) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto concat_outputs = graph.FindOutputs(concat_node->id);
-  consumers = graph.FindConsumers(concat_outputs[0]->id);
-  if (consumers.size() != 2) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto concat_inputs = graph.FindInputs(concat_node->id);
-  if (concat_inputs.size() != 2) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto* pooling_node = graph.FindProducer(concat_inputs[1]->id);
-  if (pooling_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(pooling_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(pooling_node->operation.type) !=
-      OperationType::kPooling2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  Pooling2DAttributes* pooling_attr =
-      std::any_cast<Pooling2DAttributes>(&pooling_node->operation.attributes);
-  if (pooling_attr->type != PoolingType::kMax || pooling_attr->output_indices ||
-      pooling_attr->kernel.w != 2 || pooling_attr->kernel.h != 2 ||
-      pooling_attr->strides.w != 2 || pooling_attr->strides.h != 2 ||
-      pooling_attr->padding.prepended.w != 0 ||
-      pooling_attr->padding.prepended.h != 0) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto pooling_inputs = graph.FindInputs(pooling_node->id);
-  if (pooling_inputs[0] != dw_inputs[0]) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* conv2_node = consumers[0];
-  if (conv2_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(conv2_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(conv2_node->operation.type) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  Convolution2DAttributes* conv2_attr =
-      std::any_cast<Convolution2DAttributes>(&conv2_node->operation.attributes);
-  const OHWI& conv2_weights_shape = conv2_attr->GetWeightsShape();
-  if (!IsConv1x1(*conv2_attr) || conv2_weights_shape.i != 8 ||
-      conv2_weights_shape.o != 8) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv2_outputs = graph.FindOutputs(conv2_node->id);
-  consumers = graph.FindConsumers(conv2_outputs[0]->id);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* prelu2_node = consumers[0];
-  if (prelu2_node == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_nodes.find(prelu2_node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(prelu2_node->operation.type) !=
-      OperationType::kPrelu) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto prelu2_outputs = graph.FindOutputs(prelu2_node->id);
-  consumers = graph.FindConsumers(prelu2_outputs[0]->id);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  ABSL_ASSIGN_OR_RETURN(auto out0_handle,
-                        model_builder->GetTensor(concat_outputs[0]->id));
-  ABSL_ASSIGN_OR_RETURN(auto out1_handle,
-                        model_builder->GetTensor(prelu2_outputs[0]->id));
-  OperationDef op_def;
-  op_def.src_tensors.push_back(dw_handle.tensor_desc);
-  op_def.dst_tensors.push_back(out0_handle.tensor_desc);
-  op_def.dst_tensors.push_back(out1_handle.tensor_desc);
-
-  PReLUAttributes* prelu1_attr =
-      std::any_cast<PReLUAttributes>(&prelu1_node->operation.attributes);
-  PReLUAttributes* prelu2_attr =
-      std::any_cast<PReLUAttributes>(&prelu2_node->operation.attributes);
-
-  GPUOperation op = CreateDW7x7Conv2To6ConcatConv8to8(
-      op_def, *dw_attr, *conv1_attr, *prelu1_attr, *conv2_attr, *prelu2_attr);
-  op.flops_ = GetDepthwiseConvolutionFlops(dw_outputs[0]->tensor.shape,
-                                           dw_weights_shape);
-  op.flops_ +=
-      GetConvolutionFlops(conv1_outputs[0]->tensor.shape, conv1_weights_shape);
-  op.flops_ +=
-      GetConvolutionFlops(conv2_outputs[0]->tensor.shape, conv2_weights_shape);
-
-  model_builder->AddGpuOperation(
-      std::vector<ValueId>({dw_inputs[0]->id}),
-      std::vector<ValueId>({concat_outputs[0]->id, prelu2_outputs[0]->id}),
-      std::make_unique<GPUOperation>(std::move(op)),
-      "dw7x7->conv1x1->pooling->conv1x1");
-
-  new_consumed_nodes->insert(dw_node->id);
-  new_consumed_nodes->insert(conv1_node->id);
-  new_consumed_nodes->insert(prelu1_node->id);
-  new_consumed_nodes->insert(concat_node->id);
-  new_consumed_nodes->insert(pooling_node->id);
-  new_consumed_nodes->insert(conv2_node->id);
-  new_consumed_nodes->insert(prelu2_node->id);
   return absl::OkStatus();
 }
 
@@ -491,211 +473,17 @@ absl::Status TryDW7x7Conv2To6ConcatConv8to8(
     ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
     absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
     GpuModelBuilder* model_builder) {
-  if (!gpu_info.SupportsExtension("cl_qcom_accelerated_image_ops")) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
+  IrModelView view(ir_model);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryDW7x7Conv2To6ConcatConv8to8Impl(
+      gpu_info, view, first_op_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_ops.contains(static_cast<ir::IrOpId>(op_id));
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_ops->insert(static_cast<ir::IrOpId>(op_id));
   }
-  auto* dw_op = ir_model.op(first_op_id);
-  if (dw_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(dw_op->name) !=
-      OperationType::kDepthwiseConvolution) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto dw_inputs = dw_op->inputs;
-  if (dw_inputs.empty()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  ABSL_ASSIGN_OR_RETURN(auto dw_handle, model_builder->GetTensor(dw_inputs[0]));
-
-  if (model_builder->GetConvPrecision(dw_handle.tensor_desc.GetDataType()) !=
-      CalculationsPrecision::kF16) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto dw_attr = std::any_cast<DepthwiseConvolution2DAttributes>(dw_op->attr);
-  const OHWI& dw_weights_shape = dw_attr.GetWeightsShape();
-  const bool kGoodDwWeights =
-      dw_weights_shape.w == 7 && dw_weights_shape.h == 7 &&
-      dw_weights_shape.i == 2 && dw_weights_shape.o == 1;
-  const bool kGoodDwDilation =
-      dw_attr.dilations.w == 1 && dw_attr.dilations.h == 1;
-  const bool kGoodDwPadding =
-      dw_attr.padding.prepended.w == 2 && dw_attr.padding.prepended.h == 2;
-  if (!kGoodDwWeights || !kGoodDwDilation || !kGoodDwPadding) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto dw_handle_or_err = model_builder->GetTensor(dw_inputs[0]);
-  if (!dw_handle_or_err.ok() ||
-      dw_handle_or_err.value().tensor_desc.GetStorageType() !=
-          TensorStorageType::kSingleTexture2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto dw_outputs = dw_op->outputs;
-  auto consumers = ir_model.FindConsumers(dw_outputs[0]);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* conv1_op = consumers[0];
-  if (conv1_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(conv1_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(conv1_op->name) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv1_attr = std::any_cast<Convolution2DAttributes>(conv1_op->attr);
-  const OHWI& conv1_weights_shape = conv1_attr.GetWeightsShape();
-  if (!IsConv1x1(conv1_attr) || conv1_weights_shape.i != 2 ||
-      conv1_weights_shape.o != 6) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv1_outputs = conv1_op->outputs;
-  consumers = ir_model.FindConsumers(conv1_outputs[0]);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* prelu1_op = consumers[0];
-  if (prelu1_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(prelu1_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(prelu1_op->name) != OperationType::kPrelu) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto prelu1_outputs = prelu1_op->outputs;
-  consumers = ir_model.FindConsumers(prelu1_outputs[0]);
-  if (consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* concat_op = consumers[0];
-  if (concat_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(concat_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(concat_op->name) != OperationType::kConcat) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto concat_outputs = concat_op->outputs;
-  consumers = ir_model.FindConsumers(concat_outputs[0]);
-  if (consumers.size() != 2) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto concat_inputs = concat_op->inputs;
-  if (concat_inputs.size() != 2) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto* pooling_op = ir_model.FindProducer(concat_inputs[1]);
-  if (pooling_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(pooling_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(pooling_op->name) != OperationType::kPooling2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto pooling_attr = std::any_cast<Pooling2DAttributes>(pooling_op->attr);
-  if (pooling_attr.type != PoolingType::kMax || pooling_attr.output_indices ||
-      pooling_attr.kernel.w != 2 || pooling_attr.kernel.h != 2 ||
-      pooling_attr.strides.w != 2 || pooling_attr.strides.h != 2 ||
-      pooling_attr.padding.prepended.w != 0 ||
-      pooling_attr.padding.prepended.h != 0) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto pooling_inputs = pooling_op->inputs;
-  if (pooling_inputs[0] != dw_inputs[0]) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* conv2_op = consumers[0];
-  if (conv2_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(conv2_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(conv2_op->name) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv2_attr = std::any_cast<Convolution2DAttributes>(conv2_op->attr);
-  const OHWI& conv2_weights_shape = conv2_attr.GetWeightsShape();
-  if (!IsConv1x1(conv2_attr) || conv2_weights_shape.i != 8 ||
-      conv2_weights_shape.o != 8) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto conv2_outputs = conv2_op->outputs;
-  auto conv2_consumers = ir_model.FindConsumers(conv2_outputs[0]);
-  if (conv2_consumers.size() != 1) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-
-  auto* prelu2_op = conv2_consumers[0];
-  if (prelu2_op == nullptr) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (consumed_ops.find(prelu2_op->id) != consumed_ops.end()) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  if (OperationTypeFromString(prelu2_op->name) != OperationType::kPrelu) {
-    return absl::NotFoundError("DW7x7Conv2To6ConcatConv8to8 not suitable.");
-  }
-  auto prelu2_outputs = prelu2_op->outputs;
-
-  ABSL_ASSIGN_OR_RETURN(auto out0_handle,
-                        model_builder->GetTensor(concat_outputs[0]));
-  ABSL_ASSIGN_OR_RETURN(auto out1_handle,
-                        model_builder->GetTensor(prelu2_outputs[0]));
-  OperationDef op_def;
-  op_def.src_tensors.push_back(dw_handle.tensor_desc);
-  op_def.dst_tensors.push_back(out0_handle.tensor_desc);
-  op_def.dst_tensors.push_back(out1_handle.tensor_desc);
-
-  auto prelu1_attr = std::any_cast<PReLUAttributes>(prelu1_op->attr);
-  auto prelu2_attr = std::any_cast<PReLUAttributes>(prelu2_op->attr);
-
-  GPUOperation op = CreateDW7x7Conv2To6ConcatConv8to8(
-      op_def, dw_attr, conv1_attr, prelu1_attr, conv2_attr, prelu2_attr);
-  op.flops_ = GetDepthwiseConvolutionFlops(
-      ir_model.tensor(dw_outputs[0])->desc.GetBHWCShape(), dw_weights_shape);
-  op.flops_ += GetConvolutionFlops(
-      ir_model.tensor(conv1_outputs[0])->desc.GetBHWCShape(),
-      conv1_weights_shape);
-  op.flops_ += GetConvolutionFlops(
-      ir_model.tensor(conv2_outputs[0])->desc.GetBHWCShape(),
-      conv2_weights_shape);
-
-  model_builder->AddGpuOperation(
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(dw_inputs[0])}),
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(concat_outputs[0]),
-           static_cast<GpuModelBuilder::ValueId>(prelu2_outputs[0])}),
-      std::make_unique<GPUOperation>(std::move(op)),
-      "dw7x7->conv1x1->pooling->conv1x1");
-
-  new_consumed_ops->insert(dw_op->id);
-  new_consumed_ops->insert(conv1_op->id);
-  new_consumed_ops->insert(prelu1_op->id);
-  new_consumed_ops->insert(concat_op->id);
-  new_consumed_ops->insert(pooling_op->id);
-  new_consumed_ops->insert(conv2_op->id);
-  new_consumed_ops->insert(prelu2_op->id);
   return absl::OkStatus();
 }
 

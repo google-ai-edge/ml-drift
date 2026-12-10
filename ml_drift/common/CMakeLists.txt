@@ -494,6 +494,24 @@ target_link_libraries(mld_common_gpu_weights_conversion_test_util
     mld_common_tensor
 )
 
+add_library(mld_common_subgraph_matcher subgraph_matcher.cc subgraph_matcher.h)
+target_include_directories(mld_common_subgraph_matcher PUBLIC
+  $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>
+)
+target_link_libraries(mld_common_subgraph_matcher
+  PUBLIC
+    absl::flat_hash_map
+    absl::function_ref
+    absl::span
+    mld_common_ir_model
+    mld_common_model
+    mld_common_operations
+    mld_common_shape
+  PRIVATE
+    absl::check
+    absl::flat_hash_set
+)
+
 add_subdirectory(memory_management)
 add_subdirectory(task)
 add_subdirectory(kernels)
