@@ -32,7 +32,9 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "flatbuffers/buffer.h"
@@ -163,6 +165,19 @@ bool IsClCommandBufferRecommended(const CLDevice& device,
   return true;
 }
 
+// Prefixes the node name to an operation's error, keeping its payloads.
+absl::Status WithNodeName(const absl::Status& status,
+                          const std::string& node_name) {
+  absl::Status result(status.code(),
+                      absl::StrCat("'", node_name, "': ", status.message()));
+  status.ForEachPayload(
+      [&result](absl::string_view type_url, const absl::Cord& payload) {
+        result.SetPayload(type_url, payload);
+      });
+  result.SetPayload(kNodeNamePayload, absl::Cord(node_name));
+  return result;
+}
+
 }  // namespace
 
 CreateInferenceInfo::Options CreateFromModelHints(const ModelHints& hints) {
@@ -276,7 +291,17 @@ absl::Status InferenceContext::InitFromGpuModel(
       tuning_type = TuningType::kFast;
     }
   }
-  ABSL_RETURN_IF_ERROR(Tune(tuning_type, gpu_info_, env->profiling_queue()));
+  if (absl::Status status =
+          Tune(tuning_type, gpu_info_, env->profiling_queue());
+      !status.ok()) {
+    for (auto& external_tensor :
+         create_info.external_tensors.mutable_tensors) {
+      memory_manager_
+          ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
+          .IgnoreError();
+    }
+    return status;
+  }
   ABSL_RETURN_IF_ERROR(
       BuildExecutionPlan(env, create_info.options.allow_cl_khr_command_buffer));
 
@@ -356,9 +381,17 @@ absl::Status InferenceContext::RestoreDeserialized(
     wg_size.x = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->x();
     wg_size.y = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->y();
     wg_size.z = (*decoded_fb->tuned_work_group_sizes_per_node())[i]->z();
-    ABSL_RETURN_IF_ERROR(nodes_[i].cl_operation.RestoreDeserialized(
-        *env->program_cache(), fingerprint, env->GetDevicePtr()->GetInfo(),
-        wg_size, &env->context()));
+    if (absl::Status status = nodes_[i].cl_operation.RestoreDeserialized(
+            *env->program_cache(), fingerprint, env->GetDevicePtr()->GetInfo(),
+            wg_size, &env->context());
+        !status.ok()) {
+      for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
+        memory_manager_
+            ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
+            .IgnoreError();
+      }
+      return WithNodeName(status, nodes_[i].name);
+    }
   }
   ABSL_RETURN_IF_ERROR(BindMemoryToOperations());
   ABSL_RETURN_IF_ERROR(UpdateParams());
@@ -526,8 +559,11 @@ absl::Status InferenceContext::Tune(TuningType tuning_type,
     if (found_cached_cl_op) {
       continue;
     }
-    ABSL_RETURN_IF_ERROR(
-        node.cl_operation.Tune(tuning_type, gpu_info, profiling_queue));
+    if (absl::Status status =
+            node.cl_operation.Tune(tuning_type, gpu_info, profiling_queue);
+        !status.ok()) {
+      return WithNodeName(status, node.name);
+    }
     tuned_ops[fingerprint].emplace_back(std::cref(node.cl_operation));
   }
   return absl::OkStatus();

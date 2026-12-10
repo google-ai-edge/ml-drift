@@ -41,6 +41,11 @@
 namespace ml_drift {
 namespace cl {
 
+// Payload of the error Tune and RestoreDeserialized return when the work
+// group is larger than CL_KERNEL_WORK_GROUP_SIZE: that limit, in decimal.
+inline constexpr char kKernelWorkGroupLimitPayload[] =
+    "ml_drift/cl/kernel_work_group_limit";
+
 class ClOperation {
  public:
   ClOperation() = default;
@@ -117,6 +122,8 @@ class ClOperation {
       ProfilingCommandQueue* profiling_queue);
 
  private:
+  absl::Status CheckWorkGroupFitsKernel() const;
+
   std::unique_ptr<GPUOperation> operation_;
   CLKernel kernel_;
   uint64_t kernel_fingerprint_;

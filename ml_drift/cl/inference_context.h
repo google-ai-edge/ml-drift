@@ -55,6 +55,9 @@
 namespace ml_drift {
 namespace cl {
 
+// Payload naming the node whose operation failed to tune or restore.
+inline constexpr char kNodeNamePayload[] = "ml_drift/cl/node_name";
+
 struct CLNode {
   ClOperation cl_operation;
   std::vector<ValueId> inputs;

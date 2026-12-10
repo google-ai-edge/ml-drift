@@ -2289,6 +2289,23 @@ test_suite(
 )
 
 cc_test(
+    name = "fully_connected_work_group_test",
+    srcs = ["fully_connected_work_group_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:types",
+        "//ml_drift/common/kernels:fully_connected",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "softmax_work_group_test",
     srcs = ["softmax_work_group_test.cc"],
     deps = [
