@@ -15,17 +15,17 @@
 #include "ml_drift/common/kernels/special/thin_pointwise_fuser.h"
 
 #include <algorithm>
-#include <any>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
@@ -42,6 +42,7 @@
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/subgraph_matcher.h"
 #include "ml_drift/common/task/arguments.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/compiler_options.h"
@@ -123,50 +124,47 @@ bool IsElementwiseOneInput(const OperationType& op_type) {
 
 class ThinPointwiseFuser {
  public:
-  void Init(const GraphFloat32* graph, const GpuModelBuilder* model_builder,
-            DataType data_type, const std::set<NodeId>& consumed_nodes);
+  void Init(const GraphView* view, const GpuModelBuilder* model_builder,
+            DataType data_type);
   absl::Status Finalize(const GpuInfo& gpu_info,
                         GpuModelBuilder* model_builder);
 
-  absl::Status ReserveNode(const GpuInfo& gpu_info, Node* node);
+  absl::Status ReserveOp(const GpuInfo& gpu_info, GraphView::OpId op_id,
+                         absl::FunctionRef<bool(GraphView::OpId)> is_consumed);
 
-  std::set<NodeId> GetFusedNodes() const {
-    std::set<NodeId> fused_nodes;
-    for (const auto& node : nodes_) {
-      fused_nodes.insert(node->id);
-    }
-    return fused_nodes;
-  }
+  const std::vector<GraphView::OpId>& GetFusedOps() const { return ops_; }
 
  private:
-  bool IsNodeSupported(const GpuInfo& gpu_info, Node* node) const;
-  bool IsElementwiseNode(Node* node) const;
-  bool IsConvNode(Node* node) const;
-  bool IsDwConvNode(Node* node) const;
-  uint64_t GetNodeFlops(Node* node) const;
-  // node_index for std::vector<Node*> nodes_
-  absl::Status AddNode(const GpuInfo& gpu_info, int node_index);
-  absl::Status AddElementwiseNode(ElementwiseDescriptor&& op_desc);
-  void AddConv1x1Node(const GpuInfo& gpu_info,
-                      const Convolution2DAttributes& attr, bool last_op);
-  void AddConv2dNode(const GpuInfo& gpu_info,
-                     const Convolution2DAttributes& attr);
-  absl::Status AddReluNode(const ReLUAttributes& attr);
-  absl::Status AddPreluNode(const PReLUAttributes& attr);
-  absl::Status AddAddNode(ValueId add_new_input_id);
-  absl::Status AddElementwiseOneInputNode(const GpuInfo& gpu_info,
-                                          const OperationType& op_type);
-  void AddDepthwiseConvNode(const GpuInfo& gpu_info,
-                            const DepthwiseConvolution2DAttributes& attr);
+  bool IsOpSupported(
+      const GpuInfo& gpu_info, GraphView::OpId op_id,
+      absl::FunctionRef<bool(GraphView::OpId)> is_consumed) const;
+  bool IsElementwiseOp(GraphView::OpId op_id) const;
+  bool IsConvOp(GraphView::OpId op_id) const;
+  bool IsDwConvOp(GraphView::OpId op_id) const;
+  uint64_t GetOpFlops(GraphView::OpId op_id) const;
+  absl::Status AddOp(const GpuInfo& gpu_info, int op_index);
+  absl::Status AddElementwiseOp(ElementwiseDescriptor&& op_desc);
+  void AddConv1x1Op(const GpuInfo& gpu_info,
+                    const Convolution2DAttributes& attr, bool last_op);
+  void AddConv2dOp(const GpuInfo& gpu_info,
+                   const Convolution2DAttributes& attr);
+  absl::Status AddReluOp(const ReLUAttributes& attr);
+  absl::Status AddPreluOp(const PReLUAttributes& attr);
+  absl::Status AddAddOp(GraphView::TensorId add_new_input_id);
+  absl::Status AddElementwiseOneInputOp(const GpuInfo& gpu_info,
+                                        const OperationType& op_type);
+  void AddDepthwiseConvOp(const GpuInfo& gpu_info,
+                          const DepthwiseConvolution2DAttributes& attr);
   void AddConv1x1Data(const Convolution2DAttributes& conv_attr);
   void AddConv2dData(const Convolution2DAttributes& conv_attr);
   void AddDepthwiseConvData(const DepthwiseConvolution2DAttributes& dw_attr);
   void CreateConstantsGpuBuffer(const GpuInfo& gpu_info);
-  std::vector<Node*> nodes_;
+
+  std::vector<GraphView::OpId> ops_;
   OperationDef op_def_;
   CalculationsPrecision precision_;
   DataType data_type_;
-  std::vector<Value*> inputs_;
+  std::vector<GraphView::TensorId> input_tensors_;
   Arguments args_;
   std::string code_;
   std::vector<std::string> outputs_;
@@ -176,9 +174,8 @@ class ThinPointwiseFuser {
   std::string op_name_;
   int link_counter_ = 0;
   int convs_count_ = 0;
-  const GraphFloat32* graph_;
-  const GpuModelBuilder* model_builder_;
-  const std::set<NodeId>* consumed_nodes_;
+  const GraphView* view_ = nullptr;
+  const GpuModelBuilder* model_builder_ = nullptr;
 };
 
 void ThinPointwiseFuser::AddDepthwiseConvData(
@@ -316,69 +313,78 @@ void ThinPointwiseFuser::CreateConstantsGpuBuffer(const GpuInfo& gpu_info) {
                   std::make_unique<BufferDescriptor>(std::move(desc)));
 }
 
-void ThinPointwiseFuser::Init(const GraphFloat32* graph,
+void ThinPointwiseFuser::Init(const GraphView* view,
                               const GpuModelBuilder* model_builder,
-                              DataType data_type,
-                              const std::set<NodeId>& consumed_nodes) {
+                              DataType data_type) {
   data_type_ = data_type;
   precision_ = model_builder->GetConvPrecision(data_type_);
-  graph_ = graph;
+  view_ = view;
   model_builder_ = model_builder;
-  consumed_nodes_ = &consumed_nodes;
   weights_counter_ = 0;
 }
 
-bool ThinPointwiseFuser::IsNodeSupported(const GpuInfo& gpu_info,
-                                         Node* node) const {
-  if (!node) {
+bool ThinPointwiseFuser::IsOpSupported(
+    const GpuInfo& gpu_info, GraphView::OpId op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed) const {
+  if (!view_->HasOp(op_id) || view_->OpOutputs(op_id).size() != 1) {
     return false;
   }
-  auto op_type = OperationTypeFromString(node->operation.type);
+  const OperationType op_type = view_->OpType(op_id);
   if (op_type == OperationType::kAdd) {
-    if (nodes_.empty()) {
+    if (ops_.empty()) {
       return false;
     }
-    auto add_inputs = graph_->FindInputs(node->id);
+    const std::vector<GraphView::TensorId> add_inputs = view_->OpInputs(op_id);
     if (add_inputs.size() != 2) {
       return false;
     }
-    auto last_node_outputs = graph_->FindOutputs(nodes_.back()->id);
-    Value* add_new_input = add_inputs[0]->id != last_node_outputs[0]->id
-                               ? add_inputs[0]
-                               : add_inputs[1];
-
-    const auto prev_shape = last_node_outputs[0]->tensor.shape;
-    const auto add_new_shape = add_new_input->tensor.shape;
-    if (prev_shape != add_new_shape) {
+    const GraphView::TensorId prev_out = view_->OpOutputs(ops_.back())[0];
+    if ((add_inputs[0] == prev_out) == (add_inputs[1] == prev_out)) {
       return false;
     }
-    Node* producer = graph_->FindProducer(add_new_input->id);
-    if (!producer) {
-      // add_new_input_id is global input without producer
+    const GraphView::TensorId add_new_input_id =
+        add_inputs[0] != prev_out ? add_inputs[0] : add_inputs[1];
+
+    auto prev_handle = model_builder_->GetTensor(
+        static_cast<GpuModelBuilder::ValueId>(prev_out));
+    auto add_new_handle = model_builder_->GetTensor(
+        static_cast<GpuModelBuilder::ValueId>(add_new_input_id));
+    if (!prev_handle.ok() || !add_new_handle.ok() ||
+        prev_handle->tensor_desc.GetBHWDCShape() !=
+            add_new_handle->tensor_desc.GetBHWDCShape()) {
+      return false;
+    }
+    const std::optional<GraphView::OpId> producer =
+        view_->Producer(add_new_input_id);
+    if (!producer.has_value() ||
+        view_->OpType(*producer) == OperationType::kConstant) {
+      // add_new_input_id is a global input or constant without runtime
+      // producer.
       return true;
     }
-    if (consumed_nodes_->find(producer->id) == consumed_nodes_->end()) {
-      return false;
-    }
-    return true;
+    return is_consumed(*producer);
   }
-  if (op_type == OperationType::kRelu || op_type == OperationType::kPrelu) {
-    return !nodes_.empty();
+  if (op_type == OperationType::kRelu) {
+    return !ops_.empty() && view_->OpInputs(op_id).size() == 1 &&
+           view_->Attr<ReLUAttributes>(op_id) != nullptr;
+  } else if (op_type == OperationType::kPrelu) {
+    return !ops_.empty() && view_->OpInputs(op_id).size() == 1 &&
+           view_->Attr<PReLUAttributes>(op_id) != nullptr;
   } else if (IsElementwiseOneInput(op_type)) {
-    return !nodes_.empty();
+    return !ops_.empty() && view_->OpInputs(op_id).size() == 1;
   } else if (op_type == OperationType::kDepthwiseConvolution) {
-    if (!nodes_.empty()) {
+    if (!ops_.empty()) {
       return false;
     }
-    auto inputs = graph_->FindInputs(node->id);
-    if (inputs.size() != 1) {
+    if (view_->OpInputs(op_id).size() != 1) {
       return false;
     }
-    DepthwiseConvolution2DAttributes* dw_attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(
-            &node->operation.attributes);
+    const auto* dw_attr = view_->Attr<DepthwiseConvolution2DAttributes>(op_id);
+    if (dw_attr == nullptr || dw_attr->groups != 1) {
+      return false;
+    }
     const OHWI& dw_shape = dw_attr->GetWeightsShape();
-    bool good_dw = dw_shape.o == 1;
+    const bool good_dw = dw_shape.o == 1;
     if (!good_dw) {
       return false;
     }
@@ -410,17 +416,15 @@ bool ThinPointwiseFuser::IsNodeSupported(const GpuInfo& gpu_info,
       }
     }
   } else if (op_type == OperationType::kConvolution2D) {
-    auto inputs = graph_->FindInputs(node->id);
-    if (inputs.size() != 1) {
+    if (view_->OpInputs(op_id).size() != 1) {
       return false;
     }
-    Convolution2DAttributes* conv_attr =
-        std::any_cast<Convolution2DAttributes>(&node->operation.attributes);
-    if (conv_attr->groups != 1) {
+    const auto* conv_attr = view_->Attr<Convolution2DAttributes>(op_id);
+    if (conv_attr == nullptr || conv_attr->groups != 1) {
       return false;
     }
     const bool is_1x1_conv = IsConv1x1(*conv_attr);
-    if (!is_1x1_conv && !nodes_.empty()) {
+    if (!is_1x1_conv && !ops_.empty()) {
       return false;
     }
     const int weights_size = GetConvWeightsSize(*conv_attr, data_type_);
@@ -482,106 +486,97 @@ bool ThinPointwiseFuser::IsNodeSupported(const GpuInfo& gpu_info,
   }
 }
 
-absl::Status ThinPointwiseFuser::ReserveNode(const GpuInfo& gpu_info,
-                                             Node* node) {
-  if (nodes_.empty()) {
-    auto inputs = graph_->FindInputs(node->id);
-    ABSL_ASSIGN_OR_RETURN(auto handle,
-                          model_builder_->GetTensor(inputs[0]->id));
+absl::Status ThinPointwiseFuser::ReserveOp(
+    const GpuInfo& gpu_info, GraphView::OpId op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed) {
+  if (ops_.empty()) {
+    const std::vector<GraphView::TensorId> inputs = view_->OpInputs(op_id);
+    if (inputs.empty()) {
+      return absl::InternalError("Op has no inputs");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        const GpuModelBuilder::TensorHandle handle,
+        model_builder_->GetTensor(
+            static_cast<GpuModelBuilder::ValueId>(inputs[0])));
     op_def_.src_tensors.push_back(handle.tensor_desc);
   }
-  if (!IsNodeSupported(gpu_info, node)) {
-    return absl::InternalError("Node is not supported");
+  if (!IsOpSupported(gpu_info, op_id, is_consumed)) {
+    return absl::InternalError("Op is not supported");
   }
-  nodes_.push_back(node);
-  if (IsConvNode(node)) {
+  ops_.push_back(op_id);
+  if (IsConvOp(op_id)) {
     convs_count_++;
-    Convolution2DAttributes* conv_attr =
-        std::any_cast<Convolution2DAttributes>(&node->operation.attributes);
+    const auto* conv_attr = view_->Attr<Convolution2DAttributes>(op_id);
     buffer_size_ += GetConvWeightsSize(*conv_attr, data_type_);
   }
-  if (IsDwConvNode(node)) {
-    DepthwiseConvolution2DAttributes* dw_attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(
-            &node->operation.attributes);
+  if (IsDwConvOp(op_id)) {
+    const auto* dw_attr = view_->Attr<DepthwiseConvolution2DAttributes>(op_id);
     buffer_size_ += GetDepthwiseConvWeightsSize(*dw_attr, data_type_);
   }
   return absl::OkStatus();
 }
 
-uint64_t ThinPointwiseFuser::GetNodeFlops(Node* node) const {
-  auto op_type = OperationTypeFromString(node->operation.type);
-  auto output_shape = graph_->FindOutputs(node->id)[0]->tensor.shape;
+uint64_t ThinPointwiseFuser::GetOpFlops(GraphView::OpId op_id) const {
+  const OperationType op_type = view_->OpType(op_id);
+  const BHWC output_shape = view_->TensorShape(view_->OpOutputs(op_id)[0]);
   if (op_type == OperationType::kDepthwiseConvolution) {
-    DepthwiseConvolution2DAttributes* attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(
-            &node->operation.attributes);
+    const auto* attr = view_->Attr<DepthwiseConvolution2DAttributes>(op_id);
     return GetDepthwiseConvolutionFlops(output_shape, attr->GetWeightsShape());
   } else if (op_type == OperationType::kConvolution2D) {
-    Convolution2DAttributes* attr =
-        std::any_cast<Convolution2DAttributes>(&node->operation.attributes);
+    const auto* attr = view_->Attr<Convolution2DAttributes>(op_id);
     return GetConvolutionFlops(output_shape, attr->GetWeightsShape());
   }
   return 0;
 }
 
-absl::Status ThinPointwiseFuser::AddNode(const GpuInfo& gpu_info,
-                                         int node_index) {
-  Node* node = nodes_[node_index];
-  auto op_type = OperationTypeFromString(node->operation.type);
+absl::Status ThinPointwiseFuser::AddOp(const GpuInfo& gpu_info, int op_index) {
+  const GraphView::OpId op_id = ops_[op_index];
+  const OperationType op_type = view_->OpType(op_id);
   if (op_type == OperationType::kRelu) {
-    ReLUAttributes* attr =
-        std::any_cast<ReLUAttributes>(&node->operation.attributes);
-    ABSL_RETURN_IF_ERROR(AddReluNode(*attr));
+    const auto* attr = view_->Attr<ReLUAttributes>(op_id);
+    ABSL_RETURN_IF_ERROR(AddReluOp(*attr));
   } else if (op_type == OperationType::kPrelu) {
-    PReLUAttributes* attr =
-        std::any_cast<PReLUAttributes>(&node->operation.attributes);
-    ABSL_RETURN_IF_ERROR(AddPreluNode(*attr));
+    const auto* attr = view_->Attr<PReLUAttributes>(op_id);
+    ABSL_RETURN_IF_ERROR(AddPreluOp(*attr));
   } else if (op_type == OperationType::kAdd) {
-    Node* prev_node = nodes_[node_index - 1];
-    auto add_inputs = graph_->FindInputs(node->id);
-    auto prev_node_outputs = graph_->FindOutputs(prev_node->id);
-    Value* add_new_input = add_inputs[0]->id != prev_node_outputs[0]->id
-                               ? add_inputs[0]
-                               : add_inputs[1];
-    inputs_.push_back(add_new_input);
-    ABSL_RETURN_IF_ERROR(AddAddNode(add_new_input->id));
+    const GraphView::OpId prev_op_id = ops_[op_index - 1];
+    const std::vector<GraphView::TensorId> add_inputs = view_->OpInputs(op_id);
+    const GraphView::TensorId prev_out = view_->OpOutputs(prev_op_id)[0];
+    const GraphView::TensorId add_new_input_id =
+        add_inputs[0] != prev_out ? add_inputs[0] : add_inputs[1];
+    input_tensors_.push_back(add_new_input_id);
+    ABSL_RETURN_IF_ERROR(AddAddOp(add_new_input_id));
   } else if (IsElementwiseOneInput(op_type)) {
-    ABSL_RETURN_IF_ERROR(AddElementwiseOneInputNode(gpu_info, op_type));
+    ABSL_RETURN_IF_ERROR(AddElementwiseOneInputOp(gpu_info, op_type));
   } else if (op_type == OperationType::kDepthwiseConvolution) {
-    DepthwiseConvolution2DAttributes* attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(
-            &node->operation.attributes);
-    AddDepthwiseConvNode(gpu_info, *attr);
+    const auto* attr = view_->Attr<DepthwiseConvolution2DAttributes>(op_id);
+    AddDepthwiseConvOp(gpu_info, *attr);
   } else if (op_type == OperationType::kConvolution2D) {
-    Convolution2DAttributes* attr =
-        std::any_cast<Convolution2DAttributes>(&node->operation.attributes);
-    if (IsConv1x1(*attr) && node_index != 0) {
-      AddConv1x1Node(gpu_info, *attr, node_index == nodes_.size() - 1);
+    const auto* attr = view_->Attr<Convolution2DAttributes>(op_id);
+    if (IsConv1x1(*attr) && op_index != 0) {
+      AddConv1x1Op(gpu_info, *attr, op_index == ops_.size() - 1);
     } else {
-      AddConv2dNode(gpu_info, *attr);
+      AddConv2dOp(gpu_info, *attr);
     }
   }
   return absl::OkStatus();
 }
 
-bool ThinPointwiseFuser::IsElementwiseNode(Node* node) const {
-  auto op_type = OperationTypeFromString(node->operation.type);
+bool ThinPointwiseFuser::IsElementwiseOp(GraphView::OpId op_id) const {
+  const OperationType op_type = view_->OpType(op_id);
   return op_type == OperationType::kRelu || op_type == OperationType::kPrelu ||
          op_type == OperationType::kAdd || IsElementwiseOneInput(op_type);
 }
 
-bool ThinPointwiseFuser::IsConvNode(Node* node) const {
-  auto op_type = OperationTypeFromString(node->operation.type);
-  return op_type == OperationType::kConvolution2D;
+bool ThinPointwiseFuser::IsConvOp(GraphView::OpId op_id) const {
+  return view_->OpType(op_id) == OperationType::kConvolution2D;
 }
 
-bool ThinPointwiseFuser::IsDwConvNode(Node* node) const {
-  auto op_type = OperationTypeFromString(node->operation.type);
-  return op_type == OperationType::kDepthwiseConvolution;
+bool ThinPointwiseFuser::IsDwConvOp(GraphView::OpId op_id) const {
+  return view_->OpType(op_id) == OperationType::kDepthwiseConvolution;
 }
 
-void ThinPointwiseFuser::AddDepthwiseConvNode(
+void ThinPointwiseFuser::AddDepthwiseConvOp(
     const GpuInfo& gpu_info, const DepthwiseConvolution2DAttributes& attr) {
   AddDepthwiseConvData(attr);
   op_name_ += "dw_conv2d";
@@ -661,7 +656,7 @@ void ThinPointwiseFuser::AddDepthwiseConvNode(
   }
 }
 
-absl::Status ThinPointwiseFuser::AddElementwiseNode(
+absl::Status ThinPointwiseFuser::AddElementwiseOp(
     ElementwiseDescriptor&& op_desc) {
   std::string unique_postfix = absl::StrCat("_link_internal", link_counter_);
   link_counter_++;
@@ -680,23 +675,26 @@ absl::Status ThinPointwiseFuser::AddElementwiseNode(
   return absl::OkStatus();
 }
 
-absl::Status ThinPointwiseFuser::AddReluNode(const ReLUAttributes& attr) {
+absl::Status ThinPointwiseFuser::AddReluOp(const ReLUAttributes& attr) {
   ElementwiseDescriptor op_desc =
       CreateReLU(attr, op_def_.src_tensors[0].GetDataType());
-  return AddElementwiseNode(std::move(op_desc));
+  return AddElementwiseOp(std::move(op_desc));
 }
 
-absl::Status ThinPointwiseFuser::AddPreluNode(const PReLUAttributes& attr) {
+absl::Status ThinPointwiseFuser::AddPreluOp(const PReLUAttributes& attr) {
   ElementwiseDescriptor op_desc = CreatePReLU(attr, op_def_.dst_tensors[0]);
-  return AddElementwiseNode(std::move(op_desc));
+  return AddElementwiseOp(std::move(op_desc));
 }
 
-absl::Status ThinPointwiseFuser::AddAddNode(ValueId add_new_input_id) {
+absl::Status ThinPointwiseFuser::AddAddOp(
+    GraphView::TensorId add_new_input_id) {
   op_name_ += "->add";
   const std::string tensor_name =
       absl::StrCat("src_tensor", op_def_.src_tensors.size());
-  ABSL_ASSIGN_OR_RETURN(auto handle,
-                        model_builder_->GetTensor(add_new_input_id));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle handle,
+      model_builder_->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(add_new_input_id)));
   op_def_.src_tensors.push_back(handle.tensor_desc);
   for (int i = 0; i < outputs_.size(); ++i) {
     code_ += "  if (" + std::to_string(i) + " < args." + tensor_name +
@@ -706,16 +704,16 @@ absl::Status ThinPointwiseFuser::AddAddNode(ValueId add_new_input_id) {
   return absl::OkStatus();
 }
 
-absl::Status ThinPointwiseFuser::AddElementwiseOneInputNode(
+absl::Status ThinPointwiseFuser::AddElementwiseOneInputOp(
     const GpuInfo& gpu_info, const OperationType& op_type) {
   ElementwiseDescriptor op_desc = CreateElementwiseOneInput(
       gpu_info, op_type, op_def_.src_tensors[0].GetDataType());
-  return AddElementwiseNode(std::move(op_desc));
+  return AddElementwiseOp(std::move(op_desc));
 }
 
-void ThinPointwiseFuser::AddConv1x1Node(const GpuInfo& gpu_info,
-                                        const Convolution2DAttributes& attr,
-                                        bool last_op) {
+void ThinPointwiseFuser::AddConv1x1Op(const GpuInfo& gpu_info,
+                                      const Convolution2DAttributes& attr,
+                                      bool last_op) {
   AddConv1x1Data(attr);
   op_name_ += "->conv1x1";
   const OHWI& weights_shape = attr.GetWeightsShape();
@@ -757,8 +755,8 @@ void ThinPointwiseFuser::AddConv1x1Node(const GpuInfo& gpu_info,
   }
 }
 
-void ThinPointwiseFuser::AddConv2dNode(const GpuInfo& gpu_info,
-                                       const Convolution2DAttributes& attr) {
+void ThinPointwiseFuser::AddConv2dOp(const GpuInfo& gpu_info,
+                                     const Convolution2DAttributes& attr) {
   AddConv2dData(attr);
   if (IsConv1x1(attr)) {
     op_name_ += "conv1x1";
@@ -873,916 +871,25 @@ void ThinPointwiseFuser::AddConv2dNode(const GpuInfo& gpu_info,
 
 absl::Status ThinPointwiseFuser::Finalize(const GpuInfo& gpu_info,
                                           GpuModelBuilder* model_builder) {
-  while (!nodes_.empty() && IsElementwiseNode(nodes_.back())) {
-    nodes_.pop_back();
-  }
-  int non_elementwise_nodes_count = 0;
-  for (const auto& node : nodes_) {
-    if (!IsElementwiseNode(node)) {
-      non_elementwise_nodes_count += 1;
-    }
-  }
-  if (non_elementwise_nodes_count <= 1) {
-    return absl::UnavailableError("Not found suitable sequence.");
-  }
-  inputs_ = graph_->FindInputs(nodes_.front()->id);
-  auto last_node_outputs = graph_->FindOutputs(nodes_.back()->id);
-  auto handle = model_builder_->GetTensor(last_node_outputs[0]->id);
-  op_def_.dst_tensors.push_back(handle.value().tensor_desc);
-
-  code_ = "MAIN_FUNCTION($0) {\n";
-  if (op_def_.src_tensors[0].HasAxis(Axis::kBatch)) {
-    code_ += "  int linear_id = ucl::GetGlobalId<0>();\n";
-    code_ += "  int X = linear_id / args.dst_tensor.Batch();\n";
-    code_ += "  int B = linear_id % args.dst_tensor.Batch();\n";
-    code_ += "  args.dst_tensor.SetBatchRef(B);\n";
-    code_ += "  args.src_tensor.SetBatchRef(B);\n";
-  } else {
-    code_ += "  int X = ucl::GetGlobalId<0>();\n";
-  }
-  code_ += "  int Y = ucl::GetGlobalId<1>();\n";
-  code_ +=
-      "  if (X >= args.dst_tensor.Width() || Y >= args.dst_tensor.Height()) { "
-      "\n";
-  code_ += "    return; \n";
-  code_ += "  } \n";
-
-  for (int i = 0; i < nodes_.size(); ++i) {
-    ABSL_RETURN_IF_ERROR(AddNode(gpu_info, i));
-  }
-  code_ += "}\n";
-  const DataType type = op_def_.src_tensors[0].GetDataType();
-  absl::StrReplaceAll(
-      {{"SType", ToUclDataType(type, 1)}, {"Type", ToUclDataType(type, 4)}},
-      &code_);
-
-  if (gpu_info.IsMali()) {
-    const BHWC dst_shape = last_node_outputs[0]->tensor.shape;
-    const int dst_slices = DivideRoundUp(dst_shape.c, 4);
-    const int task_size = dst_shape.b * dst_shape.h * dst_shape.w * dst_slices;
-    const int block_size =
-        GetRecommendedBlockSizeForConv(gpu_info, precision_, task_size);
-    if (block_size < 4 && dst_slices >= 2) {
-      return absl::UnimplementedError("No performant implementation.");
-    }
-    if (block_size < 2 && dst_slices >= 4) {
-      return absl::UnimplementedError("No performant implementation.");
-    }
-  }
-  CreateConstantsGpuBuffer(gpu_info);
-  GPUOperation operation;
-  operation.args_ = std::move(args_);
-  operation.AddSrcTensor("src_tensor", op_def_.src_tensors[0]);
-  for (int i = 1; i < op_def_.src_tensors.size(); ++i) {
-    const std::string tensor_name = absl::StrCat("src_tensor", i);
-    operation.AddSrcTensor(tensor_name, op_def_.src_tensors[i]);
-  }
-  operation.AddDstTensor("dst_tensor", op_def_.dst_tensors[0]);
-  operation.code_ = code_;
-  operation.flops_ = 0;
-  for (const auto& node : nodes_) {
-    operation.flops_ += GetNodeFlops(node);
-  }
-  operation.tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_ZIs1;
-  if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
-    operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
-  }
-  std::vector<ValueId> src_ids(inputs_.size());
-  for (int i = 0; i < inputs_.size(); ++i) {
-    src_ids[i] = inputs_[i]->id;
-  }
-  std::vector<ValueId> dst_ids(last_node_outputs.size());
-  for (int i = 0; i < last_node_outputs.size(); ++i) {
-    dst_ids[i] = last_node_outputs[i]->id;
-  }
-  model_builder->AddGpuOperation(
-      src_ids, dst_ids, std::make_unique<GPUOperation>(std::move(operation)),
-      op_name_);
-  return absl::OkStatus();
-}
-
-Node* GetNextLinearNode(const GraphFloat32& graph, NodeId current_node) {
-  auto outputs = graph.FindOutputs(current_node);
-  if (outputs.size() != 1) {
-    return nullptr;
-  }
-  auto consumers = graph.FindConsumers(outputs[0]->id);
-  if (consumers.size() != 1) {
-    return nullptr;
-  }
-  return consumers[0];
-}
-
-absl::Status TryThinPointwiseFuser(const GpuInfo& gpu_info,
-                                   const GraphFloat32& graph,
-                                   NodeId first_node_id,
-                                   const std::set<NodeId>& consumed_nodes,
-                                   std::set<NodeId>* new_consumed_nodes,
-                                   GpuModelBuilder* model_builder) {
-  if (!(gpu_info.IsAdreno() || gpu_info.IsNvidia() || gpu_info.IsMali() ||
-        gpu_info.IsApple() || gpu_info.IsAMD() || gpu_info.IsIntel() ||
-        gpu_info.IsPowerVR())) {
-    return absl::NotFoundError("ThinPointwiseFuser not suitable.");
-  }
-  if (gpu_info.IsMali() && gpu_info.mali_info.IsMidgard()) {
-    return absl::NotFoundError("ThinPointwiseFuser not suitable.");
-  }
-  if (gpu_info.IsPowerVR() &&
-      gpu_info.powervr_info.gpu_version < PowerVRGpu::kCXT) {
-    return absl::NotFoundError("ThinPointwiseFuser not suitable.");
-  }
-
-  auto* node = graph.GetNode(first_node_id);
-  if (node == nullptr ||
-      consumed_nodes.find(node->id) != consumed_nodes.end()) {
-    return absl::NotFoundError("ThinPointwiseFuser not suitable.");
-  }
-  auto node_inputs = graph.FindInputs(node->id);
-  if (node_inputs.empty()) {
-    return absl::NotFoundError("ThinPointwiseFuser not suitable.");
-  }
-
-  ABSL_ASSIGN_OR_RETURN(auto tensor_handle,
-                        model_builder->GetTensor(node_inputs[0]->id));
-
-  ThinPointwiseFuser fuser;
-  fuser.Init(&graph, model_builder, tensor_handle.tensor_desc.GetDataType(),
-             consumed_nodes);
-  while (fuser.ReserveNode(gpu_info, node).ok()) {
-    node = GetNextLinearNode(graph, node->id);
-    if (node == nullptr ||
-        consumed_nodes.find(node->id) != consumed_nodes.end()) {
-      break;
-    }
-  }
-  ABSL_RETURN_IF_ERROR(fuser.Finalize(gpu_info, model_builder));
-  const auto fused_nodes = fuser.GetFusedNodes();
-  new_consumed_nodes->insert(fused_nodes.begin(), fused_nodes.end());
-  return absl::OkStatus();
-}
-
-class ThinPointwiseFuserIr {
- public:
-  void Init(const ir::IrModel* ir_model, const GpuModelBuilder* model_builder,
-            DataType data_type, const std::set<ir::IrOpId>& consumed_ops);
-  absl::Status Finalize(const GpuInfo& gpu_info,
-                        GpuModelBuilder* model_builder);
-
-  absl::Status ReserveOp(const GpuInfo& gpu_info, ir::IrOp* op);
-
-  std::set<ir::IrOpId> GetFusedOps() const {
-    std::set<ir::IrOpId> fused_ops;
-    for (const auto& op : ops_) {
-      fused_ops.insert(op->id);
-    }
-    return fused_ops;
-  }
-
- private:
-  bool IsOpSupported(const GpuInfo& gpu_info, ir::IrOp* op) const;
-  bool IsElementwiseOp(ir::IrOp* op) const;
-  bool IsConvOp(ir::IrOp* op) const;
-  bool IsDwConvOp(ir::IrOp* op) const;
-  uint64_t GetOpFlops(ir::IrOp* op) const;
-  absl::Status AddOp(const GpuInfo& gpu_info, int op_index);
-  absl::Status AddElementwiseOp(ElementwiseDescriptor&& op_desc);
-  void AddConv1x1Op(const GpuInfo& gpu_info,
-                    const Convolution2DAttributes& attr, bool last_op);
-  void AddConv2dOp(const GpuInfo& gpu_info,
-                   const Convolution2DAttributes& attr);
-  absl::Status AddReluOp(const ReLUAttributes& attr);
-  absl::Status AddPreluOp(const PReLUAttributes& attr);
-  absl::Status AddAddOp(ir::IrTensorId add_new_input_id);
-  absl::Status AddElementwiseOneInputOp(const GpuInfo& gpu_info,
-                                        const OperationType& op_type);
-  void AddDepthwiseConvOp(const GpuInfo& gpu_info,
-                          const DepthwiseConvolution2DAttributes& attr);
-  void AddConv1x1Data(const Convolution2DAttributes& conv_attr);
-  void AddConv2dData(const Convolution2DAttributes& conv_attr);
-  void AddDepthwiseConvData(const DepthwiseConvolution2DAttributes& dw_attr);
-  void CreateConstantsGpuBuffer(const GpuInfo& gpu_info);
-
-  std::vector<ir::IrOp*> ops_;
-  OperationDef op_def_;
-  CalculationsPrecision precision_;
-  DataType data_type_;
-  std::vector<ir::IrTensorId> input_tensors_;
-  Arguments args_;
-  std::string code_;
-  std::vector<std::string> outputs_;
-  std::vector<float> gpu_data_;
-  int weights_counter_ = 0;
-  int buffer_size_ = 0;
-  std::string op_name_;
-  int link_counter_ = 0;
-  int convs_count_ = 0;
-  const ir::IrModel* ir_model_;
-  const GpuModelBuilder* model_builder_;
-  const std::set<ir::IrOpId>* consumed_ops_;
-};
-
-void ThinPointwiseFuserIr::AddDepthwiseConvData(
-    const DepthwiseConvolution2DAttributes& dw_attr) {
-  const OHWI& dw_weights_shape = dw_attr.GetWeightsShape();
-  const int dst_slices = DivideRoundUp(dw_weights_shape.i, 4);
-  const int dw_weights_count = GetDepthwiseConvWeightsCount(dw_attr);
-  gpu_data_.reserve(gpu_data_.size() + dw_weights_count);
-  // dw bias loading
-  for (int i = 0; i < dst_slices * 4; ++i) {
-    if (i < dw_attr.bias.shape.v) {
-      gpu_data_.push_back(dw_attr.bias.data[i]);
-    } else {
-      gpu_data_.push_back(0.0f);
-    }
-  }
-  const auto& dw_weights_data = GetFloatWeights(dw_attr).data;
-  // dw weights loading
-  for (int d = 0; d < dst_slices; ++d) {
-    for (int y = 0; y < dw_weights_shape.h; ++y) {
-      for (int x = 0; x < dw_weights_shape.w; ++x) {
-        for (int i = 0; i < 4; ++i) {
-          const int d_ch = d * 4 + i;
-          if (d_ch < dw_weights_shape.i) {
-            const int f_index = dw_weights_shape.LinearIndex({0, y, x, d_ch});
-            gpu_data_.push_back(dw_weights_data[f_index]);
-          } else {
-            gpu_data_.push_back(0.0f);
-          }
-        }
-      }
-    }
-  }
-}
-
-void ThinPointwiseFuserIr::AddConv1x1Data(
-    const Convolution2DAttributes& conv_attr) {
-  const OHWI& conv_weights_shape = conv_attr.GetWeightsShape();
-  const int src_slices = DivideRoundUp(conv_weights_shape.i, 4);
-  const int dst_slices = DivideRoundUp(conv_weights_shape.o, 4);
-  const int weights_count = GetConvWeightsCount(conv_attr);
-  gpu_data_.reserve(gpu_data_.size() + weights_count);
-  // conv bias loading
-  for (int i = 0; i < dst_slices * 4; ++i) {
-    if (i < conv_attr.bias.shape.v) {
-      gpu_data_.push_back(conv_attr.bias.data[i]);
-    } else {
-      gpu_data_.push_back(0.0f);
-    }
-  }
-  // conv weights loading
-  const auto& conv_weights_data = GetFloatWeights(conv_attr).data;
-  for (int d = 0; d < dst_slices; ++d) {
-    for (int s = 0; s < src_slices; ++s) {
-      for (int j = 0; j < 4; ++j) {
-        for (int i = 0; i < 4; ++i) {
-          const int s_ch = s * 4 + j;
-          const int d_ch = d * 4 + i;
-          if (s_ch < conv_weights_shape.i && d_ch < conv_weights_shape.o) {
-            const int f_index =
-                conv_weights_shape.LinearIndex({d_ch, 0, 0, s_ch});
-            gpu_data_.push_back(conv_weights_data[f_index]);
-          } else {
-            gpu_data_.push_back(0.0f);
-          }
-        }
-      }
-    }
-  }
-}
-
-void ThinPointwiseFuserIr::AddConv2dData(
-    const Convolution2DAttributes& conv_attr) {
-  const OHWI& conv_weights_shape = conv_attr.GetWeightsShape();
-  const int src_slices = DivideRoundUp(conv_weights_shape.i, 4);
-  const int dst_slices = DivideRoundUp(conv_weights_shape.o, 4);
-  const int weights_count = GetConvWeightsCount(conv_attr);
-  gpu_data_.reserve(gpu_data_.size() + weights_count);
-  // conv bias loading
-  for (int i = 0; i < dst_slices * 4; ++i) {
-    if (i < conv_attr.bias.shape.v) {
-      gpu_data_.push_back(conv_attr.bias.data[i]);
-    } else {
-      gpu_data_.push_back(0.0f);
-    }
-  }
-  // conv weights loading
-  const auto& conv_weights_data = GetFloatWeights(conv_attr).data;
-  for (int s = 0; s < src_slices; ++s) {
-    for (int ky = 0; ky < conv_weights_shape.h; ++ky) {
-      for (int kx = 0; kx < conv_weights_shape.w; ++kx) {
-        for (int d = 0; d < dst_slices; ++d) {
-          for (int j = 0; j < 4; ++j) {
-            for (int i = 0; i < 4; ++i) {
-              const int s_ch = s * 4 + j;
-              const int d_ch = d * 4 + i;
-              if (s_ch < conv_weights_shape.i && d_ch < conv_weights_shape.o) {
-                const int f_index =
-                    conv_weights_shape.LinearIndex({d_ch, ky, kx, s_ch});
-                gpu_data_.push_back(conv_weights_data[f_index]);
-              } else {
-                gpu_data_.push_back(0.0f);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-void ThinPointwiseFuserIr::CreateConstantsGpuBuffer(const GpuInfo& gpu_info) {
-  BufferDescriptor desc;
-  desc.element_type = data_type_;
-  desc.element_size = 4;
-  desc.memory_type = gpu_info.IsMali() || gpu_info.IsBroadcom() ||
-                             gpu_info.IsLlvmPipe() || gpu_info.IsAMD()
-                         ? MemoryType::kGlobal
-                         : MemoryType::kConstant;
-  if (gpu_info.IsApiVulkan()) {
-    desc.memory_type = MemoryType::kGlobal;
-  }
-  desc.size = SizeOf(data_type_) * gpu_data_.size();
-  desc.data.resize(desc.size);
-
-  if (data_type_ == DataType::kFloat32) {
-    memcpy(desc.data.data(), gpu_data_.data(), desc.size);
-  } else {
-    half* gpu_data_half = reinterpret_cast<half*>(desc.data.data());
-    for (int i = 0; i < gpu_data_.size(); ++i) {
-      gpu_data_half[i] = gpu_data_[i];
-    }
-  }
-  args_.AddObject("constants",
-                  std::make_unique<BufferDescriptor>(std::move(desc)));
-}
-
-void ThinPointwiseFuserIr::Init(const ir::IrModel* ir_model,
-                                const GpuModelBuilder* model_builder,
-                                DataType data_type,
-                                const std::set<ir::IrOpId>& consumed_ops) {
-  data_type_ = data_type;
-  precision_ = model_builder->GetConvPrecision(data_type_);
-  ir_model_ = ir_model;
-  model_builder_ = model_builder;
-  consumed_ops_ = &consumed_ops;
-  weights_counter_ = 0;
-}
-
-bool ThinPointwiseFuserIr::IsOpSupported(const GpuInfo& gpu_info,
-                                         ir::IrOp* op) const {
-  if (!op) {
-    return false;
-  }
-  auto op_type = OperationTypeFromString(op->name);
-  if (op_type == OperationType::kAdd) {
-    if (ops_.empty()) {
-      return false;
-    }
-    auto add_inputs = op->inputs;
-    if (add_inputs.size() != 2) {
-      return false;
-    }
-    auto last_op_outputs = ops_.back()->outputs;
-    ir::IrTensorId add_new_input_id =
-        add_inputs[0] != last_op_outputs[0] ? add_inputs[0] : add_inputs[1];
-
-    const auto prev_shape =
-        ir_model_->tensor(last_op_outputs[0])->desc.GetBHWDCShape();
-    const auto add_new_shape =
-        ir_model_->tensor(add_new_input_id)->desc.GetBHWDCShape();
-    if (prev_shape != add_new_shape) {
-      return false;
-    }
-    ir::IrOp* producer = ir_model_->FindProducer(add_new_input_id);
-    if (!producer) {
-      // add_new_input_id is global input without producer
-      return true;
-    }
-    if (consumed_ops_->find(producer->id) == consumed_ops_->end()) {
-      return false;
-    }
-    return true;
-  }
-  if (op_type == OperationType::kRelu || op_type == OperationType::kPrelu) {
-    return !ops_.empty();
-  } else if (IsElementwiseOneInput(op_type)) {
-    return !ops_.empty();
-  } else if (op_type == OperationType::kDepthwiseConvolution) {
-    if (!ops_.empty()) {
-      return false;
-    }
-    auto inputs = op->inputs;
-    if (inputs.size() != 1) {
-      return false;
-    }
-    DepthwiseConvolution2DAttributes* dw_attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(&op->attr);
-    const OHWI& dw_shape = dw_attr->GetWeightsShape();
-    bool good_dw = dw_shape.o == 1;
-    if (!good_dw) {
-      return false;
-    }
-    if (gpu_info.IsApple() || gpu_info.IsIntel()) {
-      return dw_shape.i <= 16 &&
-             dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * 16;
-    } else if (gpu_info.IsMali()) {
-      const bool kNeedExplicitClampToZero =
-          !op_def_.src_tensors[0].SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-          !op_def_.src_tensors[0].SupportsZeroClamp(Axis::kHeight, gpu_info);
-      if (precision_ == CalculationsPrecision::kF16 &&
-          !kNeedExplicitClampToZero) {
-        int kMaxChannels = 16;
-        if (gpu_info.mali_info.IsMaliG2()) {
-          kMaxChannels = 32;
-        }
-        return dw_shape.i <= kMaxChannels &&
-               dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * kMaxChannels;
-      } else {
-        return false;
-      }
-    } else {
-      if (precision_ == CalculationsPrecision::kF16) {
-        return dw_shape.i <= 32 &&
-               dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * 32;
-      } else {
-        return dw_shape.i <= 16 &&
-               dw_shape.i * dw_shape.h * dw_shape.w <= 3 * 3 * 16;
-      }
-    }
-  } else if (op_type == OperationType::kConvolution2D) {
-    auto inputs = op->inputs;
-    if (inputs.size() != 1) {
-      return false;
-    }
-    Convolution2DAttributes* conv_attr =
-        std::any_cast<Convolution2DAttributes>(&op->attr);
-    if (conv_attr->groups != 1) {
-      return false;
-    }
-    const bool is_1x1_conv = IsConv1x1(*conv_attr);
-    if (!is_1x1_conv && !ops_.empty()) {
-      return false;
-    }
-    const int weights_size = GetConvWeightsSize(*conv_attr, data_type_);
-    int max_convs_count = 1;
-    int max_buffer_size = 1024;
-    if (gpu_info.IsAdreno() && gpu_info.IsApiOpenCl()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 3;
-    } else if (gpu_info.IsApple() && gpu_info.apple_info.IsBionic()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 2;
-    } else if (gpu_info.IsMali() && !gpu_info.mali_info.IsBifrost()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 3;
-    } else if (gpu_info.IsPowerVR()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 3;
-    } else if (gpu_info.IsNvidia()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 3;
-    } else if (gpu_info.IsIntel()) {
-      max_convs_count = 3;
-      max_buffer_size = 1024 * 2;
-    }
-    if (convs_count_ >= max_convs_count ||
-        buffer_size_ + weights_size > max_buffer_size) {
-      return false;
-    }
-    const OHWI& conv_shape = conv_attr->GetWeightsShape();
-    const int kernel_size = conv_shape.i * conv_shape.w * conv_shape.h;
-    if (gpu_info.IsApple() || gpu_info.IsIntel()) {
-      if (precision_ == CalculationsPrecision::kF16) {
-        return conv_shape.o <= 16 && kernel_size * conv_shape.o <= 16 * 16;
-      } else {
-        return conv_shape.o <= 8 && kernel_size * conv_shape.o <= 8 * 16;
-      }
-    } else if (gpu_info.IsMali()) {
-      const bool kNeedExplicitClampToZero =
-          !is_1x1_conv &&
-          (!op_def_.src_tensors[0].SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-           !op_def_.src_tensors[0].SupportsZeroClamp(Axis::kHeight, gpu_info));
-      if (precision_ == CalculationsPrecision::kF16 &&
-          !kNeedExplicitClampToZero) {
-        const int kMaxChannels = gpu_info.mali_info.IsBifrost() ? 16 : 32;
-        return conv_shape.o <= kMaxChannels &&
-               kernel_size * conv_shape.o <= kMaxChannels * kMaxChannels;
-      } else {
-        return false;
-      }
-    } else {
-      if (precision_ == CalculationsPrecision::kF16) {
-        return conv_shape.o <= 32 && kernel_size * conv_shape.o <= 32 * 32;
-      } else {
-        return conv_shape.o <= 32 && kernel_size * conv_shape.o <= 16 * 32;
-      }
-    }
-  } else {
-    return false;
-  }
-}
-
-absl::Status ThinPointwiseFuserIr::ReserveOp(const GpuInfo& gpu_info,
-                                             ir::IrOp* op) {
-  if (ops_.empty()) {
-    auto inputs = op->inputs;
-    ABSL_ASSIGN_OR_RETURN(auto handle, model_builder_->GetTensor(inputs[0]));
-    op_def_.src_tensors.push_back(handle.tensor_desc);
-  }
-  if (!IsOpSupported(gpu_info, op)) {
-    return absl::InternalError("Op is not supported");
-  }
-  ops_.push_back(op);
-  if (IsConvOp(op)) {
-    convs_count_++;
-    Convolution2DAttributes* conv_attr =
-        std::any_cast<Convolution2DAttributes>(&op->attr);
-    buffer_size_ += GetConvWeightsSize(*conv_attr, data_type_);
-  }
-  if (IsDwConvOp(op)) {
-    DepthwiseConvolution2DAttributes* dw_attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(&op->attr);
-    buffer_size_ += GetDepthwiseConvWeightsSize(*dw_attr, data_type_);
-  }
-  return absl::OkStatus();
-}
-
-uint64_t ThinPointwiseFuserIr::GetOpFlops(ir::IrOp* op) const {
-  auto op_type = OperationTypeFromString(op->name);
-  auto bhwdc = ir_model_->tensor(op->outputs[0])->desc.GetBHWDCShape();
-  BHWC output_shape(bhwdc.b, bhwdc.h, bhwdc.w, bhwdc.c);
-  if (op_type == OperationType::kDepthwiseConvolution) {
-    DepthwiseConvolution2DAttributes* attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(&op->attr);
-    return GetDepthwiseConvolutionFlops(output_shape, attr->GetWeightsShape());
-  } else if (op_type == OperationType::kConvolution2D) {
-    Convolution2DAttributes* attr =
-        std::any_cast<Convolution2DAttributes>(&op->attr);
-    return GetConvolutionFlops(output_shape, attr->GetWeightsShape());
-  }
-  return 0;
-}
-
-absl::Status ThinPointwiseFuserIr::AddOp(const GpuInfo& gpu_info,
-                                         int op_index) {
-  ir::IrOp* op = ops_[op_index];
-  auto op_type = OperationTypeFromString(op->name);
-  if (op_type == OperationType::kRelu) {
-    ReLUAttributes* attr = std::any_cast<ReLUAttributes>(&op->attr);
-    ABSL_RETURN_IF_ERROR(AddReluOp(*attr));
-  } else if (op_type == OperationType::kPrelu) {
-    PReLUAttributes* attr = std::any_cast<PReLUAttributes>(&op->attr);
-    ABSL_RETURN_IF_ERROR(AddPreluOp(*attr));
-  } else if (op_type == OperationType::kAdd) {
-    ir::IrOp* prev_op = ops_[op_index - 1];
-    auto add_inputs = op->inputs;
-    auto prev_op_outputs = prev_op->outputs;
-    ir::IrTensorId add_new_input_id =
-        add_inputs[0] != prev_op_outputs[0] ? add_inputs[0] : add_inputs[1];
-    input_tensors_.push_back(add_new_input_id);
-    ABSL_RETURN_IF_ERROR(AddAddOp(add_new_input_id));
-  } else if (IsElementwiseOneInput(op_type)) {
-    ABSL_RETURN_IF_ERROR(AddElementwiseOneInputOp(gpu_info, op_type));
-  } else if (op_type == OperationType::kDepthwiseConvolution) {
-    DepthwiseConvolution2DAttributes* attr =
-        std::any_cast<DepthwiseConvolution2DAttributes>(&op->attr);
-    AddDepthwiseConvOp(gpu_info, *attr);
-  } else if (op_type == OperationType::kConvolution2D) {
-    Convolution2DAttributes* attr =
-        std::any_cast<Convolution2DAttributes>(&op->attr);
-    if (IsConv1x1(*attr) && op_index != 0) {
-      AddConv1x1Op(gpu_info, *attr, op_index == ops_.size() - 1);
-    } else {
-      AddConv2dOp(gpu_info, *attr);
-    }
-  }
-  return absl::OkStatus();
-}
-
-bool ThinPointwiseFuserIr::IsElementwiseOp(ir::IrOp* op) const {
-  auto op_type = OperationTypeFromString(op->name);
-  return op_type == OperationType::kRelu || op_type == OperationType::kPrelu ||
-         op_type == OperationType::kAdd || IsElementwiseOneInput(op_type);
-}
-
-bool ThinPointwiseFuserIr::IsConvOp(ir::IrOp* op) const {
-  auto op_type = OperationTypeFromString(op->name);
-  return op_type == OperationType::kConvolution2D;
-}
-
-bool ThinPointwiseFuserIr::IsDwConvOp(ir::IrOp* op) const {
-  auto op_type = OperationTypeFromString(op->name);
-  return op_type == OperationType::kDepthwiseConvolution;
-}
-
-void ThinPointwiseFuserIr::AddDepthwiseConvOp(
-    const GpuInfo& gpu_info, const DepthwiseConvolution2DAttributes& attr) {
-  AddDepthwiseConvData(attr);
-  op_name_ += "dw_conv2d";
-  args_.AddInt("stride_x", attr.strides.w);
-  args_.AddInt("padding_x", -attr.padding.prepended.w);
-  args_.AddInt("dilation_x", attr.dilations.w);
-  args_.AddInt("stride_y", attr.strides.h);
-  args_.AddInt("padding_y", -attr.padding.prepended.h);
-  args_.AddInt("dilation_y", attr.dilations.h);
-
-  const auto& src_desc = op_def_.src_tensors[0];
-  const OHWI& weights_shape = attr.GetWeightsShape();
-  int intermediate_depth = DivideRoundUp(weights_shape.i, 4);
-  for (int d = 0; d < intermediate_depth; ++d) {
-    outputs_.push_back(absl::StrCat("dw_res_", d));
-    absl::StrAppend(&code_, "  Type ", outputs_[d], " = args.constants.Read(",
-                    weights_counter_++, ");\n");
-  }
-  code_ += "  int x_offseted = X * args.stride_x + args.padding_x;\n";
-  code_ += "  int y_offseted = Y * args.stride_y + args.padding_y;\n";
-  code_ += "  int x_c, y_c;\n";
-
-  auto generate_check = [&]() {
-    std::string check;
-    const std::vector<Axis> axes{Axis::kWidth, Axis::kHeight, Axis::kDepth};
-    const std::vector<std::string> names{"x_in", "y_in", "z_in"};
-    for (int i = 0; i < axes.size(); ++i) {
-      const auto& axis = axes[i];
-      if (src_desc.HasAxis(axis) &&
-          !src_desc.SupportsZeroClamp(axis, gpu_info)) {
-        if (!check.empty()) {
-          check += " && ";
-        }
-        check += names[i];
-      }
-    }
-    return check;
-  };
-  const std::string check = generate_check();
-  if (!src_desc.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-    code_ += "  bool y_in;\n";
-  }
-  if (!src_desc.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
-    code_ += "  bool x_in;\n";
-  }
-
-  const std::string postfixes[] = {".x", ".xy", ".xyz", ""};
-  code_ += "  Type src;\n";
-  for (int d = 0; d < intermediate_depth; ++d) {
-    const int src_ch_count = std::min(4, weights_shape.i - d * 4);
-    const std::string s_postfix = postfixes[src_ch_count - 1];
-    for (int ky = 0; ky < weights_shape.h; ++ky) {
-      code_ += "  y_c = y_offseted + " + std::to_string(ky) +
-               " * args.dilation_y;\n";
-      if (!src_desc.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-        code_ += "  y_in = y_c >= 0 && y_c < args.src_tensor.Height();\n";
-        code_ += "  y_c = clamp(y_c, 0, args.src_tensor.Height() - 1);\n";
-      }
-      for (int kx = 0; kx < weights_shape.w; ++kx) {
-        code_ += "  x_c = x_offseted + " + std::to_string(kx) +
-                 " * args.dilation_x;\n";
-        if (!src_desc.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
-          code_ += "  x_in = x_c >= 0 && x_c < args.src_tensor.Width();\n";
-          code_ += "  x_c = clamp(x_c, 0, args.src_tensor.Width() - 1);\n";
-        }
-        std::string multiplier =
-            check.empty() ? "" : " * ucl::Convert<SType>(" + check + ")";
-        code_ += "  src" + s_postfix + " = args.src_tensor.Read(x_c, y_c, " +
-                 std::to_string(d) + ")" + s_postfix + multiplier + ";\n";
-        code_ += "  " +
-                 MAC(gpu_info, outputs_[d] + s_postfix, "src" + s_postfix,
-                     "args.constants.Read(" +
-                         std::to_string(weights_counter_++) + ")" + s_postfix) +
-                 ";\n";
-      }
-    }
-  }
-}
-
-absl::Status ThinPointwiseFuserIr::AddElementwiseOp(
-    ElementwiseDescriptor&& op_desc) {
-  std::string unique_postfix = absl::StrCat("_link_internal", link_counter_);
-  link_counter_++;
-  op_desc.args.RenameArgs(unique_postfix, &op_desc.code);
-  ABSL_RETURN_IF_ERROR(args_.Merge(std::move(op_desc.args), unique_postfix));
-  for (int i = 0; i < outputs_.size(); ++i) {
-    const std::string elementwise_new_code =
-        absl::StrReplaceAll(op_desc.code, {{"in_value", outputs_[i]},
-                                           {"out_value", outputs_[i]},
-                                           {"X_COORD", "X"},
-                                           {"Y_COORD", "Y"},
-                                           {"S_COORD", std::to_string(i)},
-                                           {"B_COORD", "B"}});
-    code_ += "  {  " + elementwise_new_code + "  }\n";
-  }
-  return absl::OkStatus();
-}
-
-absl::Status ThinPointwiseFuserIr::AddReluOp(const ReLUAttributes& attr) {
-  ElementwiseDescriptor op_desc =
-      CreateReLU(attr, op_def_.src_tensors[0].GetDataType());
-  return AddElementwiseOp(std::move(op_desc));
-}
-
-absl::Status ThinPointwiseFuserIr::AddPreluOp(const PReLUAttributes& attr) {
-  ElementwiseDescriptor op_desc = CreatePReLU(attr, op_def_.dst_tensors[0]);
-  return AddElementwiseOp(std::move(op_desc));
-}
-
-absl::Status ThinPointwiseFuserIr::AddAddOp(ir::IrTensorId add_new_input_id) {
-  op_name_ += "->add";
-  const std::string tensor_name =
-      absl::StrCat("src_tensor", op_def_.src_tensors.size());
-  ABSL_ASSIGN_OR_RETURN(auto handle,
-                        model_builder_->GetTensor(add_new_input_id));
-  op_def_.src_tensors.push_back(handle.tensor_desc);
-  for (int i = 0; i < outputs_.size(); ++i) {
-    code_ += "  if (" + std::to_string(i) + " < args." + tensor_name +
-             ".Slices()) {\n" + outputs_[i] + " += args." + tensor_name +
-             ".Read(X, Y, " + std::to_string(i) + ");\n}\n";
-  }
-  return absl::OkStatus();
-}
-
-absl::Status ThinPointwiseFuserIr::AddElementwiseOneInputOp(
-    const GpuInfo& gpu_info, const OperationType& op_type) {
-  ElementwiseDescriptor op_desc = CreateElementwiseOneInput(
-      gpu_info, op_type, op_def_.src_tensors[0].GetDataType());
-  return AddElementwiseOp(std::move(op_desc));
-}
-
-void ThinPointwiseFuserIr::AddConv1x1Op(const GpuInfo& gpu_info,
-                                        const Convolution2DAttributes& attr,
-                                        bool last_op) {
-  AddConv1x1Data(attr);
-  op_name_ += "->conv1x1";
-  const OHWI& weights_shape = attr.GetWeightsShape();
-  const int src_slices = DivideRoundUp(weights_shape.i, 4);
-  const int dst_slices = DivideRoundUp(weights_shape.o, 4);
-  std::vector<std::string> inputs = outputs_;
-  outputs_.resize(dst_slices);
-  std::string link = "_link_" + std::to_string(link_counter_);
-  link_counter_++;
-  for (int d = 0; d < dst_slices; ++d) {
-    std::string dst = "conv_res_" + std::to_string(d) + link;
-    outputs_[d] = dst;
-    code_ += "  Type " + outputs_[d] + " = args.constants.Read(" +
-             std::to_string(weights_counter_++) + ");\n";
-  }
-  for (int d = 0; d < dst_slices; ++d) {
-    std::string dst = outputs_[d];
-    for (int s = 0; s < src_slices; ++s) {
-      std::string src = inputs[s];
-      const std::string c0 =
-          "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-      const std::string c1 =
-          "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-      const std::string c2 =
-          "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-      const std::string c3 =
-          "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-      code_ += "  " + MAC(gpu_info, dst, c0, src + ".x") + ";\n";
-      code_ += "  " + MAC(gpu_info, dst, c1, src + ".y") + ";\n";
-      code_ += "  " + MAC(gpu_info, dst, c2, src + ".z") + ";\n";
-      code_ += "  " + MAC(gpu_info, dst, c3, src + ".w") + ";\n";
-    }
-    if (last_op) {
-      code_ += "  if(" + std::to_string(d) + " < args.dst_tensor.Slices()) {\n";
-      code_ += "    args.dst_tensor.Write(" + dst + ", X, Y, " +
-               std::to_string(d) + ");\n";
-      code_ += "  }\n";
-    }
-  }
-}
-
-void ThinPointwiseFuserIr::AddConv2dOp(const GpuInfo& gpu_info,
-                                       const Convolution2DAttributes& attr) {
-  AddConv2dData(attr);
-  if (IsConv1x1(attr)) {
-    op_name_ += "conv1x1";
-  } else {
-    op_name_ += "conv2d";
-  }
-  const OHWI& weights_shape = attr.GetWeightsShape();
-  const int src_slices = DivideRoundUp(weights_shape.i, 4);
-  const int dst_slices = DivideRoundUp(weights_shape.o, 4);
-  args_.AddInt("stride_x", attr.strides.w);
-  args_.AddInt("padding_x", -attr.padding.prepended.w);
-  args_.AddInt("dilation_x", attr.dilations.w);
-  args_.AddInt("stride_y", attr.strides.h);
-  args_.AddInt("padding_y", -attr.padding.prepended.h);
-  args_.AddInt("dilation_y", attr.dilations.h);
-
-  const auto& src_desc = op_def_.src_tensors[0];
-  for (int d = 0; d < dst_slices; ++d) {
-    outputs_.push_back("conv_res_" + std::to_string(d));
-    code_ += "  Type " + outputs_[d] + " = args.constants.Read(" +
-             std::to_string(weights_counter_++) + ");\n";
-  }
-  std::string x_base_coord = "X";
-  if (attr.strides.w != 1 || attr.padding.prepended.w != 0) {
-    code_ += "  int x_offseted = X * args.stride_x + args.padding_x;\n";
-    x_base_coord = "x_offseted";
-  }
-  std::string y_base_coord = "Y";
-  if (attr.strides.h != 1 || attr.padding.prepended.h != 0) {
-    code_ += "  int y_offseted = Y * args.stride_y + args.padding_y;\n";
-    y_base_coord = "y_offseted";
-  }
-  if (!IsConvKernelXis1(attr)) {
-    code_ += "  int x_c;\n";
-  }
-  if (!IsConvKernelYis1(attr)) {
-    code_ += "  int y_c;\n";
-  }
-
-  auto generate_check = [&]() {
-    std::string check;
-    const std::vector<Axis> axes{Axis::kWidth, Axis::kHeight, Axis::kDepth};
-    const std::vector<std::string> names{"x_in", "y_in", "z_in"};
-    for (int i = 0; i < axes.size(); ++i) {
-      const auto& axis = axes[i];
-      if (src_desc.HasAxis(axis) &&
-          !src_desc.SupportsZeroClamp(axis, gpu_info)) {
-        if (!check.empty()) {
-          check += " && ";
-        }
-        check += names[i];
-      }
-    }
-    return check;
-  };
-  const std::string check = generate_check();
-  if (!src_desc.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-    code_ += "  bool y_in;\n";
-  }
-  if (!src_desc.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
-    code_ += "  bool x_in;\n";
-  }
-
-  code_ += "  Type src;\n";
-  for (int s = 0; s < src_slices; ++s) {
-    for (int ky = 0; ky < weights_shape.h; ++ky) {
-      std::string y_coord = "Y";
-      if (!IsConvKernelYis1(attr)) {
-        y_coord = "y_c";
-        code_ += "  y_c = " + y_base_coord + " + " + std::to_string(ky) +
-                 " * args.dilation_y;\n";
-        if (!src_desc.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-          code_ += "  y_in = y_c >= 0 && y_c < args.src_tensor.Height();\n";
-          code_ += "  y_c = clamp(y_c, 0, args.src_tensor.Height() - 1);\n";
-        }
-      }
-      for (int kx = 0; kx < weights_shape.w; ++kx) {
-        std::string x_coord = "X";
-        if (!IsConvKernelXis1(attr)) {
-          x_coord = "x_c";
-          code_ += "  x_c = " + x_base_coord + " + " + std::to_string(kx) +
-                   " * args.dilation_x;\n";
-          if (!src_desc.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
-            code_ += "  x_in = x_c >= 0 && x_c < args.src_tensor.Width();\n";
-            code_ += "  x_c = clamp(x_c, 0, args.src_tensor.Width() - 1);\n";
-          }
-        }
-        std::string multiplier;
-        if (!IsConv1x1(attr) && !check.empty()) {
-          multiplier = " * ucl::Convert<SType>(" + check + ")";
-        }
-        code_ += "  src = args.src_tensor.Read(" + x_coord + ", " + y_coord +
-                 ", " + std::to_string(s) + ")" + multiplier + ";\n";
-        for (int d = 0; d < dst_slices; ++d) {
-          const std::string c0 =
-              "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-          const std::string c1 =
-              "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-          const std::string c2 =
-              "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-          const std::string c3 =
-              "args.constants.Read(" + std::to_string(weights_counter_++) + ")";
-          code_ += "  " + MAC(gpu_info, outputs_[d], c0, "src.x") + ";\n";
-          code_ += "  " + MAC(gpu_info, outputs_[d], c1, "src.y") + ";\n";
-          code_ += "  " + MAC(gpu_info, outputs_[d], c2, "src.z") + ";\n";
-          code_ += "  " + MAC(gpu_info, outputs_[d], c3, "src.w") + ";\n";
-        }
-      }
-    }
-  }
-}
-
-absl::Status ThinPointwiseFuserIr::Finalize(const GpuInfo& gpu_info,
-                                            GpuModelBuilder* model_builder) {
   while (!ops_.empty() && IsElementwiseOp(ops_.back())) {
     ops_.pop_back();
   }
   int non_elementwise_ops_count = 0;
-  for (const auto& op : ops_) {
-    if (!IsElementwiseOp(op)) {
+  for (const GraphView::OpId op_id : ops_) {
+    if (!IsElementwiseOp(op_id)) {
       non_elementwise_ops_count += 1;
     }
   }
   if (non_elementwise_ops_count <= 1) {
     return absl::UnavailableError("Not found suitable sequence.");
   }
-  input_tensors_ = ops_.front()->inputs;
-  auto last_op_outputs = ops_.back()->outputs;
-  ABSL_ASSIGN_OR_RETURN(auto handle,
-                        model_builder_->GetTensor(last_op_outputs[0]));
+  input_tensors_ = view_->OpInputs(ops_.front());
+  const std::vector<GraphView::TensorId> last_op_outputs =
+      view_->OpOutputs(ops_.back());
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle handle,
+      model_builder_->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(last_op_outputs[0])));
   op_def_.dst_tensors.push_back(handle.tensor_desc);
 
   code_ = "MAIN_FUNCTION($0) {\n";
@@ -1812,8 +919,7 @@ absl::Status ThinPointwiseFuserIr::Finalize(const GpuInfo& gpu_info,
       &code_);
 
   if (gpu_info.IsMali()) {
-    auto bhwdc = ir_model_->tensor(last_op_outputs[0])->desc.GetBHWDCShape();
-    const BHWC dst_shape(bhwdc.b, bhwdc.h, bhwdc.w, bhwdc.c);
+    const BHWC dst_shape = view_->TensorShape(last_op_outputs[0]);
     const int dst_slices = DivideRoundUp(dst_shape.c, 4);
     const int task_size = dst_shape.b * dst_shape.h * dst_shape.w * dst_slices;
     const int block_size =
@@ -1836,42 +942,51 @@ absl::Status ThinPointwiseFuserIr::Finalize(const GpuInfo& gpu_info,
   operation.AddDstTensor("dst_tensor", op_def_.dst_tensors[0]);
   operation.code_ = code_;
   operation.flops_ = 0;
-  for (const auto& op : ops_) {
-    operation.flops_ += GetOpFlops(op);
+  for (const GraphView::OpId op_id : ops_) {
+    operation.flops_ += GetOpFlops(op_id);
   }
   operation.tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_ZIs1;
   if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
     operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
-  std::vector<ValueId> src_ids;
-  std::vector<ValueId> dst_ids;
+  std::vector<GpuModelBuilder::ValueId> src_ids;
+  std::vector<GpuModelBuilder::ValueId> dst_ids;
   src_ids.reserve(input_tensors_.size());
   dst_ids.reserve(last_op_outputs.size());
-  for (auto id : input_tensors_) src_ids.push_back(static_cast<ValueId>(id));
-  for (auto id : last_op_outputs) dst_ids.push_back(static_cast<ValueId>(id));
+  for (const GraphView::TensorId id : input_tensors_) {
+    src_ids.push_back(static_cast<GpuModelBuilder::ValueId>(id));
+  }
+  for (const GraphView::TensorId id : last_op_outputs) {
+    dst_ids.push_back(static_cast<GpuModelBuilder::ValueId>(id));
+  }
   model_builder->AddGpuOperation(
       src_ids, dst_ids, std::make_unique<GPUOperation>(std::move(operation)),
       op_name_);
   return absl::OkStatus();
 }
 
-ir::IrOp* GetNextLinearOp(const ir::IrModel& ir_model, ir::IrOpId current_op) {
-  auto op = ir_model.op(current_op);
-  if (op->outputs.size() != 1) {
-    return nullptr;
+namespace {
+
+std::optional<GraphView::OpId> GetNextLinearOp(const GraphView& view,
+                                               GraphView::OpId current_op) {
+  const std::vector<GraphView::TensorId> outputs = view.OpOutputs(current_op);
+  if (outputs.size() != 1) {
+    return std::nullopt;
   }
-  auto consumers = ir_model.FindConsumers(op->outputs[0]);
+  if (view.IsGraphOutput(outputs[0])) {
+    return std::nullopt;
+  }
+  const std::vector<GraphView::OpId> consumers = view.Consumers(outputs[0]);
   if (consumers.size() != 1) {
-    return nullptr;
+    return std::nullopt;
   }
   return consumers[0];
 }
 
-absl::Status TryThinPointwiseFuser(
-    const GpuInfo& gpu_info, const ir::IrModel& ir_model,
-    ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
-    absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
-    GpuModelBuilder* model_builder) {
+absl::Status TryThinPointwiseFuserImpl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
   if (!(gpu_info.IsAdreno() || gpu_info.IsNvidia() || gpu_info.IsMali() ||
         gpu_info.IsApple() || gpu_info.IsAMD() || gpu_info.IsIntel() ||
         gpu_info.IsPowerVR())) {
@@ -1885,32 +1000,74 @@ absl::Status TryThinPointwiseFuser(
     return absl::NotFoundError("ThinPointwiseFuser not suitable.");
   }
 
-  auto* op = ir_model.op(first_op_id);
-  if (op == nullptr || consumed_ops.find(op->id) != consumed_ops.end()) {
+  if (!view.HasOp(first_op_id) || is_consumed(first_op_id)) {
     return absl::NotFoundError("ThinPointwiseFuser not suitable.");
   }
-  auto op_inputs = op->inputs;
+  const std::vector<GraphView::TensorId> op_inputs = view.OpInputs(first_op_id);
   if (op_inputs.empty()) {
     return absl::NotFoundError("ThinPointwiseFuser not suitable.");
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto tensor_handle,
-                        model_builder->GetTensor(op_inputs[0]));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle tensor_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(op_inputs[0])));
 
-  ThinPointwiseFuserIr fuser;
-  std::set<ir::IrOpId> consumed_ops_set(consumed_ops.begin(),
-                                        consumed_ops.end());
-  fuser.Init(&ir_model, model_builder, tensor_handle.tensor_desc.GetDataType(),
-             consumed_ops_set);
-  while (fuser.ReserveOp(gpu_info, const_cast<ir::IrOp*>(op)).ok()) {
-    op = GetNextLinearOp(ir_model, op->id);
-    if (op == nullptr || consumed_ops.find(op->id) != consumed_ops.end()) {
+  ThinPointwiseFuser fuser;
+  fuser.Init(&view, model_builder, tensor_handle.tensor_desc.GetDataType());
+  absl::flat_hash_set<GraphView::OpId> seen_ops;
+  std::optional<GraphView::OpId> cur_op = first_op_id;
+  while (cur_op.has_value() && seen_ops.insert(*cur_op).second &&
+         fuser.ReserveOp(gpu_info, *cur_op, is_consumed).ok()) {
+    cur_op = GetNextLinearOp(view, *cur_op);
+    if (!cur_op.has_value() || is_consumed(*cur_op)) {
       break;
     }
   }
   ABSL_RETURN_IF_ERROR(fuser.Finalize(gpu_info, model_builder));
-  const auto fused_ops = fuser.GetFusedOps();
-  new_consumed_ops->insert(fused_ops.begin(), fused_ops.end());
+  *matched_ops = fuser.GetFusedOps();
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status TryThinPointwiseFuser(const GpuInfo& gpu_info,
+                                   const GraphFloat32& graph,
+                                   NodeId first_node_id,
+                                   const std::set<NodeId>& consumed_nodes,
+                                   std::set<NodeId>* new_consumed_nodes,
+                                   GpuModelBuilder* model_builder) {
+  GraphFloat32View view(graph);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryThinPointwiseFuserImpl(
+      gpu_info, view, first_node_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_nodes.find(static_cast<NodeId>(op_id)) !=
+               consumed_nodes.end();
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_nodes->insert(static_cast<NodeId>(op_id));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status TryThinPointwiseFuser(
+    const GpuInfo& gpu_info, const ir::IrModel& ir_model,
+    ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
+    absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
+    GpuModelBuilder* model_builder) {
+  IrModelView view(ir_model);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryThinPointwiseFuserImpl(
+      gpu_info, view, first_op_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_ops.contains(static_cast<ir::IrOpId>(op_id));
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_ops->insert(static_cast<ir::IrOpId>(op_id));
+  }
   return absl::OkStatus();
 }
 

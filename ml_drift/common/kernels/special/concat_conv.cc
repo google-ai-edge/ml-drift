@@ -14,15 +14,16 @@
 
 #include "ml_drift/common/kernels/special/concat_conv.h"
 
-#include <any>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
@@ -36,6 +37,7 @@
 #include "ml_drift/common/model.h"
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/subgraph_matcher.h"
 #include "ml_drift/common/task/arguments.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/compiler_options.h"
@@ -148,6 +150,51 @@ void AddConstantsGpuBuffer(const GpuInfo& gpu_info, DataType data_type,
                   std::make_unique<BufferDescriptor>(std::move(desc)));
 }
 
+bool IsSupportedConcat(const GraphView& view, GraphView::OpId op_id) {
+  const auto* attr = view.Attr<ConcatAttributes>(op_id);
+  if (attr == nullptr || attr->axis != Axis::kChannels) {
+    return false;
+  }
+  const std::vector<GraphView::TensorId> inputs = view.OpInputs(op_id);
+  return inputs.size() == 3 && view.TensorShape(inputs[0]).c == 1 &&
+         view.TensorShape(inputs[1]).c == 1 &&
+         view.TensorShape(inputs[2]).c == 1;
+}
+
+bool IsSupportedConv(const Convolution2DAttributes& attr) {
+  return attr.groups == 1 && attr.GetWeightsShape() == OHWI(4, 3, 3, 3) &&
+         attr.strides == HW(1, 1) && attr.dilations == HW(1, 1) &&
+         attr.padding.prepended == HW(1, 1) &&
+         attr.padding.appended == HW(1, 1);
+}
+
+struct ConcatConvPattern {
+  SubgraphPattern pattern;
+  PatternTensor src0;
+  PatternTensor src1;
+  PatternTensor src2;
+  PatternOp concat;
+  PatternOp conv;
+};
+
+const ConcatConvPattern& GetConcatConvPattern() {
+  static const ConcatConvPattern* const kInstance = []() {
+    auto* p = new ConcatConvPattern();
+    PatternBuilder b;
+    p->src0 = b.Input("src0");
+    p->src1 = b.Input("src1");
+    p->src2 = b.Input("src2");
+    p->concat = b.Op("concat", OperationType::kConcat,
+                     {p->src0, p->src1, p->src2}, IsSupportedConcat);
+    p->conv = b.Op("conv", OperationType::kConvolution2D, {p->concat.output},
+                   MatchAttr<Convolution2DAttributes>(IsSupportedConv));
+    b.SetAnchor(p->concat);
+    p->pattern = b.Build();
+    return p;
+  }();
+  return *kInstance;
+}
+
 }  // namespace
 
 class ConcatConv : public GPUOperation {
@@ -189,34 +236,39 @@ bool IsConcatConvRecommended(const GpuInfo& gpu_info) {
          is_mali_recommended || is_powervr_recommended;
 }
 
-absl::Status TryConcatConv(const GpuInfo& gpu_info, const GraphFloat32& graph,
-                           NodeId first_node_id,
-                           const std::set<NodeId>& consumed_nodes,
-                           std::set<NodeId>* new_consumed_nodes,
-                           GpuModelBuilder* model_builder) {
+namespace {
+
+absl::Status TryConcatConvImpl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
   if (!IsConcatConvRecommended(gpu_info)) {
     return absl::NotFoundError("ConcatConv not suitable.");
   }
-  auto* concat_node = graph.GetNode(first_node_id);
-  if (concat_node == nullptr) {
+
+  const ConcatConvPattern& p = GetConcatConvPattern();
+  const std::optional<SubgraphMatch> match =
+      p.pattern.Match(view, p.concat, first_op_id, is_consumed);
+  if (!match.has_value()) {
     return absl::NotFoundError("ConcatConv not suitable.");
   }
-  if (OperationTypeFromString(concat_node->operation.type) !=
-      OperationType::kConcat) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_inputs = graph.FindInputs(concat_node->id);
-  if (concat_inputs.size() != 3 || concat_inputs[0]->tensor.shape.c != 1 ||
-      concat_inputs[1]->tensor.shape.c != 1 ||
-      concat_inputs[2]->tensor.shape.c != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(concat_inputs[0]->id));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(concat_inputs[1]->id));
-  ABSL_ASSIGN_OR_RETURN(auto src2_handle,
-                        model_builder->GetTensor(concat_inputs[2]->id));
+
+  const GraphView::TensorId src0_id = *match->Tensor(p.src0);
+  const GraphView::TensorId src1_id = *match->Tensor(p.src1);
+  const GraphView::TensorId src2_id = *match->Tensor(p.src2);
+  const GraphView::TensorId conv_out_id = *match->Tensor(p.conv.output);
+  const GraphView::OpId concat_id = *match->Op(p.concat);
+  const GraphView::OpId conv_id = *match->Op(p.conv);
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src0_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src0_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src1_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src1_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src2_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src2_id)));
   const auto& src0_td = src0_handle.tensor_desc;
   const auto& src1_td = src1_handle.tensor_desc;
   const auto& src2_td = src2_handle.tensor_desc;
@@ -228,46 +280,20 @@ absl::Status TryConcatConv(const GpuInfo& gpu_info, const GraphFloat32& graph,
       !src2_td.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
     return absl::NotFoundError("ConcatConv not suitable.");
   }
-  auto concat_output = graph.FindOutputs(concat_node->id)[0];
-  auto concat_consumers = graph.FindConsumers(concat_output->id);
-  if (concat_consumers.size() != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto* conv_node = concat_consumers[0];
-  if (conv_node == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(conv_node->operation.type) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto conv_inputs = graph.FindInputs(conv_node->id);
-  auto conv_output = graph.FindOutputs(conv_node->id)[0];
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle dst_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)));
 
   OperationDef op_def;
   op_def.src_tensors.push_back(src0_td);
   op_def.src_tensors.push_back(src1_td);
   op_def.src_tensors.push_back(src2_td);
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle,
-                        model_builder->GetTensor(conv_output->id));
   op_def.dst_tensors.push_back(dst_handle.tensor_desc);
 
-  auto concat_attr =
-      std::any_cast<ConcatAttributes>(concat_node->operation.attributes);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const auto& conv_attr =
-      std::any_cast<Convolution2DAttributes&>(conv_node->operation.attributes);
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-
-  if (conv_weights.shape != OHWI(4, 3, 3, 3) || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
+  const auto* conv_attr = match->Attr<Convolution2DAttributes>(view, p.conv);
+  const auto& conv_weights = GetFloatWeights(*conv_attr);
 
   const DataType data_type = op_def.src_tensors[0].GetDataType();
   const int2 block_size = int2(2, 2);
@@ -286,8 +312,8 @@ absl::Status TryConcatConv(const GpuInfo& gpu_info, const GraphFloat32& graph,
   }
   AddConstantsGpuBuffer(gpu_info, data_type, weights_reordered,
                         &operation.args_);
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
+  TensorDescriptor bias_tensor_desc = CreateConstantLinearTensorDescriptor(
+      gpu_info, data_type, conv_attr->bias);
   operation.args_.AddObject(
       "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
   operation.AddSrcTensor("src_tensor0", op_def.src_tensors[0]);
@@ -298,20 +324,44 @@ absl::Status TryConcatConv(const GpuInfo& gpu_info, const GraphFloat32& graph,
   const bool dummy_checks = gpu_info.IsMali();
   operation.code_ = GetCode(block_size, data_type, dummy_checks);
   operation.flops_ =
-      GetConvolutionFlops(conv_output->tensor.shape, conv_weights.shape);
+      GetConvolutionFlops(view.TensorShape(conv_out_id), conv_weights.shape);
   if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
     operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
-  const std::string op_name = absl::StrCat("convolution_2d (+ concat input) ",
-                                           concat_node->id, " ", conv_node->id);
+  const std::string op_name =
+      absl::StrCat("convolution_2d (+ concat input) ", concat_id, " ", conv_id);
   model_builder->AddGpuOperation(
-      std::vector<ValueId>(
-          {concat_inputs[0]->id, concat_inputs[1]->id, concat_inputs[2]->id}),
-      std::vector<ValueId>({conv_output->id}),
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(src0_id),
+          static_cast<GpuModelBuilder::ValueId>(src1_id),
+          static_cast<GpuModelBuilder::ValueId>(src2_id)},
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)},
       std::make_unique<ConcatConv>(std::move(operation)), op_name);
 
-  new_consumed_nodes->insert(concat_node->id);
-  new_consumed_nodes->insert(conv_node->id);
+  *matched_ops = match->matched_ops();
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status TryConcatConv(const GpuInfo& gpu_info, const GraphFloat32& graph,
+                           NodeId first_node_id,
+                           const std::set<NodeId>& consumed_nodes,
+                           std::set<NodeId>* new_consumed_nodes,
+                           GpuModelBuilder* model_builder) {
+  GraphFloat32View view(graph);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryConcatConvImpl(
+      gpu_info, view, first_node_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_nodes.find(static_cast<NodeId>(op_id)) !=
+               consumed_nodes.end();
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_nodes->insert(static_cast<NodeId>(op_id));
+  }
   return absl::OkStatus();
 }
 
@@ -320,122 +370,17 @@ absl::Status TryConcatConv(const GpuInfo& gpu_info, const ir::IrModel& ir_model,
                            const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
                            absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
                            GpuModelBuilder* model_builder) {
-  if (!IsConcatConvRecommended(gpu_info)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
+  IrModelView view(ir_model);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryConcatConvImpl(
+      gpu_info, view, first_op_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_ops.contains(static_cast<ir::IrOpId>(op_id));
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_ops->insert(static_cast<ir::IrOpId>(op_id));
   }
-  auto* concat_op = ir_model.op(first_op_id);
-  if (concat_op == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(concat_op->name) != OperationType::kConcat) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  const auto& concat_inputs = concat_op->inputs;
-  if (concat_inputs.size() != 3 ||
-      ir_model.tensor(concat_inputs[0])->desc.GetBHWCShape().c != 1 ||
-      ir_model.tensor(concat_inputs[1])->desc.GetBHWCShape().c != 1 ||
-      ir_model.tensor(concat_inputs[2])->desc.GetBHWCShape().c != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(concat_inputs[0]));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(concat_inputs[1]));
-  ABSL_ASSIGN_OR_RETURN(auto src2_handle,
-                        model_builder->GetTensor(concat_inputs[2]));
-  const auto& src0_td = src0_handle.tensor_desc;
-  const auto& src1_td = src1_handle.tensor_desc;
-  const auto& src2_td = src2_handle.tensor_desc;
-  if (!src0_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src0_td.SupportsZeroClamp(Axis::kHeight, gpu_info) ||
-      !src1_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src1_td.SupportsZeroClamp(Axis::kHeight, gpu_info) ||
-      !src2_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src2_td.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_output = concat_op->outputs[0];
-  auto concat_consumers = ir_model.FindConsumers(concat_output);
-  if (concat_consumers.size() != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto* conv_op = concat_consumers[0];
-  if (conv_op == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(conv_op->name) != OperationType::kConvolution2D) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto conv_output = conv_op->outputs[0];
-
-  OperationDef op_def;
-  op_def.src_tensors.push_back(src0_td);
-  op_def.src_tensors.push_back(src1_td);
-  op_def.src_tensors.push_back(src2_td);
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle, model_builder->GetTensor(conv_output));
-  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
-
-  auto concat_attr = std::any_cast<ConcatAttributes>(concat_op->attr);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const auto conv_attr = std::any_cast<Convolution2DAttributes>(conv_op->attr);
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-
-  if (conv_weights.shape != OHWI(4, 3, 3, 3) || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const DataType data_type = op_def.src_tensors[0].GetDataType();
-  const int2 block_size = int2(2, 2);
-  ConcatConv operation(block_size);
-  std::vector<float> weights_reordered(4 * 3 * 3 * 3);
-  for (int i = 0; i < 3; ++i) {
-    for (int ky = 0; ky < 3; ++ky) {
-      for (int kx = 0; kx < 3; ++kx) {
-        for (int o = 0; o < 4; ++o) {
-          int w_index = conv_weights.shape.LinearIndex({o, ky, kx, i});
-          float w_val = conv_weights.data[w_index];
-          weights_reordered[((ky * 3 + kx) * 3 + i) * 4 + o] = w_val;
-        }
-      }
-    }
-  }
-  AddConstantsGpuBuffer(gpu_info, data_type, weights_reordered,
-                        &operation.args_);
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
-  operation.args_.AddObject(
-      "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
-  operation.AddSrcTensor("src_tensor0", op_def.src_tensors[0]);
-  operation.AddSrcTensor("src_tensor1", op_def.src_tensors[1]);
-  operation.AddSrcTensor("src_tensor2", op_def.src_tensors[2]);
-  operation.AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
-  // on some devices we need to add dummy checks for better performance.
-  const bool dummy_checks = gpu_info.IsMali();
-  operation.code_ = GetCode(block_size, data_type, dummy_checks);
-  operation.flops_ = GetConvolutionFlops(
-      ir_model.tensor(conv_output)->desc.GetBHWCShape(), conv_weights.shape);
-  if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
-    operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
-  }
-  const std::string op_name = absl::StrCat("convolution_2d (+ concat input) ",
-                                           concat_op->id, " ", conv_op->id);
-  model_builder->AddGpuOperation(
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(concat_inputs[0]),
-           static_cast<GpuModelBuilder::ValueId>(concat_inputs[1]),
-           static_cast<GpuModelBuilder::ValueId>(concat_inputs[2])}),
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(conv_output)}),
-      std::make_unique<ConcatConv>(std::move(operation)), op_name);
-
-  new_consumed_ops->insert(concat_op->id);
-  new_consumed_ops->insert(conv_op->id);
   return absl::OkStatus();
 }
 

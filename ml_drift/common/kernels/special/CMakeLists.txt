@@ -16,6 +16,8 @@ add_library(mld_common_kernels_special_concat_conv concat_conv.cc concat_conv.h)
 target_include_directories(mld_common_kernels_special_concat_conv PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_concat_conv
   PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
     absl::status
     absl::status_macros
     absl::statusor
@@ -29,6 +31,7 @@ target_link_libraries(mld_common_kernels_special_concat_conv
     mld_common_model
     mld_common_operations
     mld_common_shape
+    mld_common_subgraph_matcher
     mld_common_task_arguments
     mld_common_task_buffer_desc
     mld_common_task_compiler_options
@@ -46,6 +49,8 @@ add_library(mld_common_kernels_special_conv_pointwise conv_pointwise.cc conv_poi
 target_include_directories(mld_common_kernels_special_conv_pointwise PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_conv_pointwise
   PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
     absl::status
     absl::status_macros
     absl::statusor
@@ -57,6 +62,7 @@ target_link_libraries(mld_common_kernels_special_conv_pointwise
     mld_common_operations
     mld_common_precision
     mld_common_shape
+    mld_common_subgraph_matcher
     mld_common_task_gpu_operation
     mld_common_task_tensor_desc
     mld_common_types
@@ -135,6 +141,8 @@ add_library(mld_common_kernels_special_thin_local_memory_fuser thin_local_memory
 target_include_directories(mld_common_kernels_special_thin_local_memory_fuser PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_thin_local_memory_fuser
   PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
     absl::status
     absl::status_macros
     absl::statusor
@@ -149,6 +157,7 @@ target_link_libraries(mld_common_kernels_special_thin_local_memory_fuser
     mld_common_model
     mld_common_operations
     mld_common_shape
+    mld_common_subgraph_matcher
     mld_common_task_arguments
     mld_common_task_buffer_desc
     mld_common_task_compiler_options
@@ -165,6 +174,8 @@ add_library(mld_common_kernels_special_thin_pointwise_fuser thin_pointwise_fuser
 target_include_directories(mld_common_kernels_special_thin_pointwise_fuser PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_thin_pointwise_fuser
   PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
     absl::status
     absl::status_macros
     absl::statusor
@@ -181,6 +192,7 @@ target_link_libraries(mld_common_kernels_special_thin_pointwise_fuser
     mld_common_operations
     mld_common_precision
     mld_common_shape
+    mld_common_subgraph_matcher
     mld_common_task_arguments
     mld_common_task_buffer_desc
     mld_common_task_compiler_options

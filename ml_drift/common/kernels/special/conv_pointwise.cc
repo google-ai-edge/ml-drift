@@ -14,17 +14,18 @@
 
 #include "ml_drift/common/kernels/special/conv_pointwise.h"
 
-#include <any>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_model_builder.h"
@@ -33,6 +34,7 @@
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/subgraph_matcher.h"
 #include "ml_drift/common/task/gpu_operation.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/types.h"
@@ -105,127 +107,64 @@ MAIN_FUNCTION($0) {
   return c;
 }
 
-struct NodeContext {
-  Node* node;
-  std::vector<Value*> inputs;
-  std::vector<Value*> outputs;
+bool IsSupportedSlice(const SliceAttributes& attr) {
+  return attr.strides == BHWC(1, 1, 1, 1);
+}
+
+bool HasEqualInputShapes(const GraphView& view, GraphView::OpId op_id) {
+  const std::vector<GraphView::TensorId> inputs = view.OpInputs(op_id);
+  return inputs.size() == 2 &&
+         view.TensorShape(inputs[0]) == view.TensorShape(inputs[1]);
+}
+
+bool IsChannelReduction(const ReduceAttributes& attr) {
+  return attr.dims == std::set<Axis>{Axis::kChannels};
+}
+
+bool IsSupportedReduceOp(const GraphView& view, GraphView::OpId op_id) {
+  const OperationType type = view.OpType(op_id);
+  if (type != OperationType::kMean && type != OperationType::kReduceSum) {
+    return false;
+  }
+  const auto* attr = view.Attr<ReduceAttributes>(op_id);
+  return attr != nullptr && IsChannelReduction(*attr);
+}
+
+bool IsExternalInputReady(
+    const GraphView& view, GraphView::TensorId tid,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed) {
+  const std::optional<GraphView::OpId> prod = view.Producer(tid);
+  if (!prod.has_value() || view.OpType(*prod) == OperationType::kConstant) {
+    return true;
+  }
+  return is_consumed(*prod);
+}
+
+struct PointwiseBranchPattern {
+  SubgraphPattern pattern;
+  PatternTensor first_common;
+  PatternTensor second_common;
+  PatternOp slice;
+  PatternOp mul;
+  PatternOp reduce;
 };
 
-absl::Status IsNode(const GraphFloat32& graph, OperationType op_type,
-                    int inputs_count, int outputs_count, Node* node,
-                    NodeContext* node_context) {
-  const std::string op_desc = ToString(op_type);
-  node_context->node = node;
-  if (node_context->node == nullptr) {
-    return absl::NotFoundError(absl::StrCat("Invalid ", op_desc, " node."));
-  }
-  if (OperationTypeFromString(node_context->node->operation.type) != op_type) {
-    return absl::InternalError(
-        absl::StrCat("Not correct node type. Expected ", op_desc, ", received ",
-                     node_context->node->operation.type));
-  }
-  node_context->inputs = graph.FindInputs(node_context->node->id);
-  node_context->outputs = graph.FindOutputs(node_context->node->id);
-  if (inputs_count != -1) {
-    if (node_context->inputs.size() != inputs_count) {
-      return absl::InternalError(
-          absl::StrCat("Expected ", inputs_count, " input in a ", op_desc,
-                       " node. Node has ", node_context->inputs.size()));
-    }
-  }
-  if (node_context->outputs.size() != outputs_count) {
-    return absl::InternalError(
-        absl::StrCat("Expected ", outputs_count, " output in a ", op_desc,
-                     " node. Node has ", node_context->outputs.size()));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsMeanNode(const GraphFloat32& graph, Node* node,
-                        NodeContext* node_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsNode(graph, OperationType::kMean, 1, 1, node, node_context));
-  auto mean_attr =
-      std::any_cast<ReduceAttributes>(node_context->node->operation.attributes);
-  if (mean_attr.dims != std::set<Axis>{Axis::kChannels}) {
-    return absl::InternalError("Expected mean node with channels reduction.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsReduceSumNode(const GraphFloat32& graph, Node* node,
-                             NodeContext* node_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsNode(graph, OperationType::kReduceSum, 1, 1, node, node_context));
-  auto reduce_attr =
-      std::any_cast<ReduceAttributes>(node_context->node->operation.attributes);
-  if (reduce_attr.dims != std::set<Axis>{Axis::kChannels}) {
-    return absl::InternalError(
-        "Expected reduce_sum node with channels reduction.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsMulNode(const GraphFloat32& graph, Node* node,
-                       NodeContext* node_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsNode(graph, OperationType::kMul, 2, 1, node, node_context));
-  if (node_context->inputs[0]->tensor.shape !=
-      node_context->inputs[1]->tensor.shape) {
-    return absl::InternalError("Expected mul node with 2 equal tensors.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsSliceNode(const GraphFloat32& graph, Node* node,
-                         NodeContext* node_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsNode(graph, OperationType::kSlice, 1, 1, node, node_context));
-  auto slice_attr =
-      std::any_cast<SliceAttributes>(node_context->node->operation.attributes);
-  if (slice_attr.strides != BHWC(1, 1, 1, 1)) {
-    return absl::InternalError("Not valid attributes in slice node.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsConcatNode(const GraphFloat32& graph, Node* node,
-                          NodeContext* node_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsNode(graph, OperationType::kConcat, -1, 1, node, node_context));
-  auto concat_attr =
-      std::any_cast<ConcatAttributes>(node_context->node->operation.attributes);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::InternalError("Not valid attributes in concat node.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status GetOffset(const GraphFloat32& graph, NodeId concat_input_node,
-                       NodeId second_commom_input_id, int* offset_x,
-                       int* offset_y, std::set<NodeId>* consumed_nodes) {
-  NodeContext reduce_node, mul_node, slice_node;
-  absl::Status status =
-      IsMeanNode(graph, graph.FindProducer(concat_input_node), &reduce_node);
-  if (!status.ok()) {
-    ABSL_RETURN_IF_ERROR(IsReduceSumNode(
-        graph, graph.FindProducer(concat_input_node), &reduce_node));
-  }
-  ABSL_RETURN_IF_ERROR(IsMulNode(
-      graph, graph.FindProducer(reduce_node.inputs[0]->id), &mul_node));
-  const ValueId slice_output_id =
-      mul_node.inputs[0]->id == second_commom_input_id ? mul_node.inputs[1]->id
-                                                       : mul_node.inputs[0]->id;
-  ABSL_RETURN_IF_ERROR(
-      IsSliceNode(graph, graph.FindProducer(slice_output_id), &slice_node));
-  auto slice_attr =
-      std::any_cast<SliceAttributes>(slice_node.node->operation.attributes);
-  *offset_x = slice_attr.starts.w;
-  *offset_y = slice_attr.starts.h;
-  consumed_nodes->insert(reduce_node.node->id);
-  consumed_nodes->insert(mul_node.node->id);
-  consumed_nodes->insert(slice_node.node->id);
-  return absl::OkStatus();
+const PointwiseBranchPattern& GetPointwiseBranchPattern() {
+  static const PointwiseBranchPattern* const kInstance = []() {
+    auto* p = new PointwiseBranchPattern();
+    PatternBuilder b;
+    p->first_common = b.Input("first_common");
+    p->second_common = b.Input("second_common");
+    p->slice = b.Op("slice", OperationType::kSlice, {p->first_common},
+                    MatchAttr<SliceAttributes>(IsSupportedSlice));
+    p->mul = b.CommutativeOp("mul", OperationType::kMul, p->slice.output,
+                             p->second_common, HasEqualInputShapes);
+    p->reduce = b.AnyOp("reduce", {p->mul.output}, IsSupportedReduceOp);
+    b.SetAnchor(p->slice);
+    p->pattern = b.Build();
+    return p;
+  }();
+  return *kInstance;
 }
 
 }  // namespace
@@ -259,269 +198,211 @@ GPUOperation CreateConvPointwise(const OperationDef& definition,
   return op;
 }
 
-absl::Status TryFusedPointwiseConv(const GraphFloat32& graph,
-                                   NodeId first_node_id,
-                                   const std::set<NodeId>& consumed_nodes,
-                                   std::set<NodeId>* new_consumed_nodes,
-                                   GpuModelBuilder* model_builder) {
-  NodeContext slice_node;
-  ABSL_RETURN_IF_ERROR(
-      IsSliceNode(graph, graph.GetNode(first_node_id), &slice_node));
-  const auto& first_commom_input = slice_node.inputs[0];
-  auto slice_consumers = graph.FindConsumers(slice_node.outputs[0]->id);
-  if (slice_consumers.size() != 1) {
+namespace {
+
+absl::Status TryFusedPointwiseConvImpl(
+    const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
+  const PointwiseBranchPattern& p = GetPointwiseBranchPattern();
+  const std::optional<SubgraphMatch> anchor_match =
+      p.pattern.Match(view, p.slice, first_op_id, is_consumed);
+  if (!anchor_match.has_value()) {
     return absl::NotFoundError("FusedPointwiseConv not suitable.");
   }
-  NodeContext mul_node;
-  ABSL_RETURN_IF_ERROR(IsMulNode(graph, slice_consumers[0], &mul_node));
-  const auto& second_commom_input =
-      mul_node.inputs[0]->id == slice_node.outputs[0]->id ? mul_node.inputs[1]
-                                                          : mul_node.inputs[0];
-  auto mul_consumers = graph.FindConsumers(mul_node.outputs[0]->id);
-  if (mul_consumers.size() != 1) {
+
+  const GraphView::TensorId first_common_id =
+      *anchor_match->Tensor(p.first_common);
+  const GraphView::TensorId second_common_id =
+      *anchor_match->Tensor(p.second_common);
+  const GraphView::OpId anchor_reduce_id = *anchor_match->Op(p.reduce);
+  const OperationType reduce_type = view.OpType(anchor_reduce_id);
+  const GraphView::TensorId anchor_reduce_out =
+      *anchor_match->Tensor(p.reduce.output);
+
+  if (!IsExternalInputReady(view, second_common_id, is_consumed)) {
     return absl::NotFoundError("FusedPointwiseConv not suitable.");
   }
-  NodeContext reduce_node;
-  bool mean = true;
-  absl::Status status = IsMeanNode(graph, mul_consumers[0], &reduce_node);
-  if (!status.ok()) {
-    ABSL_RETURN_IF_ERROR(
-        IsReduceSumNode(graph, mul_consumers[0], &reduce_node));
-    mean = false;
+  if (view.IsGraphOutput(anchor_reduce_out)) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
   }
-  auto reduce_consumers = graph.FindConsumers(reduce_node.outputs[0]->id);
+  const std::vector<GraphView::OpId> reduce_consumers =
+      view.Consumers(anchor_reduce_out);
   if (reduce_consumers.size() != 1) {
     return absl::NotFoundError("FusedPointwiseConv not suitable.");
   }
-  NodeContext concat_node;
-  ABSL_RETURN_IF_ERROR(IsConcatNode(graph, reduce_consumers[0], &concat_node));
-  ConvPointwiseAttributes op_attr;
-  op_attr.mean = mean;
-  std::set<NodeId> temp_consumed_nodes;
-  for (const auto& concat_input : concat_node.inputs) {
-    int offset_x, offset_y;
-    ABSL_RETURN_IF_ERROR(GetOffset(graph, concat_input->id,
-                                   second_commom_input->id, &offset_x,
-                                   &offset_y, &temp_consumed_nodes));
-    op_attr.offsets.push_back(int2(offset_x, offset_y));
+
+  const GraphView::OpId concat_id = reduce_consumers[0];
+  if (!view.HasOp(concat_id) || is_consumed(concat_id) ||
+      view.OpType(concat_id) != OperationType::kConcat) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
+  }
+  const auto* concat_attr = view.Attr<ConcatAttributes>(concat_id);
+  if (concat_attr == nullptr || concat_attr->axis != Axis::kChannels) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
+  }
+  const std::vector<GraphView::TensorId> concat_inputs =
+      view.OpInputs(concat_id);
+  const std::vector<GraphView::TensorId> concat_outputs =
+      view.OpOutputs(concat_id);
+  if (concat_inputs.empty() || concat_outputs.size() != 1) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(second_commom_input->id));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(first_commom_input->id));
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle,
-                        model_builder->GetTensor(concat_node.outputs[0]->id));
+  // Constrain every branch to share `first_common_id`, `second_common_id`, and
+  // `reduce_type`, and ensure `CommutativeOp` binds `second_common_id` to the
+  // non-slice operand even if `second_common_id` is itself produced by a Slice.
+  PatternBuilder b;
+  const PatternTensor bound_first_common = b.Input("first_common");
+  const PatternTensor bound_second_common = b.Input("second_common");
+  const PatternOp bound_slice = b.Op(
+      "slice", OperationType::kSlice, {bound_first_common},
+      [first_common_id, second_common_id](const GraphView& v,
+                                          GraphView::OpId op_id) {
+        const auto* attr = v.Attr<SliceAttributes>(op_id);
+        if (attr == nullptr || !IsSupportedSlice(*attr)) {
+          return false;
+        }
+        const std::vector<GraphView::TensorId> ins = v.OpInputs(op_id);
+        const std::vector<GraphView::TensorId> outs = v.OpOutputs(op_id);
+        return ins.size() == 1 && ins[0] == first_common_id &&
+               outs.size() == 1 && outs[0] != second_common_id;
+      });
+  const PatternOp bound_mul = b.CommutativeOp(
+      "mul", OperationType::kMul, bound_slice.output, bound_second_common,
+      [second_common_id](const GraphView& v, GraphView::OpId op_id) {
+        const std::vector<GraphView::TensorId> ins = v.OpInputs(op_id);
+        return HasEqualInputShapes(v, op_id) &&
+               (ins[0] == second_common_id || ins[1] == second_common_id);
+      });
+  const PatternOp bound_reduce =
+      b.Op("reduce", reduce_type, {bound_mul.output},
+           MatchAttr<ReduceAttributes>(IsChannelReduction));
+  b.SetAnchor(bound_reduce);
+  const SubgraphPattern bound_branch_pattern = b.Build();
+
+  ConvPointwiseAttributes op_attr;
+  op_attr.mean = reduce_type == OperationType::kMean;
+  op_attr.offsets.reserve(concat_inputs.size());
+
+  absl::flat_hash_set<GraphView::OpId> claimed_ops = {concat_id};
+  std::vector<GraphView::OpId> all_matched_ops;
+  all_matched_ops.reserve(concat_inputs.size() * 3 + 1);
+  const auto is_unavailable = [&](GraphView::OpId op_id) {
+    return is_consumed(op_id) || claimed_ops.contains(op_id);
+  };
+
+  for (const GraphView::TensorId concat_in : concat_inputs) {
+    if (view.IsGraphOutput(concat_in)) {
+      return absl::NotFoundError("FusedPointwiseConv not suitable.");
+    }
+    const std::vector<GraphView::OpId> consumers = view.Consumers(concat_in);
+    if (consumers.size() != 1 || consumers[0] != concat_id) {
+      return absl::NotFoundError("FusedPointwiseConv not suitable.");
+    }
+    const std::optional<GraphView::OpId> reduce_id = view.Producer(concat_in);
+    if (!reduce_id.has_value()) {
+      return absl::NotFoundError("FusedPointwiseConv not suitable.");
+    }
+    const std::optional<SubgraphMatch> branch_match =
+        bound_branch_pattern.Match(view, bound_reduce, *reduce_id,
+                                   is_unavailable);
+    if (!branch_match.has_value()) {
+      return absl::NotFoundError("FusedPointwiseConv not suitable.");
+    }
+    const auto* slice_attr =
+        branch_match->Attr<SliceAttributes>(view, bound_slice);
+    op_attr.offsets.push_back(int2(slice_attr->starts.w, slice_attr->starts.h));
+    for (const GraphView::OpId op_id : branch_match->matched_ops()) {
+      claimed_ops.insert(op_id);
+      all_matched_ops.push_back(op_id);
+    }
+  }
+
+  if (!claimed_ops.contains(first_op_id)) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
+  }
+  const std::optional<GraphView::OpId> first_prod =
+      view.Producer(first_common_id);
+  const std::optional<GraphView::OpId> second_prod =
+      view.Producer(second_common_id);
+  if ((first_prod.has_value() && claimed_ops.contains(*first_prod)) ||
+      (second_prod.has_value() && claimed_ops.contains(*second_prod))) {
+    return absl::NotFoundError("FusedPointwiseConv not suitable.");
+  }
+  all_matched_ops.push_back(concat_id);
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src0_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(second_common_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src1_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(first_common_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle dst_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(concat_outputs[0])));
   OperationDef op_def;
   op_def.src_tensors.push_back(src0_handle.tensor_desc);
   op_def.src_tensors.push_back(src1_handle.tensor_desc);
   op_def.dst_tensors.push_back(dst_handle.tensor_desc);
   model_builder->AddGpuOperation(
-      std::vector<ValueId>({second_commom_input->id, first_commom_input->id}),
-      std::vector<ValueId>({concat_node.outputs[0]->id}),
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(second_common_id),
+          static_cast<GpuModelBuilder::ValueId>(first_common_id)},
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(concat_outputs[0])},
       std::make_unique<GPUOperation>(
           CreateConvPointwise(op_def,
                               model_builder->GetConvPrecision(
                                   src0_handle.tensor_desc.GetDataType()),
                               op_attr)),
       "slice_mul_reduce_concat");
-  new_consumed_nodes->insert(temp_consumed_nodes.begin(),
-                             temp_consumed_nodes.end());
-  new_consumed_nodes->insert(concat_node.node->id);
+
+  *matched_ops = std::move(all_matched_ops);
   return absl::OkStatus();
 }
 
-namespace {
-struct IrOpContext {
-  const ir::IrOp* op;
-  std::vector<ir::IrTensorId> inputs;
-  std::vector<ir::IrTensorId> outputs;
-};
-
-absl::Status IsOp(const ir::IrModel& ir_model, OperationType op_type,
-                  int inputs_count, int outputs_count, const ir::IrOp* op,
-                  IrOpContext* op_context) {
-  const std::string op_desc = ToString(op_type);
-  op_context->op = op;
-  if (op_context->op == nullptr) {
-    return absl::NotFoundError(absl::StrCat("Invalid ", op_desc, " op."));
-  }
-  if (OperationTypeFromString(op_context->op->name) != op_type) {
-    return absl::InternalError(absl::StrCat("Not correct op type. Expected ",
-                                            op_desc, ", received ",
-                                            op_context->op->name));
-  }
-  op_context->inputs = op_context->op->inputs;
-  op_context->outputs = op_context->op->outputs;
-  if (inputs_count != -1) {
-    if (op_context->inputs.size() != inputs_count) {
-      return absl::InternalError(
-          absl::StrCat("Expected ", inputs_count, " input in a ", op_desc,
-                       " op. Node has ", op_context->inputs.size()));
-    }
-  }
-  if (op_context->outputs.size() != outputs_count) {
-    return absl::InternalError(
-        absl::StrCat("Expected ", outputs_count, " output in a ", op_desc,
-                     " op. Node has ", op_context->outputs.size()));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsMeanOp(const ir::IrModel& ir_model, const ir::IrOp* op,
-                      IrOpContext* op_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsOp(ir_model, OperationType::kMean, 1, 1, op, op_context));
-  auto mean_attr = std::any_cast<ReduceAttributes>(op_context->op->attr);
-  if (mean_attr.dims != std::set<Axis>{Axis::kChannels}) {
-    return absl::InternalError("Expected mean node with channels reduction.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsReduceSumOp(const ir::IrModel& ir_model, const ir::IrOp* op,
-                           IrOpContext* op_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsOp(ir_model, OperationType::kReduceSum, 1, 1, op, op_context));
-  auto reduce_attr = std::any_cast<ReduceAttributes>(op_context->op->attr);
-  if (reduce_attr.dims != std::set<Axis>{Axis::kChannels}) {
-    return absl::InternalError(
-        "Expected reduce_sum node with channels reduction.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsMulOp(const ir::IrModel& ir_model, const ir::IrOp* op,
-                     IrOpContext* op_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsOp(ir_model, OperationType::kMul, 2, 1, op, op_context));
-  if (ir_model.tensor(op_context->inputs[0])->desc.GetBHWCShape() !=
-      ir_model.tensor(op_context->inputs[1])->desc.GetBHWCShape()) {
-    return absl::InternalError("Expected mul node with 2 equal tensors.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsSliceOp(const ir::IrModel& ir_model, const ir::IrOp* op,
-                       IrOpContext* op_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsOp(ir_model, OperationType::kSlice, 1, 1, op, op_context));
-  auto* slice_attr = std::any_cast<SliceAttributes>(&op_context->op->attr);
-  if (!slice_attr || slice_attr->strides != BHWC(1, 1, 1, 1)) {
-    return absl::InternalError("Not valid attributes in slice node.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsConcatOp(const ir::IrModel& ir_model, const ir::IrOp* op,
-                        IrOpContext* op_context) {
-  ABSL_RETURN_IF_ERROR(
-      IsOp(ir_model, OperationType::kConcat, -1, 1, op, op_context));
-  auto concat_attr = std::any_cast<ConcatAttributes>(op_context->op->attr);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::InternalError("Not valid attributes in concat node.");
-  }
-  return absl::OkStatus();
-}
-
-absl::Status GetOffset(const ir::IrModel& ir_model,
-                       ir::IrTensorId concat_input_tensor,
-                       ir::IrTensorId second_commom_input_id, int* offset_x,
-                       int* offset_y,
-                       absl::flat_hash_set<ir::IrOpId>* consumed_ops) {
-  IrOpContext reduce_op, mul_op, slice_op;
-  absl::Status status = IsMeanOp(
-      ir_model, ir_model.FindProducer(concat_input_tensor), &reduce_op);
-  if (!status.ok()) {
-    ABSL_RETURN_IF_ERROR(IsReduceSumOp(
-        ir_model, ir_model.FindProducer(concat_input_tensor), &reduce_op));
-  }
-  ABSL_RETURN_IF_ERROR(
-      IsMulOp(ir_model, ir_model.FindProducer(reduce_op.inputs[0]), &mul_op));
-  const ir::IrTensorId slice_output_id =
-      mul_op.inputs[0] == second_commom_input_id ? mul_op.inputs[1]
-                                                 : mul_op.inputs[0];
-  ABSL_RETURN_IF_ERROR(
-      IsSliceOp(ir_model, ir_model.FindProducer(slice_output_id), &slice_op));
-  auto slice_attr = std::any_cast<SliceAttributes>(slice_op.op->attr);
-  *offset_x = slice_attr.starts.w;
-  *offset_y = slice_attr.starts.h;
-  consumed_ops->insert(reduce_op.op->id);
-  consumed_ops->insert(mul_op.op->id);
-  consumed_ops->insert(slice_op.op->id);
-  return absl::OkStatus();
-}
 }  // namespace
+
+absl::Status TryFusedPointwiseConv(const GraphFloat32& graph,
+                                   NodeId first_node_id,
+                                   const std::set<NodeId>& consumed_nodes,
+                                   std::set<NodeId>* new_consumed_nodes,
+                                   GpuModelBuilder* model_builder) {
+  GraphFloat32View view(graph);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryFusedPointwiseConvImpl(
+      view, first_node_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_nodes.find(static_cast<NodeId>(op_id)) !=
+               consumed_nodes.end();
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_nodes->insert(static_cast<NodeId>(op_id));
+  }
+  return absl::OkStatus();
+}
 
 absl::Status TryFusedPointwiseConv(
     const ir::IrModel& ir_model, ir::IrOpId first_op_id,
     const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
     absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
     GpuModelBuilder* model_builder) {
-  IrOpContext slice_op;
-  ABSL_RETURN_IF_ERROR(
-      IsSliceOp(ir_model, ir_model.op(first_op_id), &slice_op));
-  const auto& first_commom_input = slice_op.inputs[0];
-  auto slice_consumers = ir_model.FindConsumers(slice_op.outputs[0]);
-  if (slice_consumers.size() != 1) {
-    return absl::NotFoundError("FusedPointwiseConv not suitable.");
+  IrModelView view(ir_model);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryFusedPointwiseConvImpl(
+      view, first_op_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_ops.contains(static_cast<ir::IrOpId>(op_id));
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_ops->insert(static_cast<ir::IrOpId>(op_id));
   }
-  IrOpContext mul_op;
-  ABSL_RETURN_IF_ERROR(IsMulOp(ir_model, slice_consumers[0], &mul_op));
-  const auto& second_commom_input = mul_op.inputs[0] == slice_op.outputs[0]
-                                        ? mul_op.inputs[1]
-                                        : mul_op.inputs[0];
-  auto mul_consumers = ir_model.FindConsumers(mul_op.outputs[0]);
-  if (mul_consumers.size() != 1) {
-    return absl::NotFoundError("FusedPointwiseConv not suitable.");
-  }
-  IrOpContext reduce_op;
-  bool mean = true;
-  absl::Status status = IsMeanOp(ir_model, mul_consumers[0], &reduce_op);
-  if (!status.ok()) {
-    ABSL_RETURN_IF_ERROR(IsReduceSumOp(ir_model, mul_consumers[0], &reduce_op));
-    mean = false;
-  }
-  const auto& reduce_consumers = ir_model.FindConsumers(reduce_op.outputs[0]);
-  if (reduce_consumers.size() != 1) {
-    return absl::NotFoundError("FusedPointwiseConv not suitable.");
-  }
-  IrOpContext concat_op;
-  ABSL_RETURN_IF_ERROR(IsConcatOp(ir_model, reduce_consumers[0], &concat_op));
-  ConvPointwiseAttributes op_attr;
-  op_attr.mean = mean;
-  absl::flat_hash_set<ir::IrOpId> temp_consumed_ops;
-  for (const auto& concat_input : concat_op.inputs) {
-    int offset_x, offset_y;
-    ABSL_RETURN_IF_ERROR(GetOffset(ir_model, concat_input, second_commom_input,
-                                   &offset_x, &offset_y, &temp_consumed_ops));
-    op_attr.offsets.push_back(int2(offset_x, offset_y));
-  }
-
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(second_commom_input));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(first_commom_input));
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle,
-                        model_builder->GetTensor(concat_op.outputs[0]));
-  OperationDef op_def;
-  op_def.src_tensors.push_back(src0_handle.tensor_desc);
-  op_def.src_tensors.push_back(src1_handle.tensor_desc);
-  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
-  model_builder->AddGpuOperation(
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(second_commom_input),
-           static_cast<GpuModelBuilder::ValueId>(first_commom_input)}),
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(concat_op.outputs[0])}),
-      std::make_unique<GPUOperation>(
-          CreateConvPointwise(op_def,
-                              model_builder->GetConvPrecision(
-                                  src0_handle.tensor_desc.GetDataType()),
-                              op_attr)),
-      "slice_mul_reduce_concat");
-  new_consumed_ops->insert(temp_consumed_ops.begin(), temp_consumed_ops.end());
-  new_consumed_ops->insert(concat_op.op->id);
   return absl::OkStatus();
 }
 

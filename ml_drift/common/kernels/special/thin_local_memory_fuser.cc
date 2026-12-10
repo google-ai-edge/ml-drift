@@ -17,12 +17,14 @@
 #include <any>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
@@ -37,6 +39,7 @@
 #include "ml_drift/common/model.h"
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/subgraph_matcher.h"
 #include "ml_drift/common/task/arguments.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/compiler_options.h"
@@ -581,22 +584,114 @@ bool IsResizeAddConvLocalMemoryFuserRecommended(const GpuInfo& gpu_info) {
          is_mali_recommended || is_powervr_recommended;
 }
 
-bool HasSingleQuantizeAndDequantizeConsumer(
-    const GraphFloat32& graph, ValueId val_id,
-    const std::vector<Node*>& consumers) {
-  return !graph.IsGraphOutput(val_id) && consumers.size() == 1 &&
-         consumers[0] != nullptr &&
-         OperationTypeFromString(consumers[0]->operation.type) ==
-             OperationType::kQuantizeAndDequantize;
+bool IsSupportedConcat(const GraphView& view, GraphView::OpId op_id) {
+  const auto* attr = view.Attr<ConcatAttributes>(op_id);
+  if (attr == nullptr || attr->axis != Axis::kChannels) {
+    return false;
+  }
+  const std::vector<GraphView::TensorId> inputs = view.OpInputs(op_id);
+  return inputs.size() == 3 && view.TensorShape(inputs[0]).c == 1 &&
+         view.TensorShape(inputs[1]).c == 1 &&
+         view.TensorShape(inputs[2]).c == 1;
 }
 
-bool HasSingleQuantizeAndDequantizeConsumer(
-    const ir::IrModel& ir_model, ir::IrTensorId val_id,
-    const std::vector<ir::IrOp*>& consumers) {
-  return !ir_model.IsGraphOutput(val_id) && consumers.size() == 1 &&
-         consumers[0] != nullptr &&
-         OperationTypeFromString(consumers[0]->name) ==
-             OperationType::kQuantizeAndDequantize;
+bool IsSupportedConcatConv(const Convolution2DAttributes& attr) {
+  return attr.groups == 1 && attr.GetWeightsShape() == OHWI(4, 3, 3, 3) &&
+         attr.strides == HW(1, 1) && attr.dilations == HW(1, 1) &&
+         attr.padding.prepended == HW(1, 1) &&
+         attr.padding.appended == HW(1, 1);
+}
+
+bool IsSupportedResizeAddConvBase(const Convolution2DAttributes& attr) {
+  const OHWI& shape = attr.GetWeightsShape();
+  const bool maybe_supported_shape =
+      shape == OHWI(1, 3, 3, 4) || shape == OHWI(3, 3, 3, 8) ||
+      shape == OHWI(4, 3, 3, 8) || shape == OHWI(3, 3, 3, 16) ||
+      shape == OHWI(4, 3, 3, 16);
+  return attr.groups == 1 && maybe_supported_shape &&
+         attr.strides == HW(1, 1) && attr.dilations == HW(1, 1) &&
+         attr.padding.prepended == HW(1, 1) &&
+         attr.padding.appended == HW(1, 1);
+}
+
+bool IsExternalInputReady(
+    const GraphView& view, GraphView::TensorId tid,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed) {
+  const std::optional<GraphView::OpId> prod = view.Producer(tid);
+  if (!prod.has_value() || view.OpType(*prod) == OperationType::kConstant) {
+    return true;
+  }
+  return is_consumed(*prod);
+}
+
+struct ConcatConvLocalMemoryPattern {
+  SubgraphPattern pattern;
+  PatternTensor src0;
+  PatternTensor src1;
+  PatternTensor src2;
+  PatternOp concat;
+  PatternOp conv;
+};
+
+const ConcatConvLocalMemoryPattern& GetConcatConvLocalMemoryPattern() {
+  static const ConcatConvLocalMemoryPattern* const kInstance = []() {
+    auto* p = new ConcatConvLocalMemoryPattern();
+    PatternBuilder b;
+    p->src0 = b.Input("src0");
+    p->src1 = b.Input("src1");
+    p->src2 = b.Input("src2");
+    p->concat = b.Op("concat", OperationType::kConcat,
+                     {p->src0, p->src1, p->src2}, IsSupportedConcat);
+    p->conv = b.Op("conv", OperationType::kConvolution2D, {p->concat.output},
+                   MatchAttr<Convolution2DAttributes>(IsSupportedConcatConv));
+    b.SetAnchor(p->concat);
+    p->pattern = b.Build();
+    return p;
+  }();
+  return *kInstance;
+}
+
+struct ResizeAddConvPattern {
+  SubgraphPattern pattern;
+  PatternTensor resize_in;
+  PatternTensor add_other_in;
+  PatternOp resize;
+  PatternOp qdq_after_resize;
+  PatternOp add;
+  PatternOp qdq_after_add;
+  PatternOp conv;
+};
+
+const ResizeAddConvPattern& GetResizeAddConvPattern() {
+  static const ResizeAddConvPattern* const kInstance = []() {
+    auto* p = new ResizeAddConvPattern();
+    PatternBuilder b;
+    p->resize_in = b.Input("resize_in");
+    p->add_other_in = b.Input("add_other_in");
+    p->resize = b.Op("resize", OperationType::kResize, {p->resize_in},
+                     MatchAttr<Resize2DAttributes>(
+                         [](const Resize2DAttributes&) { return true; }));
+    p->qdq_after_resize = b.RepeatedOp(
+        "qdq_after_resize", OperationType::kQuantizeAndDequantize,
+        p->resize.output,
+        MatchAttr<QuantizeAndDequantizeAttributes>(
+            [](const QuantizeAndDequantizeAttributes&) { return true; }));
+    // The fused kernel reads two runtime tensors; CommutativeOp enforces two
+    // inputs (rejecting constant-folded single-input ADDs) in either order.
+    p->add = b.CommutativeOp("add", OperationType::kAdd,
+                             p->qdq_after_resize.output, p->add_other_in);
+    p->qdq_after_add = b.RepeatedOp(
+        "qdq_after_add", OperationType::kQuantizeAndDequantize, p->add.output,
+        MatchAttr<QuantizeAndDequantizeAttributes>(
+            [](const QuantizeAndDequantizeAttributes&) { return true; }));
+    p->conv =
+        b.Op("conv", OperationType::kConvolution2D, {p->qdq_after_add.output},
+             MatchAttr<Convolution2DAttributes>(IsSupportedResizeAddConvBase));
+    b.SetAnchor(p->resize);
+    p->pattern = b.Build();
+    return p;
+  }();
+  return *kInstance;
 }
 
 }  // namespace
@@ -644,36 +739,41 @@ class ThinLocalMemory : public GPUOperation {
   int2 block_size_ = int2(1, 1);
 };
 
-absl::Status TryConcatConvLocalMemoryFuser(
-    const GpuInfo& gpu_info, const GraphFloat32& graph, NodeId first_node_id,
-    const std::set<NodeId>& consumed_nodes,
-    std::set<NodeId>* new_consumed_nodes, GpuModelBuilder* model_builder) {
+namespace {
+
+absl::Status TryConcatConvLocalMemoryFuserImpl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
   // experimental disabled version
   if (!IsConcatConvLocalMemoryFuserRecommended(gpu_info)) {
     // performance reason
     return absl::NotFoundError("ConcatConv not recommended.");
   }
 
-  auto* concat_node = graph.GetNode(first_node_id);
-  if (concat_node == nullptr) {
+  const ConcatConvLocalMemoryPattern& p = GetConcatConvLocalMemoryPattern();
+  const std::optional<SubgraphMatch> match =
+      p.pattern.Match(view, p.concat, first_op_id, is_consumed);
+  if (!match.has_value()) {
     return absl::NotFoundError("ConcatConv not suitable.");
   }
-  if (OperationTypeFromString(concat_node->operation.type) !=
-      OperationType::kConcat) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_inputs = graph.FindInputs(concat_node->id);
-  if (concat_inputs.size() != 3 || concat_inputs[0]->tensor.shape.c != 1 ||
-      concat_inputs[1]->tensor.shape.c != 1 ||
-      concat_inputs[2]->tensor.shape.c != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(concat_inputs[0]->id));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(concat_inputs[1]->id));
-  ABSL_ASSIGN_OR_RETURN(auto src2_handle,
-                        model_builder->GetTensor(concat_inputs[2]->id));
+
+  const GraphView::TensorId src0_id = *match->Tensor(p.src0);
+  const GraphView::TensorId src1_id = *match->Tensor(p.src1);
+  const GraphView::TensorId src2_id = *match->Tensor(p.src2);
+  const GraphView::TensorId conv_out_id = *match->Tensor(p.conv.output);
+  const GraphView::OpId concat_id = *match->Op(p.concat);
+  const GraphView::OpId conv_id = *match->Op(p.conv);
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src0_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src0_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src1_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src1_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src2_handle,
+      model_builder->GetTensor(static_cast<GpuModelBuilder::ValueId>(src2_id)));
   const auto& src0_td = src0_handle.tensor_desc;
   const auto& src1_td = src1_handle.tensor_desc;
   const auto& src2_td = src2_handle.tensor_desc;
@@ -685,52 +785,20 @@ absl::Status TryConcatConvLocalMemoryFuser(
       !src2_td.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
     return absl::NotFoundError("ConcatConv not suitable.");
   }
-  auto concat_output = graph.FindOutputs(concat_node->id)[0];
-  // The fused kernel only writes the convolution output, so the CONCAT output
-  // disappears from the model. Being a graph output does not add a consumer, so
-  // the consumer check below does not catch this.
-  if (graph.IsGraphOutput(concat_output->id)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_consumers = graph.FindConsumers(concat_output->id);
-  if (concat_consumers.size() != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto* conv_node = concat_consumers[0];
-  if (conv_node == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(conv_node->operation.type) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto conv_inputs = graph.FindInputs(conv_node->id);
-  auto conv_output = graph.FindOutputs(conv_node->id)[0];
+
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle dst_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)));
 
   OperationDef op_def;
   op_def.src_tensors.push_back(src0_td);
   op_def.src_tensors.push_back(src1_td);
   op_def.src_tensors.push_back(src2_td);
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle,
-                        model_builder->GetTensor(conv_output->id));
   op_def.dst_tensors.push_back(dst_handle.tensor_desc);
 
-  auto concat_attr =
-      std::any_cast<ConcatAttributes>(concat_node->operation.attributes);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const auto& conv_attr =
-      std::any_cast<Convolution2DAttributes&>(conv_node->operation.attributes);
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-
-  if (conv_weights.shape != OHWI(4, 3, 3, 3) || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
+  const auto* conv_attr = match->Attr<Convolution2DAttributes>(view, p.conv);
+  const auto& conv_weights = GetFloatWeights(*conv_attr);
 
   const DataType data_type = op_def.src_tensors[0].GetDataType();
 
@@ -749,14 +817,19 @@ absl::Status TryConcatConvLocalMemoryFuser(
   }
   AddConstantsGpuBuffer(gpu_info, data_type, weights_reordered,
                         &operation.args_);
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
+  TensorDescriptor bias_tensor_desc = CreateConstantLinearTensorDescriptor(
+      gpu_info, data_type, conv_attr->bias);
   operation.args_.AddObject(
       "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
   operation.AddSrcTensor("src_tensor0", op_def.src_tensors[0]);
   operation.AddSrcTensor("src_tensor1", op_def.src_tensors[1]);
   operation.AddSrcTensor("src_tensor2", op_def.src_tensors[2]);
   operation.AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
+
+  const BHWC conv_out_shape = view.TensorShape(conv_out_id);
+  const std::any* concat_raw_attr = view.RawAttr(concat_id);
+  const std::any concat_attr_copy =
+      concat_raw_attr != nullptr ? *concat_raw_attr : std::any();
 
   operation.tiling_type_ = ThinLocalMemory::TilingType::kWGSecondTensorPrecise;
   switch (operation.tiling_type_) {
@@ -766,13 +839,12 @@ absl::Status TryConcatConvLocalMemoryFuser(
       operation.work_group_size_ = int3(16, 16, 1);
       operation.block_size_ = int2(2, 2);
       const bool x_div_by_block =
-          conv_output->tensor.shape.w % operation.block_size_.x == 0;
+          conv_out_shape.w % operation.block_size_.x == 0;
       const bool y_div_by_block =
-          conv_output->tensor.shape.h % operation.block_size_.y == 0;
+          conv_out_shape.h % operation.block_size_.y == 0;
       const bool need_write_check = !x_div_by_block || !y_div_by_block;
       operation.code_ = GetCodeWGFirstTensorPrecise(
-          gpu_info,
-          {{OperationType::kConcat, concat_node->operation.attributes}},
+          gpu_info, {{OperationType::kConcat, concat_attr_copy}},
           conv_weights.shape, operation.work_group_size_, data_type,
           operation.block_size_, need_write_check);
       break;
@@ -789,141 +861,84 @@ absl::Status TryConcatConvLocalMemoryFuser(
           operation.work_group_size_.x * operation.work_group_size_.y);
       operation.args_.AddFloat("tiles_count", tiles_count);
       const bool x_div_by_block =
-          conv_output->tensor.shape.w % operation.block_size_.x == 0;
+          conv_out_shape.w % operation.block_size_.x == 0;
       const bool y_div_by_block =
-          conv_output->tensor.shape.h % operation.block_size_.y == 0;
+          conv_out_shape.h % operation.block_size_.y == 0;
       const bool need_write_check = !x_div_by_block || !y_div_by_block;
       operation.code_ = GetCodeWGSecondTensorPrecise(
-          gpu_info,
-          {{OperationType::kConcat, concat_node->operation.attributes}},
+          gpu_info, {{OperationType::kConcat, concat_attr_copy}},
           conv_weights.shape, operation.work_group_size_, data_type,
           operation.block_size_, need_write_check);
       break;
     }
   }
 
-  operation.flops_ =
-      GetConvolutionFlops(conv_output->tensor.shape, conv_weights.shape);
+  operation.flops_ = GetConvolutionFlops(conv_out_shape, conv_weights.shape);
   if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
     operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
-  const std::string op_name = absl::StrCat("convolution_2d (+ concat input) ",
-                                           concat_node->id, " ", conv_node->id);
+  const std::string op_name =
+      absl::StrCat("convolution_2d (+ concat input) ", concat_id, " ", conv_id);
   model_builder->AddGpuOperation(
-      std::vector<ValueId>(
-          {concat_inputs[0]->id, concat_inputs[1]->id, concat_inputs[2]->id}),
-      std::vector<ValueId>({conv_output->id}),
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(src0_id),
+          static_cast<GpuModelBuilder::ValueId>(src1_id),
+          static_cast<GpuModelBuilder::ValueId>(src2_id)},
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)},
       std::make_unique<ThinLocalMemory>(std::move(operation)), op_name);
 
-  new_consumed_nodes->insert(concat_node->id);
-  new_consumed_nodes->insert(conv_node->id);
+  *matched_ops = match->matched_ops();
   return absl::OkStatus();
 }
 
-absl::Status TryResizeAddConvLocalMemoryFuser(
-    const GpuInfo& gpu_info, const GraphFloat32& graph, NodeId first_node_id,
-    const std::set<NodeId>& consumed_nodes,
-    std::set<NodeId>* new_consumed_nodes, GpuModelBuilder* model_builder) {
+absl::Status TryResizeAddConvLocalMemoryFuserImpl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
   if (!IsResizeAddConvLocalMemoryFuserRecommended(gpu_info)) {
     // performance reason
     return absl::NotFoundError("ThinLocalMemoryFuser not recommended.");
   }
-  auto* resize_node = graph.GetNode(first_node_id);
-  if (resize_node == nullptr) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  if (OperationTypeFromString(resize_node->operation.type) !=
-      OperationType::kResize) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto resize_input = graph.FindInputs(resize_node->id)[0];
-  auto resize_output = graph.FindOutputs(resize_node->id)[0];
-  auto resize_consumers = graph.FindConsumers(resize_output->id);
-  std::vector<Node*> upload_nodes = {resize_node};
-  while (HasSingleQuantizeAndDequantizeConsumer(graph, resize_output->id,
-                                                resize_consumers)) {
-    upload_nodes.push_back(resize_consumers[0]);
-    resize_output = graph.FindOutputs(resize_consumers[0]->id)[0];
-    resize_consumers = graph.FindConsumers(resize_output->id);
-  }
-  if (resize_consumers.size() != 1) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto* add_node = resize_consumers[0];
-  if (add_node == nullptr) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  if (OperationTypeFromString(add_node->operation.type) !=
-      OperationType::kAdd) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto add_inputs = graph.FindInputs(add_node->id);
-  // The fused kernel reads two runtime tensors. An ADD whose second operand was
-  // folded into its attributes (e.g. a broadcast constant) only has one input,
-  // so the pattern does not apply.
-  if (add_inputs.size() != 2) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto add_second_input =
-      add_inputs[0]->id == resize_output->id ? add_inputs[1] : add_inputs[0];
-  upload_nodes.push_back(add_node);
-  auto add_output_id = graph.FindOutputs(add_node->id)[0]->id;
-  auto add_consumers = graph.FindConsumers(add_output_id);
-  while (HasSingleQuantizeAndDequantizeConsumer(graph, add_output_id,
-                                                add_consumers)) {
-    upload_nodes.push_back(add_consumers[0]);
-    add_output_id = graph.FindOutputs(add_consumers[0]->id)[0]->id;
-    add_consumers = graph.FindConsumers(add_output_id);
-  }
-  if (add_consumers.size() != 1) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  // The fused kernel only writes the convolution output, so the RESIZE and ADD
-  // outputs disappear from the model. Being a graph output does not add a
-  // consumer, so the consumer checks above do not catch this: bail out or the
-  // model would advertise an output that no kernel ever writes.
-  if (graph.IsGraphOutput(resize_output->id) ||
-      graph.IsGraphOutput(add_output_id)) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto* conv_node = add_consumers[0];
-  if (conv_node == nullptr) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  if (OperationTypeFromString(conv_node->operation.type) !=
-      OperationType::kConvolution2D) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-  auto conv_output = graph.FindOutputs(conv_node->id)[0];
 
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(resize_input->id));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(add_second_input->id));
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle,
-                        model_builder->GetTensor(conv_output->id));
+  const ResizeAddConvPattern& p = GetResizeAddConvPattern();
+  const std::optional<SubgraphMatch> match =
+      p.pattern.Match(view, p.resize, first_op_id, is_consumed);
+  if (!match.has_value()) {
+    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
+  }
 
-  OperationDef op_def;
-  op_def.src_tensors.push_back(src0_handle.tensor_desc);
-  op_def.src_tensors.push_back(src1_handle.tensor_desc);
-  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
+  const GraphView::TensorId resize_in_id = *match->Tensor(p.resize_in);
+  const GraphView::TensorId resize_out_id = *match->Tensor(p.resize.output);
+  const GraphView::TensorId add_other_in_id = *match->Tensor(p.add_other_in);
+  const GraphView::TensorId conv_out_id = *match->Tensor(p.conv.output);
+  const GraphView::OpId resize_id = *match->Op(p.resize);
+  const GraphView::OpId add_id = *match->Op(p.add);
+  const GraphView::OpId conv_id = *match->Op(p.conv);
 
-  auto resize_attr =
-      std::any_cast<Resize2DAttributes>(resize_node->operation.attributes);
-  auto conv_attr =
-      std::any_cast<Convolution2DAttributes>(conv_node->operation.attributes);
+  const BHWC resize_in_shape = view.TensorShape(resize_in_id);
+  const BHWC resize_out_shape = view.TensorShape(resize_out_id);
+  if (view.TensorShape(add_other_in_id) != resize_out_shape) {
+    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
+  }
+  if (!IsExternalInputReady(view, add_other_in_id, is_consumed)) {
+    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
+  }
 
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-  bool supported_weights_shape = conv_weights.shape == OHWI(1, 3, 3, 4);
-  if (conv_weights.shape == OHWI(3, 3, 3, 8) ||
-      conv_weights.shape == OHWI(4, 3, 3, 8)) {
+  const auto* resize_attr = match->Attr<Resize2DAttributes>(view, p.resize);
+  const auto* conv_attr = match->Attr<Convolution2DAttributes>(view, p.conv);
+  const BHWC conv_out_shape = view.TensorShape(conv_out_id);
+  const OHWI& weights_shape = conv_attr->GetWeightsShape();
+
+  bool supported_weights_shape = weights_shape == OHWI(1, 3, 3, 4);
+  if (weights_shape == OHWI(3, 3, 3, 8) || weights_shape == OHWI(4, 3, 3, 8)) {
     if (gpu_info.IsAdreno()) {
       supported_weights_shape = true;
     } else if (gpu_info.IsMali()) {
       const bool supported_mali =
           gpu_info.mali_info.generation >= MaliInfo::Gen::kValhallV4;
-      const bool x_div_by_2 = conv_output->tensor.shape.w % 2 == 0;
-      const bool y_div_by_2 = conv_output->tensor.shape.h % 2 == 0;
+      const bool x_div_by_2 = conv_out_shape.w % 2 == 0;
+      const bool y_div_by_2 = conv_out_shape.h % 2 == 0;
       if (supported_mali && x_div_by_2 && y_div_by_2) {
         supported_weights_shape = true;
       }
@@ -933,19 +948,35 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
       supported_weights_shape = true;
     }
   }
-  if (conv_weights.shape == OHWI(3, 3, 3, 16) ||
-      conv_weights.shape == OHWI(4, 3, 3, 16)) {
+  if (weights_shape == OHWI(3, 3, 3, 16) ||
+      weights_shape == OHWI(4, 3, 3, 16)) {
     if (gpu_info.IsMali() && gpu_info.mali_info.IsMaliG2()) {
       supported_weights_shape = true;
     }
   }
-  if (!supported_weights_shape || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
+  if (!supported_weights_shape) {
     return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
   }
 
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src0_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(resize_in_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle src1_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(add_other_in_id)));
+  ABSL_ASSIGN_OR_RETURN(
+      const GpuModelBuilder::TensorHandle dst_handle,
+      model_builder->GetTensor(
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)));
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back(src0_handle.tensor_desc);
+  op_def.src_tensors.push_back(src1_handle.tensor_desc);
+  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
+
+  const auto& conv_weights = GetFloatWeights(*conv_attr);
   const DataType data_type = op_def.src_tensors[0].GetDataType();
   ThinLocalMemory operation;
   if (conv_weights.shape.o != 1) {
@@ -973,14 +1004,14 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
     AddConstantsGpuBuffer(gpu_info, data_type, conv_weights.data,
                           &operation.args_);
   }
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
+  TensorDescriptor bias_tensor_desc = CreateConstantLinearTensorDescriptor(
+      gpu_info, data_type, conv_attr->bias);
   operation.args_.AddObject(
       "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
-  const float scale_factor_x = CalculateResizeScale(
-      resize_input->tensor.shape.w, resize_output->tensor.shape.w, resize_attr);
-  const float scale_factor_y = CalculateResizeScale(
-      resize_input->tensor.shape.h, resize_output->tensor.shape.h, resize_attr);
+  const float scale_factor_x =
+      CalculateResizeScale(resize_in_shape.w, resize_out_shape.w, *resize_attr);
+  const float scale_factor_y =
+      CalculateResizeScale(resize_in_shape.h, resize_out_shape.h, *resize_attr);
   operation.args_.AddFloat("scale_factor_x", scale_factor_x);
   operation.args_.AddFloat("scale_factor_y", scale_factor_y);
   operation.tiling_type_ = ThinLocalMemory::TilingType::kWGFirstTensorPrecise;
@@ -998,12 +1029,22 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
   operation.AddSrcTensor("src_tensor", op_def.src_tensors[0]);
   operation.AddSrcTensor("add_tensor", op_def.src_tensors[1]);
   operation.AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
+
   std::vector<NodeInfo> upload_nodes_info;
-  upload_nodes_info.reserve(upload_nodes.size());
-  for (const auto* node : upload_nodes) {
-    upload_nodes_info.push_back({OperationTypeFromString(node->operation.type),
-                                 node->operation.attributes});
+  auto append_upload_node = [&](GraphView::OpId op_id) {
+    const std::any* raw_attr = view.RawAttr(op_id);
+    upload_nodes_info.push_back(
+        {view.OpType(op_id), raw_attr != nullptr ? *raw_attr : std::any()});
+  };
+  append_upload_node(resize_id);
+  for (const GraphView::OpId qdq_id : match->Ops(p.qdq_after_resize)) {
+    append_upload_node(qdq_id);
   }
+  append_upload_node(add_id);
+  for (const GraphView::OpId qdq_id : match->Ops(p.qdq_after_add)) {
+    append_upload_node(qdq_id);
+  }
+
   switch (operation.tiling_type_) {
     case ThinLocalMemory::TilingType::kWGFirstTensorPrecise: {
       // work_group_size_.x - 2 must be divisible by block_size.x
@@ -1045,9 +1086,9 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
         }
       }
       const bool x_div_by_block =
-          conv_output->tensor.shape.w % operation.block_size_.x == 0;
+          conv_out_shape.w % operation.block_size_.x == 0;
       const bool y_div_by_block =
-          conv_output->tensor.shape.h % operation.block_size_.y == 0;
+          conv_out_shape.h % operation.block_size_.y == 0;
       const bool need_write_check = !x_div_by_block || !y_div_by_block;
       if (conv_i_slices > 1 && operation.work_group_size_.z == 1) {
         operation.code_ = GetCodeWGFirstTensorPrecisePerSlice(
@@ -1095,9 +1136,9 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
           operation.work_group_size_.x * operation.work_group_size_.y);
       operation.args_.AddFloat("tiles_count", tiles_count);
       const bool x_div_by_block =
-          conv_output->tensor.shape.w % operation.block_size_.x == 0;
+          conv_out_shape.w % operation.block_size_.x == 0;
       const bool y_div_by_block =
-          conv_output->tensor.shape.h % operation.block_size_.y == 0;
+          conv_out_shape.h % operation.block_size_.y == 0;
       const bool need_write_check = !x_div_by_block || !y_div_by_block;
       operation.code_ = GetCodeWGSecondTensorPrecise(
           gpu_info, upload_nodes_info, conv_weights.shape,
@@ -1106,8 +1147,7 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
       break;
     }
   }
-  operation.flops_ =
-      GetConvolutionFlops(conv_output->tensor.shape, conv_weights.shape);
+  operation.flops_ = GetConvolutionFlops(conv_out_shape, conv_weights.shape);
   if (gpu_info.IsMali()) {
     operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
@@ -1115,20 +1155,39 @@ absl::Status TryResizeAddConvLocalMemoryFuser(
     operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
 
-  const std::string op_name =
-      absl::StrCat("convolution_2d (+ resize input + add) ", resize_node->id,
-                   " ", add_node->id, " ", conv_node->id);
+  const std::string op_name = absl::StrCat(
+      "convolution_2d (+ resize input + add) ", resize_id, " ", add_id, " ",
+      conv_id);
   model_builder->AddGpuOperation(
-      std::vector<ValueId>({resize_input->id, add_second_input->id}),
-      std::vector<ValueId>({conv_output->id}),
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(resize_in_id),
+          static_cast<GpuModelBuilder::ValueId>(add_other_in_id)},
+      std::vector<GpuModelBuilder::ValueId>{
+          static_cast<GpuModelBuilder::ValueId>(conv_out_id)},
       std::make_unique<ThinLocalMemory>(std::move(operation)), op_name);
 
-  for (auto* node : upload_nodes) {
-    new_consumed_nodes->insert(node->id);
-  }
-  new_consumed_nodes->insert(conv_node->id);
+  *matched_ops = match->matched_ops();
   return absl::OkStatus();
 }
+
+absl::Status TryThinLocalMemoryFuserImpl(
+    const GpuInfo& gpu_info, const GraphView& view, GraphView::OpId first_op_id,
+    absl::FunctionRef<bool(GraphView::OpId)> is_consumed,
+    GpuModelBuilder* model_builder, std::vector<GraphView::OpId>* matched_ops) {
+  if (TryConcatConvLocalMemoryFuserImpl(gpu_info, view, first_op_id,
+                                        is_consumed, model_builder, matched_ops)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (TryResizeAddConvLocalMemoryFuserImpl(
+          gpu_info, view, first_op_id, is_consumed, model_builder, matched_ops)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
+}
+
+}  // namespace
 
 bool IsThinLocalMemoryFuserRecommended(const GpuInfo& gpu_info) {
   return IsConcatConvLocalMemoryFuserRecommended(gpu_info) ||
@@ -1141,520 +1200,18 @@ absl::Status TryThinLocalMemoryFuser(const GpuInfo& gpu_info,
                                      const std::set<NodeId>& consumed_nodes,
                                      std::set<NodeId>* new_consumed_nodes,
                                      GpuModelBuilder* model_builder) {
-  if (TryConcatConvLocalMemoryFuser(gpu_info, graph, first_node_id,
-                                    consumed_nodes, new_consumed_nodes,
-                                    model_builder)
-          .ok()) {
-    return absl::OkStatus();
-  } else if (TryResizeAddConvLocalMemoryFuser(gpu_info, graph, first_node_id,
-                                              consumed_nodes,
-                                              new_consumed_nodes, model_builder)
-                 .ok()) {
-    return absl::OkStatus();
+  GraphFloat32View view(graph);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryThinLocalMemoryFuserImpl(
+      gpu_info, view, first_node_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_nodes.find(static_cast<NodeId>(op_id)) !=
+               consumed_nodes.end();
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_nodes->insert(static_cast<NodeId>(op_id));
   }
-  return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-}
-
-absl::Status TryConcatConvLocalMemoryFuser(
-    const GpuInfo& gpu_info, const ir::IrModel& ir_model,
-    ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
-    absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
-    GpuModelBuilder* model_builder) {
-  // experimental disabled version
-  if (!IsConcatConvLocalMemoryFuserRecommended(gpu_info)) {
-    // performance reason
-    return absl::NotFoundError("ConcatConv not recommended.");
-  }
-
-  auto* concat_op = ir_model.op(first_op_id);
-  if (concat_op == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(concat_op->name) != OperationType::kConcat) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_inputs = concat_op->inputs;
-  if (concat_inputs.size() != 3 ||
-      ir_model.tensor(concat_inputs[0])->desc.GetBHWCShape().c != 1 ||
-      ir_model.tensor(concat_inputs[1])->desc.GetBHWCShape().c != 1 ||
-      ir_model.tensor(concat_inputs[2])->desc.GetBHWCShape().c != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  ABSL_ASSIGN_OR_RETURN(auto src0_handle,
-                        model_builder->GetTensor(concat_inputs[0]));
-  ABSL_ASSIGN_OR_RETURN(auto src1_handle,
-                        model_builder->GetTensor(concat_inputs[1]));
-  ABSL_ASSIGN_OR_RETURN(auto src2_handle,
-                        model_builder->GetTensor(concat_inputs[2]));
-  const auto& src0_td = src0_handle.tensor_desc;
-  const auto& src1_td = src1_handle.tensor_desc;
-  const auto& src2_td = src2_handle.tensor_desc;
-  if (!src0_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src0_td.SupportsZeroClamp(Axis::kHeight, gpu_info) ||
-      !src1_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src1_td.SupportsZeroClamp(Axis::kHeight, gpu_info) ||
-      !src2_td.SupportsZeroClamp(Axis::kWidth, gpu_info) ||
-      !src2_td.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_output = concat_op->outputs[0];
-  // The fused kernel only writes the convolution output, so the CONCAT output
-  // disappears from the model. Being a graph output does not add a consumer, so
-  // the consumer check below does not catch this.
-  if (ir_model.IsGraphOutput(concat_output)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto concat_consumers = ir_model.FindConsumers(concat_output);
-  if (concat_consumers.size() != 1) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto* conv_op = concat_consumers[0];
-  if (conv_op == nullptr) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  if (OperationTypeFromString(conv_op->name) != OperationType::kConvolution2D) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-  auto conv_output = conv_op->outputs[0];
-
-  OperationDef op_def;
-  op_def.src_tensors.push_back(src0_td);
-  op_def.src_tensors.push_back(src1_td);
-  op_def.src_tensors.push_back(src2_td);
-  ABSL_ASSIGN_OR_RETURN(auto dst_handle, model_builder->GetTensor(conv_output));
-  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
-
-  auto concat_attr = std::any_cast<ConcatAttributes>(concat_op->attr);
-  if (concat_attr.axis != Axis::kChannels) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const auto conv_attr = std::any_cast<Convolution2DAttributes>(conv_op->attr);
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-
-  if (conv_weights.shape != OHWI(4, 3, 3, 3) || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
-    return absl::NotFoundError("ConcatConv not suitable.");
-  }
-
-  const DataType data_type = op_def.src_tensors[0].GetDataType();
-
-  ThinLocalMemory operation;
-  std::vector<float> weights_reordered(4 * 3 * 3 * 3);
-  for (int i = 0; i < 3; ++i) {
-    for (int ky = 0; ky < 3; ++ky) {
-      for (int kx = 0; kx < 3; ++kx) {
-        for (int o = 0; o < 4; ++o) {
-          int w_index = conv_weights.shape.LinearIndex({o, ky, kx, i});
-          float w_val = conv_weights.data[w_index];
-          weights_reordered[((ky * 3 + kx) * 3 + i) * 4 + o] = w_val;
-        }
-      }
-    }
-  }
-  AddConstantsGpuBuffer(gpu_info, data_type, weights_reordered,
-                        &operation.args_);
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
-  operation.args_.AddObject(
-      "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
-  operation.AddSrcTensor("src_tensor0", op_def.src_tensors[0]);
-  operation.AddSrcTensor("src_tensor1", op_def.src_tensors[1]);
-  operation.AddSrcTensor("src_tensor2", op_def.src_tensors[2]);
-  operation.AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
-
-  operation.tiling_type_ = ThinLocalMemory::TilingType::kWGSecondTensorPrecise;
-
-  switch (operation.tiling_type_) {
-    case ThinLocalMemory::TilingType::kWGFirstTensorPrecise: {
-      operation.work_group_size_ = int3(16, 16, 1);
-      operation.block_size_ = int2(2, 2);
-      const bool x_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().w %
-              operation.block_size_.x ==
-          0;
-      const bool y_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().h %
-              operation.block_size_.y ==
-          0;
-      const bool need_write_check = !x_div_by_block || !y_div_by_block;
-      operation.code_ = GetCodeWGFirstTensorPrecise(
-          gpu_info, {{OperationType::kConcat, concat_op->attr}},
-          conv_weights.shape, operation.work_group_size_, data_type,
-          operation.block_size_, need_write_check);
-      break;
-    }
-    case ThinLocalMemory::TilingType::kWGSecondTensorPrecise: {
-      operation.work_group_size_ = int3(16, 16, 1);
-      operation.block_size_ = int2(2, 2);
-      const int local_mem_size_x =
-          operation.work_group_size_.x * operation.block_size_.x + 2;
-      const int local_mem_size_y =
-          operation.work_group_size_.y * operation.block_size_.y + 2;
-      const int tiles_count = DivideRoundUp(
-          local_mem_size_x * local_mem_size_y,
-          operation.work_group_size_.x * operation.work_group_size_.y);
-      operation.args_.AddFloat("tiles_count", tiles_count);
-      const bool x_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().w %
-              operation.block_size_.x ==
-          0;
-      const bool y_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().h %
-              operation.block_size_.y ==
-          0;
-      const bool need_write_check = !x_div_by_block || !y_div_by_block;
-      operation.code_ = GetCodeWGSecondTensorPrecise(
-          gpu_info, {{OperationType::kConcat, concat_op->attr}},
-          conv_weights.shape, operation.work_group_size_, data_type,
-          operation.block_size_, need_write_check);
-      break;
-    }
-  }
-
-  operation.flops_ = GetConvolutionFlops(
-      ir_model.tensor(conv_output)->desc.GetBHWCShape(), conv_weights.shape);
-  if (gpu_info.IsMali() || gpu_info.IsPowerVR()) {
-    operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
-  }
-  const std::string op_name = absl::StrCat("convolution_2d (+ concat input) ",
-                                           concat_op->id, " ", conv_op->id);
-  model_builder->AddGpuOperation(
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(concat_inputs[0]),
-           static_cast<GpuModelBuilder::ValueId>(concat_inputs[1]),
-           static_cast<GpuModelBuilder::ValueId>(concat_inputs[2])}),
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(conv_output)}),
-      std::make_unique<ThinLocalMemory>(std::move(operation)), op_name);
-
-  new_consumed_ops->insert(concat_op->id);
-  new_consumed_ops->insert(conv_op->id);
-  return absl::OkStatus();
-}
-
-absl::Status TryResizeAddConvLocalMemoryFuser(
-    const GpuInfo& gpu_info, const ir::IrModel& ir_model,
-    ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
-    absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
-    GpuModelBuilder* model_builder) {
-  if (!IsResizeAddConvLocalMemoryFuserRecommended(gpu_info)) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not recommended.");
-  }
-  auto* resize_op = ir_model.op(first_op_id);
-  if (resize_op == nullptr ||
-      OperationTypeFromString(resize_op->name) != OperationType::kResize) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 1");
-  }
-  auto resize_input = resize_op->inputs[0];
-  auto resize_output = resize_op->outputs[0];
-  auto resize_consumers = ir_model.FindConsumers(resize_output);
-  std::vector<const ir::IrOp*> upload_ops = {resize_op};
-  while (HasSingleQuantizeAndDequantizeConsumer(ir_model, resize_output,
-                                                resize_consumers)) {
-    upload_ops.push_back(resize_consumers[0]);
-    resize_output = resize_consumers[0]->outputs[0];
-    resize_consumers = ir_model.FindConsumers(resize_output);
-  }
-  if (resize_consumers.size() != 1) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 2");
-  }
-  auto* add_op = resize_consumers[0];
-  if (add_op == nullptr ||
-      OperationTypeFromString(add_op->name) != OperationType::kAdd) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 3");
-  }
-  auto add_inputs = add_op->inputs;
-  // The fused kernel reads two runtime tensors. An ADD whose second operand was
-  // folded into its attributes (e.g. a broadcast constant) only has one input,
-  // so the pattern does not apply.
-  if (add_inputs.size() != 2) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 3.1");
-  }
-  auto add_second_input =
-      add_inputs[0] == resize_output ? add_inputs[1] : add_inputs[0];
-  upload_ops.push_back(add_op);
-  auto add_output_id = add_op->outputs[0];
-  auto add_consumers = ir_model.FindConsumers(add_output_id);
-  while (HasSingleQuantizeAndDequantizeConsumer(ir_model, add_output_id,
-                                                add_consumers)) {
-    upload_ops.push_back(add_consumers[0]);
-    add_output_id = add_consumers[0]->outputs[0];
-    add_consumers = ir_model.FindConsumers(add_output_id);
-  }
-  if (add_consumers.size() != 1) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 4");
-  }
-  // The fused kernel only writes the convolution output, so the RESIZE and ADD
-  // outputs disappear from the model. Being a graph output does not add a
-  // consumer, so the consumer checks above do not catch this: bail out or the
-  // model would advertise an output that no kernel ever writes.
-  if (ir_model.IsGraphOutput(resize_output) ||
-      ir_model.IsGraphOutput(add_output_id)) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 4.1");
-  }
-  auto* conv_op = add_consumers[0];
-  if (conv_op == nullptr ||
-      OperationTypeFromString(conv_op->name) != OperationType::kConvolution2D) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. 5");
-  }
-  auto conv_output = conv_op->outputs[0];
-
-  auto status1 = model_builder->GetTensor(resize_input);
-  if (!status1.ok()) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. GetTensor1");
-  }
-  auto src0_handle = status1.value();
-
-  auto status2 = model_builder->GetTensor(add_second_input);
-  if (!status2.ok()) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. GetTensor2");
-  }
-  auto src1_handle = status2.value();
-
-  auto status3 = model_builder->GetTensor(conv_output);
-  if (!status3.ok()) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable. GetTensor3");
-  }
-  auto dst_handle = status3.value();
-
-  OperationDef op_def;
-  op_def.src_tensors.push_back(src0_handle.tensor_desc);
-  op_def.src_tensors.push_back(src1_handle.tensor_desc);
-  op_def.dst_tensors.push_back(dst_handle.tensor_desc);
-
-  auto resize_attr = std::any_cast<Resize2DAttributes>(resize_op->attr);
-  auto conv_attr = std::any_cast<Convolution2DAttributes>(conv_op->attr);
-
-  const auto& conv_weights = GetFloatWeights(conv_attr);
-  bool supported_weights_shape = conv_weights.shape == OHWI(1, 3, 3, 4);
-  if (conv_weights.shape == OHWI(3, 3, 3, 8) ||
-      conv_weights.shape == OHWI(4, 3, 3, 8)) {
-    if (gpu_info.IsAdreno()) {
-      supported_weights_shape = true;
-    } else if (gpu_info.IsMali()) {
-      const bool supported_mali =
-          gpu_info.mali_info.generation >= MaliInfo::Gen::kValhallV4;
-      const bool x_div_by_2 =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().w % 2 == 0;
-      const bool y_div_by_2 =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().h % 2 == 0;
-      if (supported_mali && x_div_by_2 && y_div_by_2) {
-        supported_weights_shape = true;
-      }
-    } else if (gpu_info.IsApple()) {
-      supported_weights_shape = true;
-    } else if (gpu_info.IsPowerVR()) {
-      supported_weights_shape = true;
-    }
-  }
-  if (conv_weights.shape == OHWI(3, 3, 3, 16) ||
-      conv_weights.shape == OHWI(4, 3, 3, 16)) {
-    if (gpu_info.IsMali() && gpu_info.mali_info.IsMaliG2()) {
-      supported_weights_shape = true;
-    }
-  }
-  if (!supported_weights_shape || conv_attr.strides != HW(1, 1) ||
-      conv_attr.dilations != HW(1, 1) ||
-      conv_attr.padding.prepended != HW(1, 1) ||
-      conv_attr.padding.appended != HW(1, 1)) {
-    return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
-  }
-
-  const DataType data_type = op_def.src_tensors[0].GetDataType();
-  ThinLocalMemory operation;
-  if (conv_weights.shape.o != 1) {
-    const int dst_ch_aligned = AlignByN(conv_weights.shape.o, 4);
-    std::vector<float> weights_reordered(dst_ch_aligned * conv_weights.shape.h *
-                                             conv_weights.shape.w *
-                                             conv_weights.shape.i,
-                                         0.0f);
-    for (int i = 0; i < conv_weights.shape.i; ++i) {
-      for (int ky = 0; ky < 3; ++ky) {
-        for (int kx = 0; kx < 3; ++kx) {
-          for (int o = 0; o < conv_weights.shape.o; ++o) {
-            int w_index = conv_weights.shape.LinearIndex({o, ky, kx, i});
-            float w_val = conv_weights.data[w_index];
-            weights_reordered[((ky * 3 + kx) * conv_weights.shape.i + i) *
-                                  dst_ch_aligned +
-                              o] = w_val;
-          }
-        }
-      }
-    }
-    AddConstantsGpuBuffer(gpu_info, data_type, weights_reordered,
-                          &operation.args_);
-  } else if (conv_weights.shape == OHWI(1, 3, 3, 4)) {
-    AddConstantsGpuBuffer(gpu_info, data_type, conv_weights.data,
-                          &operation.args_);
-  }
-  TensorDescriptor bias_tensor_desc =
-      CreateConstantLinearTensorDescriptor(gpu_info, data_type, conv_attr.bias);
-  operation.args_.AddObject(
-      "bias", std::make_unique<TensorDescriptor>(std::move(bias_tensor_desc)));
-  const float scale_factor_x = CalculateResizeScale(
-      ir_model.tensor(resize_input)->desc.GetBHWCShape().w,
-      ir_model.tensor(resize_output)->desc.GetBHWCShape().w, resize_attr);
-  const float scale_factor_y = CalculateResizeScale(
-      ir_model.tensor(resize_input)->desc.GetBHWCShape().h,
-      ir_model.tensor(resize_output)->desc.GetBHWCShape().h, resize_attr);
-  operation.args_.AddFloat("scale_factor_x", scale_factor_x);
-  operation.args_.AddFloat("scale_factor_y", scale_factor_y);
-  operation.tiling_type_ = ThinLocalMemory::TilingType::kWGFirstTensorPrecise;
-  const int conv_i_slices = DivideRoundUp(conv_weights.shape.i, 4);
-  if (gpu_info.IsMali()) {
-    operation.tiling_type_ =
-        conv_i_slices == 4
-            ? ThinLocalMemory::TilingType::kWGFirstTensorPrecise
-            : ThinLocalMemory::TilingType::kWGSecondTensorPrecise;
-  }
-  if (conv_i_slices == 2 && gpu_info.IsApple()) {
-    operation.tiling_type_ =
-        ThinLocalMemory::TilingType::kWGSecondTensorPrecise;
-  }
-  operation.AddSrcTensor("src_tensor", op_def.src_tensors[0]);
-  operation.AddSrcTensor("add_tensor", op_def.src_tensors[1]);
-  operation.AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
-  std::vector<NodeInfo> upload_ops_info;
-  upload_ops_info.reserve(upload_ops.size());
-  for (const auto* op : upload_ops) {
-    upload_ops_info.push_back({OperationTypeFromString(op->name), op->attr});
-  }
-
-  switch (operation.tiling_type_) {
-    case ThinLocalMemory::TilingType::kWGFirstTensorPrecise: {
-      operation.work_group_size_ = int3(32, 16, 1);
-      operation.block_size_ = int2(1, 1);
-      if (gpu_info.IsMali()) {
-        if (conv_i_slices == 1) {
-          operation.block_size_ = int2(2, 2);
-          operation.work_group_size_ = int3(18, 18, 1);
-        } else if (conv_i_slices == 2) {
-          operation.block_size_ = int2(2, 1);
-          operation.work_group_size_ = int3(18, 18, 2);
-        } else if (conv_i_slices == 4) {
-          operation.block_size_ = int2(1, 2);
-          operation.work_group_size_ = int3(18, 14, 1);
-        }
-      }
-      if (gpu_info.IsAdreno()) {
-        if (conv_i_slices == 1) {
-          operation.block_size_ = int2(2, 2);
-          operation.work_group_size_ = data_type == DataType::kFloat16
-                                           ? int3(32, 16, 1)
-                                           : int3(16, 16, 1);
-        } else if (conv_i_slices == 2) {
-          operation.block_size_ = int2(2, 1);
-          operation.work_group_size_ = data_type == DataType::kFloat16
-                                           ? int3(18, 16, 2)
-                                           : int3(18, 8, 2);
-        }
-      }
-      if (gpu_info.IsPowerVR()) {
-        if (conv_i_slices == 1) {
-          operation.work_group_size_ = int3(18, 18, 1);
-          operation.block_size_ = int2(2, 2);
-        } else if (conv_i_slices == 2) {
-          operation.work_group_size_ = int3(12, 10, 2);
-          operation.block_size_ = int2(1, 1);
-        }
-      }
-      const bool x_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().w %
-              operation.block_size_.x ==
-          0;
-      const bool y_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().h %
-              operation.block_size_.y ==
-          0;
-      const bool need_write_check = !x_div_by_block || !y_div_by_block;
-      if (conv_i_slices > 1 && operation.work_group_size_.z == 1) {
-        operation.code_ = GetCodeWGFirstTensorPrecisePerSlice(
-            gpu_info, upload_ops_info, conv_weights.shape,
-            operation.work_group_size_, data_type, operation.block_size_,
-            need_write_check, &operation.args_);
-      } else {
-        operation.code_ = GetCodeWGFirstTensorPrecise(
-            gpu_info, upload_ops_info, conv_weights.shape,
-            operation.work_group_size_, data_type, operation.block_size_,
-            need_write_check, &operation.args_);
-      }
-      break;
-    }
-    case ThinLocalMemory::TilingType::kWGSecondTensorPrecise: {
-      operation.work_group_size_ = int3(32, 16, 1);
-      operation.block_size_ = int2(1, 1);
-      if (gpu_info.IsMali()) {
-        if (gpu_info.mali_info.IsValhallGen2()) {
-          operation.work_group_size_ = int3(16, 8, 1);
-          operation.block_size_ = int2(2, 2);
-        } else {
-          if (conv_i_slices == 1) {
-            operation.work_group_size_ = int3(16, 16, 1);
-            operation.block_size_ = int2(2, 2);
-          } else if (conv_i_slices == 2) {
-            operation.block_size_ = int2(2, 2);
-            operation.work_group_size_ = int3(16, 8, 1);
-          } else if (conv_i_slices == 4) {
-            operation.block_size_ = int2(1, 1);
-            operation.work_group_size_ = int3(24, 16, 1);
-          }
-        }
-      }
-      if (gpu_info.IsApple()) {
-        operation.work_group_size_ = int3(16, 8, 1);
-        operation.block_size_ = int2(2, 2);
-      }
-      const int local_mem_size_x =
-          operation.work_group_size_.x * operation.block_size_.x + 2;
-      const int local_mem_size_y =
-          operation.work_group_size_.y * operation.block_size_.y + 2;
-      const int tiles_count = DivideRoundUp(
-          local_mem_size_x * local_mem_size_y * conv_i_slices,
-          operation.work_group_size_.x * operation.work_group_size_.y);
-      operation.args_.AddFloat("tiles_count", tiles_count);
-      const bool x_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().w %
-              operation.block_size_.x ==
-          0;
-      const bool y_div_by_block =
-          ir_model.tensor(conv_output)->desc.GetBHWCShape().h %
-              operation.block_size_.y ==
-          0;
-      const bool need_write_check = !x_div_by_block || !y_div_by_block;
-      operation.code_ = GetCodeWGSecondTensorPrecise(
-          gpu_info, upload_ops_info, conv_weights.shape,
-          operation.work_group_size_, data_type, operation.block_size_,
-          need_write_check, &operation.args_);
-      break;
-    }
-  }
-  operation.flops_ = GetConvolutionFlops(
-      ir_model.tensor(conv_output)->desc.GetBHWCShape(), conv_weights.shape);
-  if (gpu_info.IsMali()) {
-    operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
-  }
-  if (gpu_info.IsPowerVR()) {
-    operation.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
-  }
-
-  const std::string op_name =
-      absl::StrCat("convolution_2d (+ resize input + add) ", resize_op->id, " ",
-                   add_op->id, " ", conv_op->id);
-  model_builder->AddGpuOperation(
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(resize_input),
-           static_cast<GpuModelBuilder::ValueId>(add_second_input)}),
-      std::vector<GpuModelBuilder::ValueId>(
-          {static_cast<GpuModelBuilder::ValueId>(conv_output)}),
-      std::make_unique<ThinLocalMemory>(std::move(operation)), op_name);
-
-  for (const auto* op : upload_ops) {
-    new_consumed_ops->insert(op->id);
-  }
-  new_consumed_ops->insert(conv_op->id);
   return absl::OkStatus();
 }
 
@@ -1663,18 +1220,18 @@ absl::Status TryThinLocalMemoryFuser(
     ir::IrOpId first_op_id, const absl::flat_hash_set<ir::IrOpId>& consumed_ops,
     absl::flat_hash_set<ir::IrOpId>* new_consumed_ops,
     GpuModelBuilder* model_builder) {
-  if (TryConcatConvLocalMemoryFuser(gpu_info, ir_model, first_op_id,
-                                    consumed_ops, new_consumed_ops,
-                                    model_builder)
-          .ok()) {
-    return absl::OkStatus();
-  } else if (TryResizeAddConvLocalMemoryFuser(gpu_info, ir_model, first_op_id,
-                                              consumed_ops, new_consumed_ops,
-                                              model_builder)
-                 .ok()) {
-    return absl::OkStatus();
+  IrModelView view(ir_model);
+  std::vector<GraphView::OpId> matched_ops;
+  ABSL_RETURN_IF_ERROR(TryThinLocalMemoryFuserImpl(
+      gpu_info, view, first_op_id,
+      [&](GraphView::OpId op_id) {
+        return consumed_ops.contains(static_cast<ir::IrOpId>(op_id));
+      },
+      model_builder, &matched_ops));
+  for (const GraphView::OpId op_id : matched_ops) {
+    new_consumed_ops->insert(static_cast<ir::IrOpId>(op_id));
   }
-  return absl::NotFoundError("ThinLocalMemoryFuser not suitable.");
+  return absl::OkStatus();
 }
 
 }  // namespace ml_drift
