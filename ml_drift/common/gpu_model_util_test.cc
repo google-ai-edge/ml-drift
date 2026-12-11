@@ -823,5 +823,29 @@ TEST(GpuModelUtilTest,
   EXPECT_THAT(GetBatchSizes(batches), ::testing::ElementsAre(1, 2, 1));
 }
 
+TEST(GpuModelUtilTest, IsGpuWeightsPreparationSupported) {
+  auto make_info = [](GpuVendor vendor, GpuApi api) {
+    GpuInfo info;
+    info.vendor = vendor;
+    info.gpu_api = api;
+    return info;
+  };
+
+  EXPECT_TRUE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kMali, GpuApi::kOpenCl)));
+  EXPECT_TRUE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kMali, GpuApi::kWebGpu)));
+  EXPECT_FALSE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kMali, GpuApi::kVulkan)));
+  EXPECT_FALSE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kMali, GpuApi::kOpenGl)));
+
+  EXPECT_TRUE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kQualcomm, GpuApi::kOpenCl)));
+  EXPECT_FALSE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kPowerVR, GpuApi::kOpenCl)));
+  EXPECT_FALSE(WeightsManager::IsGpuWeightsPreparationSupported(
+      make_info(GpuVendor::kBroadcom, GpuApi::kOpenCl)));
+}
 }  // namespace
 }  // namespace ml_drift
