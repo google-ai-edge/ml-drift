@@ -61,6 +61,15 @@ absl::Status PaddingBigTest(TestExecutionEnvironment& env, DataType data_type,
 absl::Status PaddingBatchedBigTest(TestExecutionEnvironment& env,
                                    DataType data_type,
                                    TensorStorageType storage);
+absl::Status PaddingUnitBatchToBatchedTest(TestExecutionEnvironment& env,
+                                           DataType data_type,
+                                           TensorStorageType storage);
+absl::Status PaddingUnitBatchToBatchedConstValuesTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage);
+absl::Status PaddingUnitBatchBigTest(TestExecutionEnvironment& env,
+                                     DataType data_type,
+                                     TensorStorageType storage);
 
 }  // namespace ml_drift
 

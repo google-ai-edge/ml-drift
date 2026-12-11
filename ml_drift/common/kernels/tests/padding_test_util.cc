@@ -421,4 +421,77 @@ absl::Status PaddingBatchedBigTest(TestExecutionEnvironment& env,
   return PaddingTest(env, attr, src_tensor, op_def);
 }
 
+absl::Status PaddingUnitBatchToBatchedTest(TestExecutionEnvironment& env,
+                                           DataType data_type,
+                                           TensorStorageType storage) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {1.0f, 2.0f, 3.0f, 4.0f};
+
+  PadAttributes attr;
+  attr.prepended = BHWC(1, 0, 0, 0);
+  attr.appended = BHWC(2, 0, 0, 0);
+
+  const float eps = data_type == DataType::kFloat32 ? 1e-6f : 1e-3f;
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation =
+      CreatePadding(env.GetGpuInfo(), op_def, attr, src_tensor.shape.c);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(4, 2, 1, 2), &dst_tensor));
+  EXPECT_THAT(dst_tensor.data,
+              Pointwise(FloatNear(eps),
+                        {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 0.0f,
+                         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
+  return absl::OkStatus();
+}
+
+absl::Status PaddingUnitBatchToBatchedConstValuesTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {1.0f, 2.0f, 3.0f, 4.0f};
+
+  PadAttributes attr;
+  attr.prepended = BHWC(1, 0, 0, 0);
+  attr.appended = BHWC(1, 0, 0, 0);
+  attr.constant_values = 5;
+
+  const float eps = data_type == DataType::kFloat32 ? 1e-6f : 1e-3f;
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation =
+      CreatePadding(env.GetGpuInfo(), op_def, attr, src_tensor.shape.c);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(3, 2, 1, 2), &dst_tensor));
+  EXPECT_THAT(dst_tensor.data,
+              Pointwise(FloatNear(eps), {5.0f, 5.0f, 5.0f, 5.0f, 1.0f, 2.0f,
+                                         3.0f, 4.0f, 5.0f, 5.0f, 5.0f, 5.0f}));
+  return absl::OkStatus();
+}
+
+absl::Status PaddingUnitBatchBigTest(TestExecutionEnvironment& env,
+                                     DataType data_type,
+                                     TensorStorageType storage) {
+  PadAttributes attr;
+  attr.prepended = BHWC(2, 3, 2, 1);
+  attr.appended = BHWC(1, 5, 4, 3);
+
+  auto src_shape = BHWC(1, 7, 3, 5);
+
+  TensorFloat32 src_tensor = MakeSyntheticTensor(src_shape);
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWC});
+  return PaddingTest(env, attr, src_tensor, op_def);
+}
+
 }  // namespace ml_drift

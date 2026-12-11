@@ -106,11 +106,15 @@ std::string GetPaddingCode(const GpuInfo& gpu_info, const OperationDef& op_def,
   } else {
     c += "  bool inside_x = s_x >= 0 && s_x < args.src_tensor.Width();\n";
     c += "  bool inside_y = s_y >= 0 && s_y < args.src_tensor.Height();\n";
+    std::string inside_cond = "inside_x && inside_y";
     if (op_def.src_tensors[0].HasAxis(Axis::kBatch)) {
-      c += "  inside_y = inside_y && (s_b >= 0 && s_b < "
-           "args.src_tensor.Batch());\n";
+      c += "  bool inside_b = s_b >= 0 && s_b < args.src_tensor.Batch();\n";
+      inside_cond += " && inside_b";
+    } else if (op_def.dst_tensors[0].HasAxis(Axis::kBatch)) {
+      c += "  bool inside_b = B == args.prepended_w;\n";
+      inside_cond += " && inside_b";
     }
-    c += "  if (inside_x && inside_y) {\n";
+    c += "  if (" + inside_cond + ") {\n";
     if (attr.prepended.c == 0 && attr.appended.c == 0) {
       // optimized case
       c += "    result = args.src_tensor.Read(s_x, s_y, Z);\n";

@@ -143,6 +143,31 @@ TEST_P(PaddingFloatTest, PaddingBatchedBigTest) {
   ABSL_ASSERT_OK(PaddingBatchedBigTest(*exec_env, data_type(), storage()));
 }
 
+TEST_P(PaddingFloatTest, PaddingUnitBatchToBatchedTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(PaddingUnitBatchToBatchedTest(*exec_env, data_type(), storage()));
+}
+
+TEST_P(PaddingFloatTest, PaddingUnitBatchToBatchedConstValuesTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(PaddingUnitBatchToBatchedConstValuesTest(*exec_env, data_type(),
+                                                     storage()));
+}
+
+TEST_P(PaddingFloatTest, PaddingUnitBatchBigTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(PaddingUnitBatchBigTest(*exec_env, data_type(), storage()));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     PaddingFloatTestSuite, PaddingFloatTest,
     Combine(ValuesIn(GetFloatTypes()), ValuesIn(GetTensorStoragesTypes())),
