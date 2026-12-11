@@ -110,14 +110,15 @@ absl::Status ConvWaveMatrix1x1ShapeTest(TestExecutionEnvironment& env,
 absl::Status ConvWaveMatrix1x1Test(TestExecutionEnvironment& env,
                                    CalculationsPrecision precision,
                                    TensorStorageType storage) {
-  // The last three shapes cover other Intel FP16 tiles than the first one.
+  // The other shapes cover other Intel FP16 tiles than the first one. The last
+  // two leave padded waves in the last work-group, with 8 and 12 dst slices
+  // per thread.
   const struct {
     BHWC src_shape;
     int dst_channels;
-  } kShapes[] = {{BHWC(1, 32, 32, 256), 256},
-                 {BHWC(1, 4, 4, 64), 96},
-                 {BHWC(1, 56, 56, 64), 96},
-                 {BHWC(1, 28, 28, 64), 160}};
+  } kShapes[] = {{BHWC(1, 32, 32, 256), 256}, {BHWC(1, 4, 4, 64), 96},
+                 {BHWC(1, 56, 56, 64), 96},   {BHWC(1, 28, 28, 64), 160},
+                 {BHWC(1, 28, 28, 64), 224},  {BHWC(1, 24, 24, 64), 672}};
   for (const auto& shape : kShapes) {
     ABSL_RETURN_IF_ERROR(ConvWaveMatrix1x1ShapeTest(
         env, precision, storage, shape.src_shape, shape.dst_channels));
