@@ -206,10 +206,10 @@ std::optional<bool> UseFusedSoftmaxWithBatchedMatMulExperimental(
     return std::nullopt;
   }
 
-  // TODO: Search for the following parameters.
-  //  - softmax_input_shape.c
-  //  - precision
-  return std::nullopt;
+  if (precision == CalculationsPrecision::kF16) {
+    return softmax_input_shape.c >= 8192;
+  }
+  return true;
 }
 
 }  // namespace
