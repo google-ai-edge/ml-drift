@@ -402,6 +402,48 @@ TEST_P(ConvWaveMatrixFloatTest, ConvWaveMatrixExternalGroupedWi4NoZpTest) {
   ABSL_ASSERT_OK(status);
 }
 
+TEST_P(ConvWaveMatrixFloatTest,
+       ConvWaveMatrixExternalGroupedWi4MultiSpatialTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  const BHWC src_shape(1, 1, 260, 64);
+  const int dst_channels = 2048;
+  auto status = ConvWaveMatrixExternalWi4Test(*exec_env, precision(), storage(),
+                                              src_shape, dst_channels,
+                                              /*batched_weights=*/false,
+                                              /*group_size=*/32,
+                                              /*has_zero_point=*/true);
+  if (!status.ok() &&
+      absl::StrContains(status.message(), exec_env->SkipTestMessage())) {
+    GTEST_SKIP() << status.message();
+  }
+  ABSL_ASSERT_OK(status);
+}
+
+TEST_P(ConvWaveMatrixFloatTest,
+       ConvWaveMatrixExternalGroupedWi4NoZpMultiSpatialTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  const BHWC src_shape(1, 1, 514, 64);
+  const int dst_channels = 4096;
+  auto status = ConvWaveMatrixExternalWi4Test(*exec_env, precision(), storage(),
+                                              src_shape, dst_channels,
+                                              /*batched_weights=*/false,
+                                              /*group_size=*/32,
+                                              /*has_zero_point=*/false);
+  if (!status.ok() &&
+      absl::StrContains(status.message(), exec_env->SkipTestMessage())) {
+    GTEST_SKIP() << status.message();
+  }
+  ABSL_ASSERT_OK(status);
+}
+
 TEST_P(ConvWaveMatrixFloatTest, ConvWaveMatrixExternalWi2Test) {
   const DataType data_type = DeduceDataTypeFromPrecision(precision());
   if (!exec_env->IsStorageSupported(storage(), data_type)) {
