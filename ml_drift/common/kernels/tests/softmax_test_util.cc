@@ -779,4 +779,36 @@ absl::Status Softmax1x15DTest(TestExecutionEnvironment& env, DataType data_type,
   return absl::OkStatus();
 }
 
+void Softmax1x1SubgroupCodegenUsesSubgroupIdsTest() {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  gpu_info.webgpu_info.supports_subgroups = true;
+  gpu_info.webgpu_info.supports_subgroup_id = true;
+  gpu_info.webgpu_info.min_subgroup_size = 32;
+  gpu_info.webgpu_info.max_subgroup_size = 32;
+  gpu_info.webgpu_info.max_compute_workgroup_size_x = 1024;
+  gpu_info.webgpu_info.max_compute_workgroup_size_y = 1024;
+  gpu_info.webgpu_info.max_compute_workgroup_size_z = 64;
+  gpu_info.webgpu_info.max_compute_invocations_per_workgroup = 1024;
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back(
+      {DataType::kFloat16, TensorStorageType::kBuffer, Layout::kHWC});
+  op_def.dst_tensors.push_back(
+      {DataType::kFloat16, TensorStorageType::kBuffer, Layout::kHWC});
+
+  Softmax1x1 op = CreateSoftmax1x1(op_def, gpu_info, BHWC(1, 1, 1, 4096));
+  EXPECT_NE(op.code_.find("ucl::GetSubGroupLocalId() == 0"), std::string::npos);
+  EXPECT_NE(op.code_.find("loc_mem[ucl::GetSubGroupId()]"), std::string::npos);
+  EXPECT_EQ(op.code_.find("tid %"), std::string::npos);
+  EXPECT_EQ(op.code_.find("tid /"), std::string::npos);
+
+  // Without WGSL subgroup_id, multi-warp Softmax1x1 must fall back without
+  // emitting GetSubGroupId.
+  gpu_info.webgpu_info.supports_subgroup_id = false;
+  Softmax1x1 fallback_op =
+      CreateSoftmax1x1(op_def, gpu_info, BHWC(1, 1, 1, 4096));
+  EXPECT_EQ(fallback_op.code_.find("GetSubGroupId"), std::string::npos);
+}
+
 }  // namespace ml_drift

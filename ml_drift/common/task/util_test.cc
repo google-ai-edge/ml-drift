@@ -263,4 +263,44 @@ TEST(ParseSystemFunction, TestSubGroupShuffleDown) {
   EXPECT_EQ(result, "subgroupShuffleDown(a, 4u)");
 }
 
+TEST(ParseSystemFunction, TestSubGroupReduceMax) {
+  std::string result;
+  GpuInfo gpu_info;
+  EXPECT_EQ(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {}, {}, &result),
+      absl::NotFoundError("SubGroupReduceMax must have 1 argument"));
+  EXPECT_EQ(PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"},
+                                  {"float"}, &result),
+            absl::NotFoundError("SubGroupReduceMax must have 1 argument"));
+  EXPECT_EQ(PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {},
+                                  &result),
+            absl::UnimplementedError(
+                "No support of SubGroupReduceMax in this API."));
+
+  gpu_info.gpu_api = GpuApi::kOpenCl;
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {}, &result));
+  EXPECT_EQ(result, "sub_group_reduce_max(a)");
+
+  gpu_info.gpu_api = GpuApi::kMetal;
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {}, &result));
+  EXPECT_EQ(result, "simd_max(a)");
+
+  gpu_info.gpu_api = GpuApi::kVulkan;
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {}, &result));
+  EXPECT_EQ(result, "subgroupMax(a)");
+
+  gpu_info.gpu_api = GpuApi::kOpenGl;
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {}, &result));
+  EXPECT_EQ(result, "subgroupMax(a)");
+
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(gpu_info, "SubGroupReduceMax", {"a"}, {}, &result));
+  EXPECT_EQ(result, "subgroupMax(a)");
+}
+
 }  // namespace ml_drift

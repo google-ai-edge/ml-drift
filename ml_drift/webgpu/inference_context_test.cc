@@ -563,6 +563,73 @@ TEST_F(InferenceContextTest, SubgroupIdBlocklistedFallbackTest) {
       EXPECT_NEAR(v, src_ch * 0.25f, 1e-2f);
     }
   }
+  // Run 256-channel Softmax and verify probabilities sum to 1.0f.
+  {
+    CreateGpuModelInfo create_info = {
+        .precision = CalculationsPrecision::kF32,
+        .storage_type = TensorStorageType::kBuffer,
+    };
+    const int ch = 256;
+    GpuModelBuilder builder(local_env.GetInfo(), create_info.hints,
+                            create_info.precision, create_info.storage_type);
+    auto in = builder.AddTensor(BHWC(1, 1, 1, ch), DataType::kFloat32);
+    auto out = builder.Softmax(in);
+    GpuModel gpu_model;
+    ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{in.id},
+                                       std::vector<uint32_t>{out.id},
+                                       &gpu_model));
+
+    InferenceContext local_ctx;
+    ABSL_ASSERT_OK(
+        local_ctx.InitFromGpuModel(local_env, create_info, &gpu_model));
+    TensorFloat32 src_tensor;
+    src_tensor.shape = BHWC(1, 1, 1, ch);
+    src_tensor.data.resize(ch);
+    for (int i = 0; i < ch; ++i) {
+      src_tensor.data[i] = static_cast<float>(i % 17) * 0.1f;
+    }
+    ABSL_ASSERT_OK(local_ctx.SetInputTensor(local_env, in.id, src_tensor));
+    ABSL_ASSERT_OK(local_ctx.Execute(local_env));
+    TensorFloat32 dst_tensor;
+    ABSL_ASSERT_OK(local_ctx.GetOutputTensor(local_env, out.id, &dst_tensor));
+    ASSERT_EQ(dst_tensor.data.size(), ch);
+    float prob_sum = 0.0f;
+    for (float v : dst_tensor.data) {
+      prob_sum += v;
+    }
+    EXPECT_NEAR(prob_sum, 1.0f, 1e-4f);
+  }
+  // Run 4096-channel RMSNormalization and verify constant-input output is ~1.0.
+  {
+    CreateGpuModelInfo create_info = {
+        .precision = CalculationsPrecision::kF32,
+        .storage_type = TensorStorageType::kBuffer,
+    };
+    const int ch = 4096;
+    GpuModelBuilder builder(local_env.GetInfo(), create_info.hints,
+                            create_info.precision, create_info.storage_type);
+    auto in = builder.AddTensor(BHWC(1, 1, 1, ch), DataType::kFloat32);
+    auto out = builder.RMSNormalization(in, /*epsilon=*/1e-6f);
+    GpuModel gpu_model;
+    ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{in.id},
+                                       std::vector<uint32_t>{out.id},
+                                       &gpu_model));
+
+    InferenceContext local_ctx;
+    ABSL_ASSERT_OK(
+        local_ctx.InitFromGpuModel(local_env, create_info, &gpu_model));
+    TensorFloat32 src_tensor;
+    src_tensor.shape = BHWC(1, 1, 1, ch);
+    src_tensor.data.assign(ch, 2.0f);
+    ABSL_ASSERT_OK(local_ctx.SetInputTensor(local_env, in.id, src_tensor));
+    ABSL_ASSERT_OK(local_ctx.Execute(local_env));
+    TensorFloat32 dst_tensor;
+    ABSL_ASSERT_OK(local_ctx.GetOutputTensor(local_env, out.id, &dst_tensor));
+    ASSERT_EQ(dst_tensor.data.size(), ch);
+    for (float v : dst_tensor.data) {
+      EXPECT_NEAR(v, 1.0f, 1e-4f);
+    }
+  }
   local_env.Tick();
   EXPECT_EQ(error_count.load(), 0);
 }

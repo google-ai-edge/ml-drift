@@ -48,12 +48,18 @@ absl::Status RMSNormalizationBigTest(TestExecutionEnvironment& env,
                                      DataType data_type,
                                      TensorStorageType storage);
 
+absl::Status RMSNormalizationSubgroupShapesTest(TestExecutionEnvironment& env,
+                                                DataType data_type,
+                                                TensorStorageType storage);
+
 absl::Status StatisticalTopKTest(TestExecutionEnvironment& env,
                                  DataType data_type, TensorStorageType storage);
 
 absl::Status MeanStddevNormalization5DTest(TestExecutionEnvironment& env,
                                            DataType data_type,
                                            TensorStorageType storage);
+
+void MeanStddevSubgroupCodegenUsesSubgroupIdsTest();
 
 }  // namespace ml_drift
 

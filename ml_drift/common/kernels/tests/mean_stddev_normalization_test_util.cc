@@ -433,6 +433,28 @@ absl::Status RMSNormalizationBigTest(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status RMSNormalizationSubgroupShapesTest(TestExecutionEnvironment& env,
+                                                DataType data_type,
+                                                TensorStorageType storage) {
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  const std::vector<BHWC> shapes = {
+      BHWC(1, 1, 1, 5),     // Small non-multiple of 4 (single subgroup)
+      BHWC(1, 1, 1, 130),   // Medium non-multiple of 4 (multi-subgroup)
+      BHWC(1, 1, 1, 3840),  // LLM hidden dim (3840)
+      BHWC(1, 1, 1, 4096),  // LLM hidden dim (4096)
+      BHWC(1, 1, 256, 256), // Multi-spatial (Z subgroup shuffle-down)
+      BHWC(1, 1, 253, 258), // Partial-X WG + tail channels (Z subgroup path)
+  };
+  for (const BHWC& shape : shapes) {
+    TensorFloat32 src_tensor = MakeSyntheticTensor(shape);
+    ABSL_RETURN_IF_ERROR(
+        RMSNormalizationTest(env, src_tensor, op_def, data_type));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status StatisticalTopKTest(TestExecutionEnvironment& env,
                                  DataType data_type,
                                  TensorStorageType storage) {
@@ -492,6 +514,52 @@ absl::Status MeanStddevNormalization5DTest(TestExecutionEnvironment& env,
   };
   EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), expected_output));
   return absl::OkStatus();
+}
+
+void MeanStddevSubgroupCodegenUsesSubgroupIdsTest() {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  gpu_info.webgpu_info.supports_subgroups = true;
+  gpu_info.webgpu_info.supports_subgroup_id = true;
+  gpu_info.webgpu_info.min_subgroup_size = 32;
+  gpu_info.webgpu_info.max_subgroup_size = 32;
+  gpu_info.webgpu_info.max_compute_workgroup_size_x = 1024;
+  gpu_info.webgpu_info.max_compute_workgroup_size_y = 1024;
+  gpu_info.webgpu_info.max_compute_workgroup_size_z = 64;
+  gpu_info.webgpu_info.max_compute_invocations_per_workgroup = 1024;
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back(
+      {DataType::kFloat16, TensorStorageType::kBuffer, Layout::kHWC});
+  op_def.dst_tensors.push_back(
+      {DataType::kFloat16, TensorStorageType::kBuffer, Layout::kHWC});
+
+  // Low-spatial RMSNorm uses multi-warp X-axis subgroup reduction.
+  auto x_op = CreateRMSNormalization(op_def, gpu_info, BHWC(1, 1, 1, 4096));
+  EXPECT_NE(x_op.code_.find("ucl::GetSubGroupLocalId() == 0"),
+            std::string::npos);
+  EXPECT_NE(x_op.code_.find("shared_mem[ucl::GetSubGroupId()]"),
+            std::string::npos);
+  EXPECT_EQ(x_op.code_.find("local_id %"), std::string::npos);
+  EXPECT_EQ(x_op.code_.find("local_id /"), std::string::npos);
+
+  // Multi-spatial RMSNorm uses Z-axis subgroup shuffle reduction.
+  auto z_op = CreateRMSNormalization(op_def, gpu_info, BHWC(1, 1, 64, 4096));
+  EXPECT_NE(z_op.code_.find("sg_linear_id"), std::string::npos);
+  EXPECT_NE(z_op.code_.find("ucl::GetSubGroupId()"), std::string::npos);
+  EXPECT_NE(z_op.code_.find("ucl::GetSubGroupLocalId()"), std::string::npos);
+  EXPECT_EQ(z_op.code_.find("local_id %"), std::string::npos);
+  EXPECT_EQ(z_op.code_.find("local_id /"), std::string::npos);
+
+  // Without WGSL subgroup_id, both paths must fall back without emitting
+  // GetSubGroupId.
+  gpu_info.webgpu_info.supports_subgroup_id = false;
+  auto x_fallback =
+      CreateRMSNormalization(op_def, gpu_info, BHWC(1, 1, 1, 4096));
+  EXPECT_EQ(x_fallback.code_.find("GetSubGroupId"), std::string::npos);
+  auto z_fallback =
+      CreateRMSNormalization(op_def, gpu_info, BHWC(1, 1, 64, 4096));
+  EXPECT_EQ(z_fallback.code_.find("GetSubGroupId"), std::string::npos);
 }
 
 }  // namespace ml_drift

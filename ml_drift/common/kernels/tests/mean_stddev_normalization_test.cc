@@ -125,6 +125,15 @@ TEST_P(MeanStddevFloatTest, RMSNormalizationBigTest) {
   ABSL_ASSERT_OK(RMSNormalizationBigTest(*exec_env, data_type(), storage()));
 }
 
+TEST_P(MeanStddevFloatTest, RMSNormalizationSubgroupShapesTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      RMSNormalizationSubgroupShapesTest(*exec_env, data_type(), storage()));
+}
+
 TEST_P(MeanStddevFloatTest, StatisticalTopKTest) {
   if (!exec_env->IsStorageSupported(storage(), data_type())) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
@@ -147,5 +156,9 @@ INSTANTIATE_TEST_SUITE_P(
     [](const TestParamInfo<MeanStddevFloatTest::ParamType>& info) {
       return ToString(info.param);
     });
+
+TEST(MeanStddevCodegenTest, SubgroupReductionUsesSubgroupIds) {
+  MeanStddevSubgroupCodegenUsesSubgroupIdsTest();
+}
 
 }  // namespace ml_drift

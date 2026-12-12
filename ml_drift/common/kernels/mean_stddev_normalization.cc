@@ -34,6 +34,134 @@
 namespace ml_drift {
 
 namespace {
+
+enum class NormMode {
+  kMeanStdDevTwoStep,
+  kMeanStdDevOneStep,
+  kRmsOnly,
+};
+
+int GetFixedSubgroupSizeForReduceAdd(const GpuInfo& gpu_info) {
+  auto is_pow2 = [](int v) { return v > 1 && (v & (v - 1)) == 0; };
+  if (gpu_info.IsApiWebGpu()) {
+    if (!gpu_info.webgpu_info.supports_subgroups ||
+        !gpu_info.webgpu_info.supports_subgroup_id) {
+      return 0;
+    }
+    if (gpu_info.webgpu_info.min_subgroup_size ==
+            gpu_info.webgpu_info.max_subgroup_size &&
+        is_pow2(static_cast<int>(gpu_info.webgpu_info.min_subgroup_size))) {
+      return static_cast<int>(gpu_info.webgpu_info.min_subgroup_size);
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiMetal()) {
+    if (gpu_info.metal_info.IsMslVersionEqualOrHigher(2) &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        is_pow2(gpu_info.supported_wave_sizes[0])) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    if (gpu_info.SupportsExtension("cl_khr_subgroups") &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        is_pow2(gpu_info.supported_wave_sizes[0])) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  return 0;
+}
+
+int GetFixedSubgroupSizeForShuffleDown(const GpuInfo& gpu_info) {
+  const int wave_size = GetFixedSubgroupSizeForReduceAdd(gpu_info);
+  if (wave_size <= 1) {
+    return 0;
+  }
+  if (gpu_info.IsApiOpenCl() &&
+      !gpu_info.SupportsExtension("cl_khr_subgroup_shuffle_relative")) {
+    return 0;
+  }
+  return wave_size;
+}
+
+std::string GetSubgroupZReduceCode(const std::string& value,
+                                   const int3& work_group_size,
+                                   int subgroup_size, bool is_float2,
+                                   bool two_step) {
+  const int wg_xy = work_group_size.x * work_group_size.y;
+  const int z_per_warp = subgroup_size / wg_xy;
+  const int num_z_warps = work_group_size.z / z_per_warp;
+  const std::string mem_name =
+      wg_xy != 1 ? "shared_mem[local_y][local_x]" : "shared_mem";
+  std::string result;
+  result += "  {  // subgroup Z reduction\n";
+  for (int delta = subgroup_size / 2; delta >= wg_xy; delta /= 2) {
+    const std::string delta_str = std::to_string(delta) + "u";
+    if (is_float2) {
+      result += "    " + value + ".x += ucl::SubGroupShuffleDown(" + value +
+                ".x, " + delta_str + ");\n";
+      result += "    " + value + ".y += ucl::SubGroupShuffleDown(" + value +
+                ".y, " + delta_str + ");\n";
+    } else {
+      result += "    " + value + " += ucl::SubGroupShuffleDown(" + value +
+                ", " + delta_str + ");\n";
+    }
+  }
+  result += "    if (ucl::GetSubGroupLocalId() < " + std::to_string(wg_xy) +
+            ") {\n";
+  result += "      " + mem_name + "[ucl::GetSubGroupId()] = " + value + ";\n";
+  result += "    }\n";
+  result += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+  result += "    " + value + " = " + mem_name + "[0];\n";
+  for (int i = 1; i < num_z_warps; ++i) {
+    result += "    " + value + " += " + mem_name + "[" + std::to_string(i) +
+              "];\n";
+  }
+  if (two_step) {
+    result += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+  }
+  result += "  }\n";
+  return result;
+}
+
+std::string GetSubgroupReduceCode(const std::string& value,
+                                  const int3& work_group_size,
+                                  int subgroup_size, bool is_float2,
+                                  bool two_step) {
+  const int num_warps = work_group_size.x / subgroup_size;
+  std::string result;
+  result += "  {  // subgroup reduction\n";
+  if (is_float2) {
+    result += "    " + value + ".x = ucl::SubGroupReduceAdd(" + value + ".x);\n";
+    result += "    " + value + ".y = ucl::SubGroupReduceAdd(" + value + ".y);\n";
+  } else {
+    result += "    " + value + " = ucl::SubGroupReduceAdd(" + value + ");\n";
+  }
+  if (num_warps > 1) {
+    const std::string mem_name =
+        work_group_size.y * work_group_size.z != 1
+            ? "shared_mem[ucl::GetLocalId<2>()][ucl::GetLocalId<1>()]"
+            : "shared_mem";
+    result += "    if (ucl::GetSubGroupLocalId() == 0) {\n";
+    result += "      " + mem_name + "[ucl::GetSubGroupId()] = " + value +
+              ";\n";
+    result += "    }\n";
+    result += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+    result += "    " + value + " = " + mem_name + "[0];\n";
+    for (int i = 1; i < num_warps; ++i) {
+      result += "    " + value + " += " + mem_name + "[" + std::to_string(i) +
+                "];\n";
+    }
+    if (two_step) {
+      result += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+    }
+  }
+  result += "  }\n";
+  return result;
+}
+
 std::string GetReduceCode(const std::string& value, int3 work_group_size,
                           bool two_step) {
   int reduction_size = work_group_size.z;
@@ -151,16 +279,15 @@ int3 GetRecommendedWorkGroupSize(const GpuInfo& gpu_info, const BHWC& shape) {
       }
     }
   } else if (gpu_info.IsDesktopGpu()) {
-    // Default desktop baseline: 128 work items per work group.
-    desired_work_group_size = 128;
+    // Default desktop baseline: 128 work items per work group (256 when
+    // reducing across multiple spatial pixels for better X coalescing).
+    desired_work_group_size = spatial_per_cu >= 2.0f ? 256 : 128;
     if (gpu_info.IsAMD()) {
       if (spatial_per_cu > 16) {
         desired_work_group_size = 512;
       } else if (spatial_per_cu > 8) {
         desired_work_group_size = 256;
       }
-    } else if (gpu_info.IsNvidia()) {
-      desired_work_group_size = gpu_info.GetMaxWorkGroupSizeForZ();
     }
   }
   int3 work_group_size(1, 1, 1);
@@ -241,12 +368,82 @@ bool IsBadAdrenoDriver(const GpuInfo& gpu_info) {
          gpu_info.adreno_info.cl_compiler_version.minor == 12;
 }
 
+bool TryGetSubgroupWorkGroupSize(const GpuInfo& gpu_info, const BHWC& shape,
+                                 int subgroup_size, int3* out_wg_size) {
+  if (subgroup_size <= 1 || IsBadAdrenoDriver(gpu_info)) {
+    return false;
+  }
+  const int max_x = gpu_info.GetMaxWorkGroupSizeForX();
+  const int max_total = gpu_info.GetMaxWorkGroupTotalSize();
+  if ((max_x > 0 && subgroup_size > max_x) ||
+      (max_total > 0 && subgroup_size > max_total)) {
+    return false;
+  }
+  const int tensor_slices = DivideRoundUp(shape.c, 4);
+  const int total_spatial_size = shape.b * shape.h * shape.w;
+  const float spatial_per_cu =
+      static_cast<float>(total_spatial_size) / gpu_info.GetComputeUnitsCount();
+
+  if (spatial_per_cu < 2.0f) {
+    int desired_x = gpu_info.IsMobileGpu() ? 64 : 512;
+    if (max_x > 0) {
+      desired_x = std::min(desired_x, max_x);
+    }
+    if (max_total > 0) {
+      desired_x = std::min(desired_x, max_total);
+    }
+    int wg_x = subgroup_size;
+    while (wg_x * 2 <= desired_x) {
+      wg_x *= 2;
+    }
+    while (wg_x >= tensor_slices * 2 && wg_x > subgroup_size) {
+      wg_x /= 2;
+    }
+    *out_wg_size = int3(wg_x, 1, 1);
+    return true;
+  }
+
+  // For larger spatial sizes (kDCHWBC4 layout has X innermost), keeping X along
+  // local_id.x preserves coalesced memory reads across the warp.
+  return false;
+}
+
 std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
                                        bool work_group_reduction,
                                        const int3& work_group_size,
                                        bool has_batch, bool channels_x4,
-                                       bool two_step, bool has_depth) {
+                                       NormMode mode, bool has_depth,
+                                       bool reduce_along_x,
+                                       int subgroup_size) {
+  const bool two_step = mode == NormMode::kMeanStdDevTwoStep;
+  const bool rms_only = mode == NormMode::kRmsOnly;
+  const bool is_float2 = mode == NormMode::kMeanStdDevOneStep;
+  const bool use_subgroup_reduce =
+      work_group_reduction && reduce_along_x && subgroup_size > 1 &&
+      work_group_size.y == 1 && work_group_size.z == 1 &&
+      work_group_size.x >= subgroup_size &&
+      work_group_size.x % subgroup_size == 0;
+  const int shuffle_wave_size =
+      work_group_reduction && !reduce_along_x && !IsBadAdrenoDriver(gpu_info)
+          ? GetFixedSubgroupSizeForShuffleDown(gpu_info)
+          : 0;
+  const int wg_xy = work_group_size.x * work_group_size.y;
+  const bool use_subgroup_z_reduce =
+      shuffle_wave_size > 1 && wg_xy < shuffle_wave_size &&
+      (wg_xy & (wg_xy - 1)) == 0 && (shuffle_wave_size % wg_xy) == 0 &&
+      work_group_size.z >= (shuffle_wave_size / wg_xy) &&
+      (work_group_size.z % (shuffle_wave_size / wg_xy)) == 0;
   std::string c;
+  if (use_subgroup_reduce || use_subgroup_z_reduce) {
+    if (gpu_info.IsApiWebGpu()) {
+      c += "enable subgroups;\n";
+    } else if (gpu_info.IsApiOpenCl()) {
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+      if (use_subgroup_z_reduce) {
+        c += "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : enable\n";
+      }
+    }
+  }
   if (work_group_reduction && gpu_info.IsApiOpenCl()) {
     c += "__attribute__((reqd_work_group_size(" +
          std::to_string(work_group_size.x) + ", " +
@@ -255,8 +452,32 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
   }
   c += "MAIN_FUNCTION($0) {\n";
   if (work_group_reduction) {
-    std::string accum_type = two_step ? "float" : "float2";
-    if (work_group_size.x * work_group_size.y == 1) {
+    std::string accum_type = is_float2 ? "float2" : "float";
+    if (use_subgroup_reduce) {
+      const int num_warps = work_group_size.x / subgroup_size;
+      if (num_warps > 1) {
+        if (work_group_size.y * work_group_size.z == 1) {
+          c += "__local " + accum_type + " shared_mem[" +
+               std::to_string(num_warps) + "];\n";
+        } else {
+          c += "__local " + accum_type + " shared_mem[" +
+               std::to_string(work_group_size.z) + "][" +
+               std::to_string(work_group_size.y) + "][" +
+               std::to_string(num_warps) + "];\n";
+        }
+      }
+    } else if (use_subgroup_z_reduce) {
+      const int num_z_warps = work_group_size.z / (shuffle_wave_size / wg_xy);
+      if (wg_xy == 1) {
+        c += "__local " + accum_type + " shared_mem[" +
+             std::to_string(num_z_warps) + "];\n";
+      } else {
+        c += "__local " + accum_type + " shared_mem[" +
+             std::to_string(work_group_size.y) + "][" +
+             std::to_string(work_group_size.x) + "][" +
+             std::to_string(num_z_warps) + "];\n";
+      }
+    } else if (work_group_size.x * work_group_size.y == 1) {
       c += "__local " + accum_type + " shared_mem[" +
            std::to_string(work_group_size.z) + "];\n";
     } else {
@@ -266,21 +487,45 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
            std::to_string(work_group_size.z) + "];\n";
     }
   }
+  if (use_subgroup_z_reduce) {
+    c += "  int sg_linear_id = ucl::GetSubGroupId() * " +
+         std::to_string(shuffle_wave_size) + " + ucl::GetSubGroupLocalId();\n";
+    c += "  int local_x = sg_linear_id % " +
+         std::to_string(work_group_size.x) + ";\n";
+    c += "  int local_y = (sg_linear_id / " +
+         std::to_string(work_group_size.x) + ") % " +
+         std::to_string(work_group_size.y) + ";\n";
+    c += "  int local_id = sg_linear_id / " + std::to_string(wg_xy) + ";\n";
+  }
+  const std::string x_global_id =
+      reduce_along_x
+          ? "ucl::GetGlobalId<1>()"
+          : (use_subgroup_z_reduce
+                 ? "ucl::GetGroupId<0>() * " +
+                       std::to_string(work_group_size.x) + " + local_x"
+                 : "ucl::GetGlobalId<0>()");
+  const std::string y_global_id =
+      reduce_along_x
+          ? "ucl::GetGlobalId<2>()"
+          : (use_subgroup_z_reduce
+                 ? "ucl::GetGroupId<1>() * " +
+                       std::to_string(work_group_size.y) + " + local_y"
+                 : "ucl::GetGlobalId<1>()");
   if (has_batch) {
-    c += "  int linear_id = ucl::GetGlobalId<0>();\n";
+    c += "  int linear_id = " + x_global_id + ";\n";
     c += "  int X = linear_id / args.dst_tensor.Batch();\n";
     c += "  int B = linear_id % args.dst_tensor.Batch();\n";
     c += "  args.src_tensor.SetBatchRef(B);\n";
     c += "  args.dst_tensor.SetBatchRef(B);\n";
   } else {
-    c += "  int X = ucl::GetGlobalId<0>();\n";
+    c += "  int X = " + x_global_id + ";\n";
   }
   if (has_depth) {
-    c += "  int linear_y = ucl::GetGlobalId<1>();\n";
+    c += "  int linear_y = " + y_global_id + ";\n";
     c += "  int Y = linear_y / args.dst_tensor.Depth();\n";
     c += "  int D = linear_y % args.dst_tensor.Depth();\n";
   } else {
-    c += "  int Y = ucl::GetGlobalId<1>();\n";
+    c += "  int Y = " + y_global_id + ";\n";
   }
   if (!work_group_reduction) {
     c += "  if (X >= args.dst_tensor.Width()) { return; }\n";
@@ -290,14 +535,23 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
     c += "  float4 private_sum4_sq = ucl::Init<float4>(0.0f);\n";
   }
   if (work_group_reduction) {
-    c += "  int local_id = ucl::GetLocalId<2>();\n";
-    c += "  int reduction_group_size = ucl::GetGroupSize<2>();\n";
+    if (reduce_along_x) {
+      c += "  int local_id = ucl::GetLocalId<0>();\n";
+      c += "  int reduction_group_size = ucl::GetGroupSize<0>();\n";
+    } else if (use_subgroup_z_reduce) {
+      c += "  int reduction_group_size = ucl::GetGroupSize<2>();\n";
+    } else {
+      c += "  int local_id = ucl::GetLocalId<2>();\n";
+      c += "  int reduction_group_size = ucl::GetGroupSize<2>();\n";
+    }
   } else {
     c += "  int local_id = 0;\n";
     c += "  int reduction_group_size = 1;\n";
   }
+  if (!rms_only) {
+    c += "  float4 private_sum4 = ucl::Init<float4>(0.0f);\n";
+  }
   c += R"(
-  float4 private_sum4 = ucl::Init<float4>(0.0f);
   for (int S = local_id; S < args.src_tensor.Slices(); S += reduction_group_size) {
     int x_clamped = min(X, args.src_tensor.Width() - 1);
     int y_clamped = min(Y, args.src_tensor.Height() - 1);
@@ -313,7 +567,11 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
   if (!channels_x4) {
     c += ZeroClampVec4Code("S", "args.src_tensor.Channels()", "t");
   }
-  if (two_step) {
+  if (rms_only) {
+    c += "    private_sum4_sq += t * t;\n";
+    c += "  }\n";
+    c += "  float sum_sq = dot(private_sum4_sq, ucl::Init<float4>(1.0f));\n";
+  } else if (two_step) {
     c += "    private_sum4 += t;\n";
     c += "  }\n";
     c += "  float sum = dot(private_sum4, ucl::Init<float4>(1.0f));\n";
@@ -326,9 +584,29 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
     c += "  sum.y = dot(private_sum4_sq, ucl::Init<float4>(1.0f));\n";
   }
   if (work_group_reduction) {
-    c += GetReduceCode("sum", work_group_size, two_step);
+    const std::string reduce_var = rms_only ? "sum_sq" : "sum";
+    if (use_subgroup_reduce) {
+      c += GetSubgroupReduceCode(reduce_var, work_group_size, subgroup_size,
+                                 is_float2, two_step);
+    } else if (use_subgroup_z_reduce) {
+      c += GetSubgroupZReduceCode(reduce_var, work_group_size,
+                                  shuffle_wave_size, is_float2, two_step);
+    } else {
+      c += GetReduceCode(reduce_var, work_group_size, two_step);
+    }
   }
-  if (two_step) {
+  if (rms_only) {
+    if (IsBadAdrenoDriver(gpu_info)) {
+      c += R"(
+  float mean_sq = sum_sq;
+  if (X != -1) {
+    mean_sq *= args.inv_ch_count;
+  }
+)";
+    } else {
+      c += "  float mean_sq = sum_sq * args.inv_ch_count;\n";
+    }
+  } else if (two_step) {
     if (IsBadAdrenoDriver(gpu_info)) {
       c += R"(
   float mean = sum;
@@ -366,7 +644,17 @@ std::string GetVarianceCalculationCode(const GpuInfo& gpu_info,
   float sum_diff_sq = dot(private_sum_diff_sq4, ucl::Init<float4>(1.0f));
 )";
     if (work_group_reduction) {
-      c += GetReduceCode("sum_diff_sq", work_group_size, two_step);
+      if (use_subgroup_reduce) {
+        c += GetSubgroupReduceCode("sum_diff_sq", work_group_size,
+                                   subgroup_size, /*is_float2=*/false,
+                                   /*two_step=*/false);
+      } else if (use_subgroup_z_reduce) {
+        c += GetSubgroupZReduceCode("sum_diff_sq", work_group_size,
+                                    shuffle_wave_size, /*is_float2=*/false,
+                                    /*two_step=*/false);
+      } else {
+        c += GetReduceCode("sum_diff_sq", work_group_size, two_step);
+      }
     }
     if (IsBadAdrenoDriver(gpu_info)) {
       c += R"(
@@ -690,8 +978,14 @@ MeanStdDevNormalization::MeanStdDevNormalization(
     const Tensor<Linear, DataType::kFloat32>* gamma,
     const Tensor<Linear, DataType::kFloat32>* beta) {
   work_group_reduction_ = UseWorkGroupReduction(gpu_info, shape);
+  const int subgroup_size = GetFixedSubgroupSizeForReduceAdd(gpu_info);
   if (work_group_reduction_) {
-    work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    if (TryGetSubgroupWorkGroupSize(gpu_info, shape, subgroup_size,
+                                    &work_group_size_)) {
+      reduce_along_x_ = true;
+    } else {
+      work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    }
   } else {
     work_group_size_ = int3(8, 8, 1);
   }
@@ -715,7 +1009,8 @@ MeanStdDevNormalization::MeanStdDevNormalization(
   code_ = GetNormalizationCode(gpu_info,
                                definition.dst_tensors[0].HasAxis(Axis::kBatch),
                                shape.c % 4 == 0, two_step, gamma != nullptr,
-                               beta != nullptr, has_depth_);
+                               beta != nullptr, has_depth_, reduce_along_x_,
+                               subgroup_size);
   // Mean (1), variance (2), and (t - mean) * stddev_inv (1) = 4, + gamma/beta.
   flops_ = shape.DimensionsProduct() *
            (4 + (gamma != nullptr ? 1 : 0) + (beta != nullptr ? 1 : 0));
@@ -723,10 +1018,13 @@ MeanStdDevNormalization::MeanStdDevNormalization(
 
 std::string MeanStdDevNormalization::GetNormalizationCode(
     const GpuInfo& gpu_info, bool has_batch, bool channels_x4, bool two_step,
-    bool gamma, bool beta, bool has_depth) {
-  std::string c = GetVarianceCalculationCode(gpu_info, work_group_reduction_,
-                                             work_group_size_, has_batch,
-                                             channels_x4, two_step, has_depth);
+    bool gamma, bool beta, bool has_depth, bool reduce_along_x,
+    int subgroup_size) {
+  const NormMode mode =
+      two_step ? NormMode::kMeanStdDevTwoStep : NormMode::kMeanStdDevOneStep;
+  std::string c = GetVarianceCalculationCode(
+      gpu_info, work_group_reduction_, work_group_size_, has_batch, channels_x4,
+      mode, has_depth, reduce_along_x, subgroup_size);
   if (IsBadAdrenoDriver(gpu_info)) {
     c += R"(
   if (X != -1) {
@@ -767,10 +1065,11 @@ std::string MeanStdDevNormalization::GetNormalizationCode(
 std::string GetRMSNormalizationCode(const GpuInfo& gpu_info, bool has_batch,
                                     bool channels_x4, bool work_group_reduction,
                                     const int3& work_group_size,
-                                    bool has_depth) {
+                                    bool has_depth, bool reduce_along_x,
+                                    int subgroup_size) {
   std::string c = GetVarianceCalculationCode(
       gpu_info, work_group_reduction, work_group_size, has_batch, channels_x4,
-      /*two_step=*/false, has_depth);
+      NormMode::kRmsOnly, has_depth, reduce_along_x, subgroup_size);
   // Current version of the kernel(Jun 2025) cause compilation error on some
   // Adreno devices.
   // Adreno(TM) 830, Compiler E031.47.12.01: ENCODE FATAL ERROR
@@ -815,10 +1114,11 @@ std::string GetRMSNormalizationCode(const GpuInfo& gpu_info, bool has_batch,
 std::string GetStatisticalTopKCode(const GpuInfo& gpu_info, bool has_batch,
                                    bool channels_x4, bool work_group_reduction,
                                    const int3& work_group_size,
-                                   bool has_depth) {
+                                   bool has_depth, bool reduce_along_x,
+                                   int subgroup_size) {
   std::string c = GetVarianceCalculationCode(
       gpu_info, work_group_reduction, work_group_size, has_batch, channels_x4,
-      /*two_step=*/false, has_depth);
+      NormMode::kMeanStdDevOneStep, has_depth, reduce_along_x, subgroup_size);
   c += R"(
   float cutoff = mean + args.stddev_multiplier * sqrt(variance);
   for (int S = local_id; S < args.src_tensor.Slices(); S += reduction_group_size) {
@@ -844,6 +1144,13 @@ std::string GetStatisticalTopKCode(const GpuInfo& gpu_info, bool has_batch,
 }
 
 int3 MeanStdDevNormalization::GetGridSize() const {
+  if (reduce_along_x_) {
+    const int grid_x = work_group_size_.x;
+    const int grid_y = dst_[0]->Width() * dst_[0]->Batch();
+    const int grid_z =
+        dst_[0]->Height() * (has_depth_ ? dst_[0]->Depth() : 1);
+    return int3(grid_x, grid_y, grid_z);
+  }
   const int grid_x = dst_[0]->Width() * dst_[0]->Batch();
   const int grid_y = dst_[0]->Height();
   const int grid_z = work_group_reduction_ ? work_group_size_.z : 1;
@@ -871,8 +1178,14 @@ MeanStdDevNormalization CreateRMSNormalization(const OperationDef& definition,
                                                float variance_bias) {
   MeanStdDevNormalization norm;
   norm.work_group_reduction_ = UseWorkGroupReduction(gpu_info, shape);
+  const int subgroup_size = GetFixedSubgroupSizeForReduceAdd(gpu_info);
   if (norm.work_group_reduction_) {
-    norm.work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    if (TryGetSubgroupWorkGroupSize(gpu_info, shape, subgroup_size,
+                                    &norm.work_group_size_)) {
+      norm.reduce_along_x_ = true;
+    } else {
+      norm.work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    }
   } else {
     norm.work_group_size_ = int3(8, 8, 1);
   }
@@ -884,7 +1197,7 @@ MeanStdDevNormalization CreateRMSNormalization(const OperationDef& definition,
   norm.code_ = GetRMSNormalizationCode(
       gpu_info, definition.dst_tensors[0].HasAxis(Axis::kBatch),
       shape.c % 4 == 0, norm.work_group_reduction_, norm.work_group_size_,
-      norm.has_depth_);
+      norm.has_depth_, norm.reduce_along_x_, subgroup_size);
   // Square-accumulate reduction (2) + scale by rsqrt (1) = 3 FLOPs.
   norm.flops_ = shape.DimensionsProduct() * 3;
   return norm;
@@ -895,8 +1208,14 @@ std::unique_ptr<GPUOperation> CreateStatisticalTopK(
     float stddev_multiplier) {
   MeanStdDevNormalization norm;
   norm.work_group_reduction_ = UseWorkGroupReduction(gpu_info, shape);
+  const int subgroup_size = GetFixedSubgroupSizeForReduceAdd(gpu_info);
   if (norm.work_group_reduction_) {
-    norm.work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    if (TryGetSubgroupWorkGroupSize(gpu_info, shape, subgroup_size,
+                                    &norm.work_group_size_)) {
+      norm.reduce_along_x_ = true;
+    } else {
+      norm.work_group_size_ = GetRecommendedWorkGroupSize(gpu_info, shape);
+    }
   } else {
     norm.work_group_size_ = int3(8, 8, 1);
   }
@@ -908,7 +1227,7 @@ std::unique_ptr<GPUOperation> CreateStatisticalTopK(
   norm.code_ = GetStatisticalTopKCode(
       gpu_info, definition.dst_tensors[0].HasAxis(Axis::kBatch),
       shape.c % 4 == 0, norm.work_group_reduction_, norm.work_group_size_,
-      norm.has_depth_);
+      norm.has_depth_, norm.reduce_along_x_, subgroup_size);
   // Mean (1), variance (2), and max(t, cutoff) - cutoff (1) = 4 FLOPs.
   norm.flops_ = shape.DimensionsProduct() * 4;
   return std::make_unique<MeanStdDevNormalization>(std::move(norm));

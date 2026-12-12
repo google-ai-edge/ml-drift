@@ -68,9 +68,11 @@ class MeanStdDevNormalization : public GPUOperation {
       const BHWC& shape, float stddev_multiplier);
   std::string GetNormalizationCode(const GpuInfo& gpu_info, bool has_batch,
                                    bool channels_x4, bool two_step, bool gamma,
-                                   bool beta, bool has_depth);
+                                   bool beta, bool has_depth,
+                                   bool reduce_along_x, int subgroup_size);
   bool work_group_reduction_ = true;
   bool has_depth_ = false;
+  bool reduce_along_x_ = false;
 };
 
 // Creates a mean and standard deviation normalization operation.

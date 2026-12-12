@@ -207,4 +207,8 @@ INSTANTIATE_TEST_SUITE_P(
       return ToString(info.param);
     });
 
+TEST(Softmax1x1CodegenTest, SubgroupReductionUsesSubgroupIds) {
+  Softmax1x1SubgroupCodegenUsesSubgroupIdsTest();
+}
+
 }  // namespace ml_drift

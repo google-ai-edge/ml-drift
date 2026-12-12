@@ -624,6 +624,30 @@ absl::Status PerformSubGroupReduceAddSelector(
   }
 }
 
+absl::Status PerformSubGroupReduceMaxSelector(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (!template_args.empty() || args.size() != 1) {
+    return absl::NotFoundError("SubGroupReduceMax must have 1 argument");
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    *result = "sub_group_reduce_max(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiMetal()) {
+    *result = "simd_max(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsGlsl()) {
+    *result = "subgroupMax(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiWebGpu()) {
+    *result = "subgroupMax(" + args[0] + ")";
+    return absl::OkStatus();
+  } else {
+    return absl::UnimplementedError(
+        "No support of SubGroupReduceMax in this API.");
+  }
+}
+
 absl::Status PerformSubGroupShuffleDownSelector(
     const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
     const std::vector<std::string>& args, std::string* result) {
@@ -1704,6 +1728,9 @@ absl::Status PerformSystemFunction(
                                             result);
   } else if (function_name == "SubGroupReduceAdd") {
     return PerformSubGroupReduceAddSelector(gpu_info, template_args, args,
+                                            result);
+  } else if (function_name == "SubGroupReduceMax") {
+    return PerformSubGroupReduceMaxSelector(gpu_info, template_args, args,
                                             result);
   } else if (function_name == "SubGroupShuffleDown") {
     return PerformSubGroupShuffleDownSelector(gpu_info, template_args, args,
