@@ -82,6 +82,7 @@
 #include "ml_drift/webgpu/environment.h"
 #include "ml_drift/webgpu/inference_context.h"
 #include "ml_drift/webgpu/spatial_tensor.h"
+#include "ml_drift/webgpu/webgpu_api_util.h"
 #include "ml_drift/webgpu/webgpu_headers.h"
 #endif
 
@@ -1182,6 +1183,8 @@ absl::Status RunLlmPerformanceProfiling() {
         ABSL_RETURN_IF_ERROR(env->queue()->WaitForCompletion());
 #else
         ABSL_RETURN_IF_ERROR(prefill_context.Execute(*env));
+        ABSL_RETURN_IF_ERROR(webgpu::WaitUntilCompleted(
+            env->queue(), env->device(), absl::Seconds(60)));
 #endif
       }
       const double avg_e2e_ms =
@@ -1272,6 +1275,8 @@ absl::Status RunLlmPerformanceProfiling() {
         ABSL_RETURN_IF_ERROR(env->queue()->WaitForCompletion());
 #else
         ABSL_RETURN_IF_ERROR(decode_context.Execute(*env));
+        ABSL_RETURN_IF_ERROR(webgpu::WaitUntilCompleted(
+            env->queue(), env->device(), absl::Seconds(60)));
 #endif
       }
       const double avg_e2e_ms =

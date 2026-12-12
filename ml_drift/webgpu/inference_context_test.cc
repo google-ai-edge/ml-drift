@@ -353,5 +353,73 @@ TEST_F(InferenceContextTest, RestoreDeserializedMatchesOriginalContext) {
   EXPECT_EQ(GetModelResult(restored_context, out), 17.0f);
 }
 
+TEST_F(InferenceContextTest, ExternalMutableTensorReuseAndSwap) {
+  CreateGpuModelInfo create_info = {
+      .precision = CalculationsPrecision::kF32,
+      .storage_type = TensorStorageType::kBuffer,
+  };
+  GpuModel gpu_model;
+  auto [in, out] = BuildLinearModel(create_info, &gpu_model);
+
+  TensorDescriptor tensor_desc = {
+      DataType::kFloat32, TensorStorageType::kBuffer, Layout::kHWC};
+  tensor_desc.SetBHWCShape(BHWC(1, 1, 1, 1));
+  create_info.external_mutable_tensors[in.id] = tensor_desc;
+  create_info.external_mutable_tensors[out.id] = tensor_desc;
+
+  ABSL_ASSERT_OK(context_.InitFromGpuModel(env_, create_info, &gpu_model));
+
+  auto make_tensor = [&](float val) {
+    TensorFloat32 cpu_tensor;
+    cpu_tensor.shape = BHWC(1, 1, 1, 1);
+    cpu_tensor.data = {val};
+    TensorDescriptor desc = tensor_desc;
+    desc.UploadData(cpu_tensor);
+    SpatialTensor gpu_tensor;
+    ABSL_CHECK_OK(gpu_tensor.CreateFromDescriptor(env_.device(), desc));
+    return gpu_tensor;
+  };
+
+  auto read_output = [&](const SpatialTensor& gpu_tensor) {
+    TensorDescriptor desc;
+    ABSL_CHECK_OK(gpu_tensor.ToDescriptor(env_.device(), &desc));
+    TensorFloat32 cpu_tensor;
+    desc.DownloadData(&cpu_tensor);
+    return cpu_tensor.data[0];
+  };
+
+  SpatialTensor input_a = make_tensor(4.0f);
+  SpatialTensor input_b = make_tensor(10.0f);
+  SpatialTensor output_a = make_tensor(0.0f);
+  SpatialTensor output_b = make_tensor(0.0f);
+
+  // Initial bind of both input and output: 4 * 3 + 2 = 14.
+  ABSL_ASSERT_OK(context_.SetTensor(in.id, &input_a));
+  ABSL_ASSERT_OK(context_.SetTensor(out.id, &output_a));
+  ABSL_ASSERT_OK(context_.Execute(env_));
+  EXPECT_EQ(read_output(output_a), 14.0f);
+
+  // Update input_a contents in-place without calling SetTensor (exercises
+  // cached bind group fast path): 5 * 3 + 2 = 17.
+  TensorFloat32 updated_cpu;
+  updated_cpu.shape = BHWC(1, 1, 1, 1);
+  updated_cpu.data = {5.0f};
+  TensorDescriptor updated_desc = tensor_desc;
+  updated_desc.UploadData(updated_cpu);
+  ABSL_ASSERT_OK(input_a.UploadDescriptorData(env_.queue(), updated_desc));
+  ABSL_ASSERT_OK(context_.Execute(env_));
+  EXPECT_EQ(read_output(output_a), 17.0f);
+
+  // Partial update: swap only input (node 0): 10 * 3 + 2 = 32.
+  ABSL_ASSERT_OK(context_.SetTensor(in.id, &input_b));
+  ABSL_ASSERT_OK(context_.Execute(env_));
+  EXPECT_EQ(read_output(output_a), 32.0f);
+
+  // Partial update: swap only output (node 1), keeping input_b cached: 32.
+  ABSL_ASSERT_OK(context_.SetTensor(out.id, &output_b));
+  ABSL_ASSERT_OK(context_.Execute(env_));
+  EXPECT_EQ(read_output(output_b), 32.0f);
+}
+
 }  // namespace
 }  // namespace ml_drift::webgpu
