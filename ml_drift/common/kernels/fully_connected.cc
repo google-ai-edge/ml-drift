@@ -97,21 +97,28 @@ inline bool UseBufferForIntWeights(const GpuInfo& gpu_info, int int_bit_size,
 
 // Rebalances initial (x_size, y_size) workgroup dimensions by trading factors
 // of 2 within wg_total_size to respect input reduction bounds (max_y_size),
-// output slice bounds (dst_slices), and compute unit occupancy (cu_count).
+// output slice bounds (dst_slices), coalescing floor (min_x_size), and
+// workgroup occupancy target (target_wgs).
 // Intended to be called as the final step of GetWorkGroupSize after selecting
 // device-specific initial dimensions.
 int3 RebalanceWorkGroupSize(int x_size, int y_size, int wg_total_size,
                             int max_y_size, int dst_slices, int total_task_size,
-                            int cu_count) {
+                            int target_wgs, int min_x_size = 1) {
   while (y_size > max_y_size && y_size > 1 && x_size < dst_slices) {
     y_size /= 2;
     x_size *= 2;
   }
+  const int effective_min_x = dst_slices >= min_x_size ? min_x_size : 1;
   while ((x_size > dst_slices ||
-          (total_task_size / x_size < cu_count && y_size * 2 <= max_y_size)) &&
+          (total_task_size / x_size < target_wgs &&
+           x_size / 2 >= effective_min_x && y_size * 2 <= max_y_size)) &&
          x_size > 1 && y_size * 2 <= wg_total_size) {
     x_size /= 2;
     y_size *= 2;
+  }
+  while (x_size < effective_min_x && y_size > 1) {
+    x_size *= 2;
+    y_size /= 2;
   }
   return int3(x_size, y_size, 1);
 }
@@ -136,12 +143,19 @@ bool HasSpatialGroups(const BHWC* dst_shape_ptr, const BHWC& block_size,
 }
 
 int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
-                      const GpuInfo& gpu_info, const OHWI& weights_shape) {
+                      const GpuInfo& gpu_info, const OHWI& weights_shape,
+                      const WeightsDescription& weights_desc) {
   const bool is_quantized = fc::IsQuantized(params.weights_type);
+  const bool is_block_quantized =
+      fc::IsBlockQuantized(params.weights_type, params.scale_zp_shape);
   const int dst_slices = DivideRoundUp(weights_shape.o, 4);
   const int src_slices = DivideRoundUp(weights_shape.i, 4);
+  // For block-quantized weights, the outer reduction loop iterates over
+  // scale_zp_shape.i groups rather than src_slices.
   const int max_y_size =
-      is_quantized ? src_slices : DivideRoundUp(src_slices, 4);
+      is_block_quantized
+          ? params.scale_zp_shape.i
+          : (is_quantized ? src_slices : DivideRoundUp(src_slices, 4));
   int groups_count = 1;
   if (params.runtime_check.packed_groups.has_value()) {
     const int w_groups =
@@ -274,6 +288,16 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     } else if (cu_count >= (gpu_info.IsApple() ? 12 : 16)) {
       y_size_multiplier = 2;
     }
+  } else if (is_quantized && gpu_info.IsApiWebGpu() &&
+             gpu_info.GetMaxWorkGroupTotalSize() >= 128) {
+    if (gpu_info.GetMaxWorkGroupTotalSize() >= 512 &&
+        gpu_info.webgpu_info.max_compute_workgroup_storage_size >= 32768) {
+      wg_total_size = 256;
+      y_size_multiplier = 4;
+    } else {
+      wg_total_size = 128;
+      y_size_multiplier = 2;
+    }
   }
   int y_size = 8;
   if (is_quantized) {
@@ -342,9 +366,25 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     x_size = 1;
     y_size = 64;
   }
+  int min_x_size = 1;
+  int target_wgs = gpu_info.GetComputeUnitsCount();
+  if (!gpu_info.IsMobileGpu() && weights_desc.IsLinearLayout() &&
+      is_quantized && block_spatial == 1) {
+    // In kOSpatialIOGroupI4O4, adjacent tid.x threads read contiguous weight
+    // elements (8B per uint2 for INT4, 16B per uint4 for INT8). Keep x_size
+    // wide enough for 32-byte DRAM sector coalescing while targeting multi-wave
+    // occupancy (with a conservative floor when cu_count is unknown/masked).
+    if (params.weights_type == DataType::kInt4 ||
+        params.weights_type == DataType::kInt8) {
+      min_x_size = dst_slices >= 512 ? 8 : 4;
+    }
+    if (fc::GetFixedSubgroupSizeForShuffleDown(gpu_info) > 1) {
+      target_wgs = std::max(gpu_info.GetComputeUnitsCount() * 4, 256);
+    }
+  }
   return RebalanceWorkGroupSize(x_size, y_size, wg_total_size, max_y_size,
-                                dst_slices, total_task_size,
-                                gpu_info.GetComputeUnitsCount());
+                                dst_slices, total_task_size, target_wgs,
+                                min_x_size);
 }
 }  // namespace
 
@@ -378,7 +418,8 @@ FullyConnected::FullyConnected(const TensorDescriptor& src,
   work_group_size_ =
       conv_params_.wg_size.x != 0
           ? conv_params_.wg_size
-          : GetWorkGroupSize(conv_params_, gpu_info, weights_shape);
+          : GetWorkGroupSize(conv_params_, gpu_info, weights_shape,
+                             weights_desc);
   wg_reduction_ = work_group_size_.y != 1;
   const int scale_zp_group_size =
       DivideRoundUp(weights_shape.i / conv_params.scale_zp_shape.i, 4);
@@ -630,7 +671,31 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   const bool int8_math = src.GetDataType() == DataType::kInt8;
   const bool is_quantized = fc::IsQuantized(conv_params_.weights_type);
 
+  const int wave_size =
+      wg_reduction_ && is_quantized && !int8_math
+          ? fc::GetFixedSubgroupSizeForShuffleDown(gpu_info)
+          : 0;
+  const int wg_total_size = work_group_size_.x * work_group_size_.y;
+  const bool use_subgroup_reduce =
+      wave_size > 1 && (wave_size & (wave_size - 1)) == 0 &&
+      work_group_size_.x < wave_size &&
+      (work_group_size_.x & (work_group_size_.x - 1)) == 0 &&
+      (wg_total_size & (wg_total_size - 1)) == 0 &&
+      (wave_size % work_group_size_.x) == 0 &&
+      (wg_total_size % wave_size) == 0;
+
   std::string c;
+  if (use_subgroup_reduce) {
+    if (gpu_info.IsApiWebGpu()) {
+      c += "enable subgroups;\n";
+    } else if (gpu_info.IsApiOpenCl()) {
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : enable\n";
+      if (gpu_info.SupportsExtension("cl_khr_subgroup_extended_types")) {
+        c += "#pragma OPENCL EXTENSION cl_khr_subgroup_extended_types : enable\n";
+      }
+    }
+  }
   if (int8_math) {
     if (gpu_info.SupportsExtension("cl_qcom_dot_product8")) {
       c += "#pragma OPENCL EXTENSION cl_qcom_dot_product8 : enable\n";
@@ -640,7 +705,16 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     }
   }
   c += "MAIN_FUNCTION($0) {\n";
-  c += "  int dst_s = ucl::GetGlobalId<0>();\n";
+  if (use_subgroup_reduce) {
+    c += "  int sg_linear_tid = ucl::GetSubGroupId() * " +
+         std::to_string(wave_size) + " + ucl::GetSubGroupLocalId();\n";
+    c += "  int2 tid;\n";
+    c += "  tid.x = sg_linear_tid % WG_SIZE_X;\n";
+    c += "  tid.y = sg_linear_tid / WG_SIZE_X;\n";
+    c += "  int dst_s = ucl::GetGroupId<0>() * WG_SIZE_X + tid.x;\n";
+  } else {
+    c += "  int dst_s = ucl::GetGlobalId<0>();\n";
+  }
   c += fc::GetActiveDstSlices(conv_params_.runtime_check);
   if (wg_reduction_) {
     // We require uniform execution for the entire workgroup since we use a
@@ -708,7 +782,12 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += fc::GetPackedGroupsParams(conv_params_.runtime_check, /*dim_id=*/1,
                                    conv_params_.block_size.w);
   }
-  DataType acc_type = precision == CalculationsPrecision::kF16
+  const CalculationsPrecision accum_precision =
+      (is_quantized && !int8_math &&
+       precision == CalculationsPrecision::kF16)
+          ? CalculationsPrecision::kF32F16
+          : precision;
+  DataType acc_type = accum_precision == CalculationsPrecision::kF16
                           ? DataType::kFloat16
                           : DataType::kFloat32;
   if (src.GetDataType() == DataType::kInt8) {
@@ -755,17 +834,30 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     src_end_slices = "src_end_slices";
   }
   if (wg_reduction_) {
-    c += "  int2 tid;\n";
-    c += "  tid.x = ucl::GetLocalId<0>();\n";
-    c += "  tid.y = ucl::GetLocalId<1>();\n";
+    if (!use_subgroup_reduce) {
+      c += "  int2 tid;\n";
+      c += "  tid.x = ucl::GetLocalId<0>();\n";
+      c += "  tid.y = ucl::GetLocalId<1>();\n";
+    }
     c += "  if (dst_s < args.dst_tensor.Slices()) {\n";
   }
   const bool is_block_quantized = fc::IsBlockQuantized(
       conv_params_.weights_type, conv_params_.scale_zp_shape);
+  // Defer scale/bias application until the end of each quantization group
+  // (once per group instead of once per src_s slice). Restricted to sub-byte
+  // weights (kInt4/kInt2) with FP32 accumulation to avoid FP16 range overflow
+  // and offset cancellation.
+  const bool late_weights_scaling =
+      is_block_quantized && block_spatial == 1 && !int8_math &&
+      accum_precision != CalculationsPrecision::kF16 &&
+      (conv_params_.weights_type == DataType::kInt4 ||
+       conv_params_.weights_type == DataType::kInt2);
   const std::string o_slice = "dst_s";
   if (is_quantized && !int8_math) {
     c += "  Type w_scale;\n";
-    c += "  Type w_bias;\n";
+    if (!late_weights_scaling) {
+      c += "  Type w_bias;\n";
+    }
     if (is_block_quantized) {
       // block-wise quantization handled later
     } else if (fc::IsLinearQuantized(conv_params_.weights_type,
@@ -786,9 +878,16 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += "  for (int src_group_id = " + start_slice +
          "; src_group_id < args.src_groups; src_group_id += " + slice_stride +
          ") {\n";
-    c += fc::ReadScaleZeroPointBlock(o_slice, conv_params_.scale_zp_shape,
-                                     conv_params_.has_zero_point,
-                                     conv_params_.weights_type);
+    if (late_weights_scaling) {
+      c += fc::ReadScaleOffsetBlock(o_slice, conv_params_.scale_zp_shape,
+                                    conv_params_.has_zero_point,
+                                    conv_params_.weights_type);
+      c += "    AccType rl = ucl::Init<AccType>(0.0f);\n";
+    } else {
+      c += fc::ReadScaleZeroPointBlock(o_slice, conv_params_.scale_zp_shape,
+                                       conv_params_.has_zero_point,
+                                       conv_params_.weights_type);
+    }
     c += "  for (int src_sub_id = 0; src_sub_id < args.src_group_size; "
          "src_sub_id += 1) {\n";
     c += "    int src_s = src_group_id * args.src_group_size + src_sub_id;\n";
@@ -862,15 +961,22 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += ReadWeightsAsFloat(conv_params_, weights_desc);
     const bool isI4O4 = weights_desc.IsI4O4() || conv_params_.sparse_2x4;
     const bool use_fma = fc::UseFMA(gpu_info);
-    if (is_quantized) {
+    if (is_quantized && !late_weights_scaling) {
       const std::string w_scale = "w_scale";
       const std::string w_bias = "w_bias";
       c += fc::WeightsScaleAddBias(w_scale, w_bias, isI4O4, use_fma);
     }
     for (int i = 0; i < block_spatial; ++i) {
-      const std::string r_name = "r_sp" + std::to_string(i);
       const std::string src_name = "v" + std::to_string(i);
-      c += fc::AccumulateFloat(r_name, src_name, precision, isI4O4, use_fma);
+      if (late_weights_scaling) {
+        c += fc::AccumulateCenteredFloat("rl", src_name, "w_offset",
+                                         accum_precision, isI4O4,
+                                         conv_params_.has_zero_point, use_fma);
+      } else {
+        const std::string r_name = "r_sp" + std::to_string(i);
+        c += fc::AccumulateFloat(r_name, src_name, accum_precision, isI4O4,
+                                 use_fma, /*widen_operands=*/is_quantized);
+      }
     }
   } else {
     c += "    uint w0, w1, w2, w3;\n";
@@ -894,6 +1000,18 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   }
   if (is_block_quantized) {
     c += "  } // end for block loop\n";
+    if (late_weights_scaling) {
+      const bool use_fma = fc::UseFMA(gpu_info);
+      const std::string scale_expr =
+          accum_precision == CalculationsPrecision::kF32F16
+              ? "ucl::Convert<AccType>(w_scale)"
+              : "w_scale";
+      if (use_fma) {
+        c += "    r_sp0 = fma(rl, " + scale_expr + ", r_sp0);\n";
+      } else {
+        c += "    r_sp0 += rl * " + scale_expr + ";\n";
+      }
+    }
   }
   c += "  } // end for loop\n";
   if (int8_math) {
@@ -904,23 +1022,30 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   }
   if (wg_reduction_) {
     c += "  } // end if condition\n";
-    const int local_batch_size = fc::GetLocalBatchSize(
-        gpu_info, precision, block_spatial, work_group_size_);
-    c += "  __local AccType temp";
-    if (local_batch_size != 1) {
-      c += "[" + std::to_string(local_batch_size) + "]";
-    }
-    c += "[" + std::to_string(work_group_size_.x * work_group_size_.y) + "];\n";
+    if (use_subgroup_reduce) {
+      c += fc::GetSubgroupReductionCode(gpu_info, accum_precision,
+                                        block_spatial, work_group_size_,
+                                        wave_size);
+    } else {
+      const int local_batch_size = fc::GetLocalBatchSize(
+          gpu_info, accum_precision, block_spatial, work_group_size_);
+      c += "  __local AccType temp";
+      if (local_batch_size != 1) {
+        c += "[" + std::to_string(local_batch_size) + "]";
+      }
+      c += "[" + std::to_string(work_group_size_.x * work_group_size_.y) +
+           "];\n";
 
-    const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
-    for (int group = 0; group < upload_groups; ++group) {
-      const int first = group * local_batch_size;
-      const int last =
-          std::min(block_spatial - 1, first + local_batch_size - 1);
-      c += fc::GetReductionCode(first, last, local_batch_size, "tid.x", "tid.y",
-                                "WG_SIZE_Y", "temp");
-      if (group != upload_groups - 1) {
-        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
+      for (int group = 0; group < upload_groups; ++group) {
+        const int first = group * local_batch_size;
+        const int last =
+            std::min(block_spatial - 1, first + local_batch_size - 1);
+        c += fc::GetReductionCode(first, last, local_batch_size, "tid.x",
+                                  "tid.y", "WG_SIZE_Y", "temp");
+        if (group != upload_groups - 1) {
+          c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+        }
       }
     }
     c += "  if (dst_s >= dst_end_slice) return;\n";
@@ -929,7 +1054,9 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   c += fc::GenerateDstWrite(conv_params_.block_size, conv_params_.runtime_check,
                             conv_params_.has_bias, conv_params_.batched_weights,
                             conv_params_.runtime_batch_ids,
-                            conv_params_.spatial_groups);
+                            conv_params_.spatial_groups,
+                            /*widen_bias_add=*/!int8_math &&
+                                acc_type == DataType::kFloat32);
   c += "}\n";
 
   absl::StrReplaceAll({{"SType", ToUclDataType(dst.GetDataType(), 1)},

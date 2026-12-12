@@ -317,6 +317,28 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedInt4BlockwiseTest) {
   ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseTest(*exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4BlockwiseDeferredScalingOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseDeferredScalingOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4BlockwiseDeferredScalingCancellationTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseDeferredScalingCancellationTest(
+      *exec_env, precision(), storage()));
+}
+
 TEST_P(FullyConnectedFloatTest, FullyConnectedInt4WidthIs4BigTest) {
   const DataType data_type = DeduceDataTypeFromPrecision(precision());
   if (!exec_env->IsStorageSupported(storage(), data_type)) {
@@ -364,6 +386,16 @@ TEST_P(FullyConnectedFloatTest,
                  << " storage type: " << ToString(storage());
   }
   ABSL_ASSERT_OK(FullyConnectedInt4ExternalGroupedQuantizationBigTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt4BlockwiseZeroPointTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseZeroPointTest(
       *exec_env, precision(), storage()));
 }
 

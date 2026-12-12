@@ -14,6 +14,8 @@
 
 #include "ml_drift/webgpu/inference_context.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -25,6 +27,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "ml_drift/common/data_type.h"
+#include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/gpu_model.h"
 #include "ml_drift/common/gpu_model_builder.h"
 #include "ml_drift/common/gpu_model_util.h"
@@ -33,6 +36,7 @@
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/tensor_desc.h"
+#include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/tensor.h"
 #include "ml_drift/webgpu/environment.h"
 #include "ml_drift/webgpu/spatial_tensor.h"
@@ -419,6 +423,358 @@ TEST_F(InferenceContextTest, ExternalMutableTensorReuseAndSwap) {
   ABSL_ASSERT_OK(context_.SetTensor(out.id, &output_b));
   ABSL_ASSERT_OK(context_.Execute(env_));
   EXPECT_EQ(read_output(output_b), 32.0f);
+}
+
+#ifndef __EMSCRIPTEN__
+TEST_F(InferenceContextTest, SubgroupIdBlocklistedFallbackTest) {
+  wgpu::InstanceDescriptor instance_desc = {};
+  static const auto kTimedWaitAny = wgpu::InstanceFeatureName::TimedWaitAny;
+  instance_desc.requiredFeatureCount = 1;
+  instance_desc.requiredFeatures = &kTimedWaitAny;
+
+  const char* blocklisted_features[] = {"subgroup_id"};
+  wgpu::DawnWGSLBlocklist wgsl_blocklist;
+  wgsl_blocklist.blocklistedFeatureCount = 1;
+  wgsl_blocklist.blocklistedFeatures = blocklisted_features;
+
+  std::vector<const char*> instance_toggles = {"allow_unsafe_apis"};
+  wgpu::DawnTogglesDescriptor instance_toggles_desc;
+  instance_toggles_desc.enabledToggles = instance_toggles.data();
+  instance_toggles_desc.enabledToggleCount = instance_toggles.size();
+  instance_toggles_desc.nextInChain = &wgsl_blocklist;
+  instance_desc.nextInChain = &instance_toggles_desc;
+
+  wgpu::Instance local_instance = wgpu::CreateInstance(&instance_desc);
+  ASSERT_TRUE(local_instance);
+  ASSERT_FALSE(local_instance.HasWGSLLanguageFeature(
+      wgpu::WGSLLanguageFeatureName::SubgroupId));
+
+  wgpu::RequestAdapterOptions adapter_options = {};
+  adapter_options.powerPreference = wgpu::PowerPreference::HighPerformance;
+#ifdef __APPLE__
+  adapter_options.backendType = wgpu::BackendType::Metal;
+#elif _WIN32
+  adapter_options.backendType = wgpu::BackendType::D3D12;
+#else
+  adapter_options.backendType = wgpu::BackendType::Vulkan;
+  std::vector<const char*> adapter_toggles = {"vulkan_enable_f16_on_nvidia"};
+  wgpu::DawnTogglesDescriptor adapter_toggles_desc;
+  adapter_toggles_desc.enabledToggles = adapter_toggles.data();
+  adapter_toggles_desc.enabledToggleCount = adapter_toggles.size();
+  adapter_options.nextInChain = &adapter_toggles_desc;
+#endif
+
+  struct AdapterResult {
+    wgpu::RequestAdapterStatus status = wgpu::RequestAdapterStatus::Error;
+    wgpu::Adapter adapter;
+  } adapter_result;
+  local_instance.RequestAdapter(
+      &adapter_options, wgpu::CallbackMode::AllowSpontaneous,
+      [](wgpu::RequestAdapterStatus status, wgpu::Adapter adapter,
+         wgpu::StringView, AdapterResult* out) {
+        out->status = status;
+        out->adapter = std::move(adapter);
+      },
+      &adapter_result);
+  ASSERT_EQ(adapter_result.status, wgpu::RequestAdapterStatus::Success);
+  wgpu::Adapter adapter = std::move(adapter_result.adapter);
+  if (!adapter.HasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "Adapter does not support subgroups";
+  }
+
+  std::vector<wgpu::FeatureName> features = {
+      wgpu::FeatureName::Subgroups,
+      wgpu::FeatureName::ImplicitDeviceSynchronization,
+  };
+  if (adapter.HasFeature(wgpu::FeatureName::ShaderF16)) {
+    features.push_back(wgpu::FeatureName::ShaderF16);
+  }
+  wgpu::Limits adapter_limits;
+  adapter.GetLimits(&adapter_limits);
+  std::atomic<int> error_count{0};
+  wgpu::DeviceDescriptor device_desc;
+  device_desc.requiredFeatures = features.data();
+  device_desc.requiredFeatureCount = features.size();
+  device_desc.requiredLimits = &adapter_limits;
+  device_desc.SetUncapturedErrorCallback(
+      [](const wgpu::Device&, wgpu::ErrorType type, wgpu::StringView,
+         std::atomic<int>* count) {
+        if (type != wgpu::ErrorType::NoError) {
+          count->fetch_add(1, std::memory_order_relaxed);
+        }
+      },
+      &error_count);
+  wgpu::Device device = adapter.CreateDevice(&device_desc);
+  ASSERT_TRUE(device);
+
+  wgpu::AdapterInfo adapter_info;
+  ASSERT_EQ(adapter.GetInfo(&adapter_info), wgpu::Status::Success);
+
+  Environment local_env;
+  local_env.RequestExtension("subgroups");
+  local_env.RequestExtension("shader_f16");
+  ABSL_ASSERT_OK(local_env.Initialize(device, adapter_info));
+  EXPECT_TRUE(local_env.GetInfo().webgpu_info.supports_subgroups);
+  EXPECT_FALSE(local_env.GetInfo().webgpu_info.supports_subgroup_id);
+
+  // Run an INT4 FullyConnected graph end-to-end and verify fallback works
+  // without shader compilation errors.
+  {
+    CreateGpuModelInfo create_info = {
+        .precision = local_env.GetInfo().SupportsFP16()
+                         ? CalculationsPrecision::kF32F16
+                         : CalculationsPrecision::kF32,
+        .storage_type = TensorStorageType::kBuffer,
+    };
+    const DataType io_type = DeduceDataTypeFromPrecision(create_info.precision);
+    const int src_ch = 512;
+    const int dst_ch = 64;
+    const int group_size = 32;
+    GpuModelBuilder builder(local_env.GetInfo(), create_info.hints,
+                            create_info.precision, create_info.storage_type);
+    auto in = builder.AddTensor(BHWC(1, 1, 1, src_ch), io_type);
+    FullyConnectedInt4Attributes attr;
+    auto& weights = attr.weights.emplace<Tensor<OHWI, DataType::kInt8>>();
+    weights.shape = OHWI(dst_ch, 1, 1, src_ch);
+    weights.data.assign(weights.shape.DimensionsProduct(), 1);
+    attr.scale.shape = OHWI(dst_ch, 1, 1, src_ch / group_size);
+    attr.scale.data.assign(attr.scale.shape.DimensionsProduct(), 0.25f);
+    attr.bias.shape = Linear(dst_ch);
+    attr.bias.data.assign(dst_ch, 0.0f);
+    auto out = builder.FullyConnected(in, attr);
+    GpuModel gpu_model;
+    ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{in.id},
+                                       std::vector<uint32_t>{out.id},
+                                       &gpu_model));
+
+    InferenceContext local_ctx;
+    ABSL_ASSERT_OK(
+        local_ctx.InitFromGpuModel(local_env, create_info, &gpu_model));
+    TensorFloat32 src_tensor;
+    src_tensor.shape = BHWC(1, 1, 1, src_ch);
+    src_tensor.data.assign(src_ch, 1.0f);
+    ABSL_ASSERT_OK(local_ctx.SetInputTensor(local_env, in.id, src_tensor));
+    ABSL_ASSERT_OK(local_ctx.Execute(local_env));
+    TensorFloat32 dst_tensor;
+    ABSL_ASSERT_OK(local_ctx.GetOutputTensor(local_env, out.id, &dst_tensor));
+    ASSERT_EQ(dst_tensor.data.size(), dst_ch);
+    for (float v : dst_tensor.data) {
+      EXPECT_NEAR(v, src_ch * 0.25f, 1e-2f);
+    }
+  }
+  local_env.Tick();
+  EXPECT_EQ(error_count.load(), 0);
+}
+#endif  // !__EMSCRIPTEN__
+
+TEST_F(InferenceContextTest, UnsplitQuantizedFp16OverflowTest) {
+  if (!env_.GetInfo().SupportsFP16()) {
+    GTEST_SKIP() << "Device does not support FP16";
+  }
+  for (int which : {0, 1, 2}) {
+    for (bool subgroup : {false, true}) {
+      GpuInfo info = env_.GetInfo();
+      if (!subgroup) {
+        info.webgpu_info.supports_subgroup_id = false;
+      }
+      const int m = which == 2 ? 768 : 1536;
+      const int k = which == 2 ? 4096 : 2048;
+      CreateGpuModelInfo create_info = {
+          .precision = CalculationsPrecision::kF16,
+          .storage_type = TensorStorageType::kBuffer,
+      };
+      GpuModelBuilder builder(info, create_info.hints, create_info.precision,
+                              create_info.storage_type);
+      auto src = builder.AddTensor(BHWC(1, 1, 1, k), DataType::kFloat16);
+
+      Tensor<OHWI, DataType::kInt8> weights_q;
+      weights_q.shape = OHWI(m, 1, 1, k);
+      weights_q.data.assign(weights_q.shape.DimensionsProduct(), 4);
+
+      Tensor<OHWI, DataType::kFloat32> scales;
+      scales.shape = OHWI(m, 1, 1, k / 32);
+      scales.data.assign(scales.shape.DimensionsProduct(), 1.0f);
+
+      GpuModelBuilder::Weights weights;
+      weights.desc = builder.GetFullyConnectedInt4WeightsDesc(weights_q.shape);
+      weights.shape = weights_q.shape;
+      weights.weights = builder.AddConstantTensor(
+          GetTensorDescriptorForWeightsLayout(weights_q, weights.desc));
+      weights.scale_zp_shape = scales.shape;
+      weights.scale = builder.AddConstantTensor(
+          ScaleOrZeroPointToTensorDesc(info, scales, DataType::kFloat16));
+
+      auto dst = builder.FullyConnectedInt4ExternalWeights(src, weights,
+                                                           nullptr);
+      GpuModel graph;
+      ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{src.id},
+                                         std::vector<uint32_t>{dst.id},
+                                         &graph));
+      ASSERT_EQ(graph.nodes.size(), 1);
+
+      InferenceContext ctx;
+      ABSL_ASSERT_OK(ctx.InitFromGpuModel(env_, create_info, &graph));
+
+      TensorFloat32 inp;
+      inp.shape = BHWC(1, 1, 1, k);
+      inp.data.assign(k, 0.0f);
+      if (which == 0) {
+        // Within-subgroup overflow in kF16 reduction tree.
+        std::fill_n(inp.data.begin(), 256, -32.0f);
+        std::fill_n(inp.data.begin() + 256, 256, 64.0f);
+        std::fill_n(inp.data.begin() + 512, 256, -32.0f);
+      } else if (which == 1) {
+        // Across-subgroup overflow in kF16 reduction tree.
+        std::fill_n(inp.data.begin(), 512, 32.0f);
+        std::fill_n(inp.data.begin() + 512, 512, -32.0f);
+      } else {
+        // Per-thread overflow across multiple groups in kF16 accumulator.
+        std::fill_n(inp.data.begin(), 32, 256.0f);
+        std::fill_n(inp.data.begin() + 32, 32, -256.0f);
+        std::fill_n(inp.data.begin() + 2048, 16, 512.0f);
+        std::fill_n(inp.data.begin() + 2064, 16, -512.0f);
+      }
+
+      ABSL_ASSERT_OK(ctx.SetInputTensor(env_, src.id, inp));
+      ABSL_ASSERT_OK(ctx.Execute(env_));
+      TensorFloat32 out;
+      ABSL_ASSERT_OK(ctx.GetOutputTensor(env_, dst.id, &out));
+      ASSERT_EQ(out.data.size(), m);
+      EXPECT_THAT(out.data, ::testing::Each(0.0f));
+    }
+  }
+}
+
+TEST_F(InferenceContextTest, UnquantizedFp16OverflowTest) {
+  if (!env_.GetInfo().SupportsFP16()) {
+    GTEST_SKIP() << "Device does not support FP16";
+  }
+  for (int which : {0, 1, 2}) {
+    for (bool subgroup : {false, true}) {
+      GpuInfo info = env_.GetInfo();
+      if (which == 2) {
+        info.vendor = GpuVendor::kUnknown;
+        info.webgpu_info.max_compute_invocations_per_workgroup = 1024;
+        info.webgpu_info.max_compute_workgroup_storage_size = 32768;
+      }
+      if (!subgroup) {
+        info.webgpu_info.supports_subgroup_id = false;
+      }
+      const int m = 1536;
+      const int k = 2048;
+      CreateGpuModelInfo create_info = {
+          .precision = CalculationsPrecision::kF16,
+          .storage_type = TensorStorageType::kBuffer,
+      };
+      GpuModelBuilder builder(info, create_info.hints, create_info.precision,
+                              create_info.storage_type);
+      auto src = builder.AddTensor(BHWC(1, 1, 1, k), DataType::kFloat16);
+
+      FullyConnectedAttributes attr;
+      attr.weights.shape = OHWI(m, 1, 1, k);
+      attr.weights.data.assign(attr.weights.shape.DimensionsProduct(), 4.0f);
+      auto dst = builder.FullyConnected(src, attr);
+
+      GpuModel graph;
+      ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{src.id},
+                                         std::vector<uint32_t>{dst.id},
+                                         &graph));
+      ASSERT_EQ(graph.nodes.size(), 1);
+
+      InferenceContext ctx;
+      ABSL_ASSERT_OK(ctx.InitFromGpuModel(env_, create_info, &graph));
+
+      TensorFloat32 inp;
+      inp.shape = BHWC(1, 1, 1, k);
+      inp.data.assign(k, 0.0f);
+      if (which == 0) {
+        // Within-subgroup overflow in kF16 reduction tree.
+        for (int i = 0; i < k; i += 256) {
+          std::fill_n(inp.data.begin() + i, 32, -32.0f);
+          std::fill_n(inp.data.begin() + i + 32, 32, 64.0f);
+          std::fill_n(inp.data.begin() + i + 64, 32, -32.0f);
+        }
+      } else if (which == 1) {
+        // Across-subgroup overflow in kF16 reduction tree.
+        for (int i = 0; i < k; i += 256) {
+          std::fill_n(inp.data.begin() + i, 64, 32.0f);
+          std::fill_n(inp.data.begin() + i + 64, 64, -32.0f);
+        }
+      } else {
+        // Masked-vendor WebGPU workgroup overflow in kF16 reduction.
+        std::fill_n(inp.data.begin(), 4, 2048.0f);
+        std::fill_n(inp.data.begin() + 32, 4, -2048.0f);
+        std::fill_n(inp.data.begin() + 128, 4, 2048.0f);
+        std::fill_n(inp.data.begin() + 160, 4, -2048.0f);
+      }
+
+      ABSL_ASSERT_OK(ctx.SetInputTensor(env_, src.id, inp));
+      ABSL_ASSERT_OK(ctx.Execute(env_));
+      TensorFloat32 out;
+      ABSL_ASSERT_OK(ctx.GetOutputTensor(env_, dst.id, &out));
+      ASSERT_EQ(out.data.size(), m);
+      EXPECT_THAT(out.data, ::testing::Each(0.0f));
+    }
+  }
+}
+
+TEST_F(InferenceContextTest, MaskedVendorWebGpuWorkGroupTest) {
+  GpuInfo masked_info = env_.GetInfo();
+  masked_info.vendor = GpuVendor::kUnknown;
+  masked_info.webgpu_info.max_compute_invocations_per_workgroup = 1024;
+  masked_info.webgpu_info.max_compute_workgroup_storage_size = 32768;
+
+  CreateGpuModelInfo create_info = {
+      .precision = masked_info.SupportsFP16() ? CalculationsPrecision::kF16
+                                              : CalculationsPrecision::kF32,
+      .storage_type = TensorStorageType::kBuffer,
+  };
+  const DataType io_type = DeduceDataTypeFromPrecision(create_info.precision);
+  const int m = 1024;
+  const int k = 2048;
+  GpuModelBuilder builder(masked_info, create_info.hints, create_info.precision,
+                          create_info.storage_type);
+  auto src = builder.AddTensor(BHWC(1, 1, 1, k), io_type);
+
+  Tensor<OHWI, DataType::kInt8> weights_q;
+  weights_q.shape = OHWI(m, 1, 1, k);
+  weights_q.data.assign(weights_q.shape.DimensionsProduct(), 2);
+
+  Tensor<OHWI, DataType::kFloat32> scales;
+  scales.shape = OHWI(m, 1, 1, k / 32);
+  scales.data.assign(scales.shape.DimensionsProduct(), 0.25f);
+
+  GpuModelBuilder::Weights weights;
+  weights.desc = builder.GetFullyConnectedInt4WeightsDesc(weights_q.shape);
+  weights.shape = weights_q.shape;
+  weights.weights = builder.AddConstantTensor(
+      GetTensorDescriptorForWeightsLayout(weights_q, weights.desc));
+  weights.scale_zp_shape = scales.shape;
+  weights.scale = builder.AddConstantTensor(
+      ScaleOrZeroPointToTensorDesc(masked_info, scales, io_type));
+
+  auto dst = builder.FullyConnectedInt4ExternalWeights(src, weights, nullptr);
+  GpuModel graph;
+  ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{src.id},
+                                     std::vector<uint32_t>{dst.id}, &graph));
+  ASSERT_EQ(graph.nodes.size(), 1);
+  const int3 wg = graph.nodes[0].gpu_operation->work_group_size_;
+  EXPECT_GE(wg.x, 4);
+  EXPECT_EQ(wg.x * wg.y, 256);
+
+  InferenceContext ctx;
+  ABSL_ASSERT_OK(ctx.InitFromGpuModel(env_, create_info, &graph));
+  TensorFloat32 inp;
+  inp.shape = BHWC(1, 1, 1, k);
+  inp.data.assign(k, 1.0f);
+  ABSL_ASSERT_OK(ctx.SetInputTensor(env_, src.id, inp));
+  ABSL_ASSERT_OK(ctx.Execute(env_));
+  TensorFloat32 out;
+  ABSL_ASSERT_OK(ctx.GetOutputTensor(env_, dst.id, &out));
+  ASSERT_EQ(out.data.size(), m);
+  for (float v : out.data) {
+    EXPECT_NEAR(v, k * 2.0f * 0.25f, 1e-2f);
+  }
 }
 
 }  // namespace
