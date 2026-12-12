@@ -153,6 +153,20 @@ absl::Status FullyConnectedPackedGroupsTest(TestExecutionEnvironment& env,
                                             CalculationsPrecision precision,
                                             TensorStorageType storage);
 
+absl::Status FullyConnectedInt4SplitKTest(TestExecutionEnvironment& env,
+                                          CalculationsPrecision precision,
+                                          TensorStorageType storage);
+absl::Status FullyConnectedInt4SplitKCancellingPartialsOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+
+absl::Status FullyConnectedInt8SplitKTest(TestExecutionEnvironment& env,
+                                          CalculationsPrecision precision,
+                                          TensorStorageType storage);
+absl::Status FullyConnectedSplitKIntraSliceOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+
 }  // namespace ml_drift
 
 #endif  // ML_DRIFT_COMMON_KERNELS_TESTS_FULLY_CONNECTED_TEST_UTIL_H_

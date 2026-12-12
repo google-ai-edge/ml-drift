@@ -15,6 +15,8 @@
 #include "ml_drift/common/kernels/fully_connected.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -152,10 +154,13 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
   const int src_slices = DivideRoundUp(weights_shape.i, 4);
   // For block-quantized weights, the outer reduction loop iterates over
   // scale_zp_shape.i groups rather than src_slices.
-  const int max_y_size =
+  int max_y_size =
       is_block_quantized
           ? params.scale_zp_shape.i
           : (is_quantized ? src_slices : DivideRoundUp(src_slices, 4));
+  if (params.split_k > 1) {
+    max_y_size = std::max(1, DivideRoundUp(max_y_size, params.split_k));
+  }
   int groups_count = 1;
   if (params.runtime_check.packed_groups.has_value()) {
     const int w_groups =
@@ -169,6 +174,9 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
   if (params.spatial_groups && params.dst_shape.has_value()) {
     groups_count *= GetSpatialGroupsCount(*params.dst_shape, params.block_size,
                                           params.batched_weights);
+  }
+  if (params.split_k > 1) {
+    groups_count *= params.split_k;
   }
   const int total_task_size = dst_slices * groups_count;
   if (gpu_info.IsApple() && gpu_info.IsApiMetal()) {
@@ -375,8 +383,18 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     // wide enough for 32-byte DRAM sector coalescing while targeting multi-wave
     // occupancy (with a conservative floor when cu_count is unknown/masked).
     if (params.weights_type == DataType::kInt4 ||
-        params.weights_type == DataType::kInt8) {
-      min_x_size = dst_slices >= 512 ? 8 : 4;
+        params.weights_type == DataType::kInt8 ||
+        (params.weights_type == DataType::kInt2 && params.split_k > 1)) {
+      if (params.split_k > 1) {
+        // Split-K already provides multi-wave occupancy; keep x_size wide
+        // enough for a full 128-byte cache line per warp (16 for INT4/INT2,
+        // 8 for INT8/16B).
+        const int bytes_per_thread = 16 * SizeInBitsOf(params.weights_type) / 8;
+        const int coalesce_x = std::clamp(128 / bytes_per_thread, 8, 16);
+        min_x_size = dst_slices >= coalesce_x ? coalesce_x : 4;
+      } else {
+        min_x_size = dst_slices >= 512 ? 8 : 4;
+      }
     }
     if (fc::GetFixedSubgroupSizeForShuffleDown(gpu_info) > 1) {
       target_wgs = std::max(gpu_info.GetComputeUnitsCount() * 4, 256);
@@ -728,6 +746,9 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   if (conv_params_.batched_weights) {
     c += fc::GetWeightsBatchId(conv_params_.runtime_batch_ids);
   }
+  if (conv_params_.split_k > 1) {
+    c += "  int split_id = ucl::GetGroupId<2>();\n";
+  }
   if (conv_params_.spatial_groups) {
     c += "  int spatial_groups = ucl::GetGroupId<1>();\n";
     if (src.HasAxis(Axis::kBatch)) {
@@ -875,9 +896,19 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   const std::string start_slice = wg_reduction_ ? "tid.y" : "0";
   const std::string slice_stride = wg_reduction_ ? "WG_SIZE_Y" : "1";
   if (is_block_quantized) {
-    c += "  for (int src_group_id = " + start_slice +
-         "; src_group_id < args.src_groups; src_group_id += " + slice_stride +
-         ") {\n";
+    if (conv_params_.split_k > 1) {
+      const std::string split_k_str = std::to_string(conv_params_.split_k);
+      c += "  int k_start = (split_id * args.src_groups) / " + split_k_str +
+           ";\n";
+      c += "  int k_end = ((split_id + 1) * args.src_groups) / " + split_k_str +
+           ";\n";
+      c += "  for (int src_group_id = k_start + " + start_slice +
+           "; src_group_id < k_end; src_group_id += " + slice_stride + ") {\n";
+    } else {
+      c += "  for (int src_group_id = " + start_slice +
+           "; src_group_id < args.src_groups; src_group_id += " + slice_stride +
+           ") {\n";
+    }
     if (late_weights_scaling) {
       c += fc::ReadScaleOffsetBlock(o_slice, conv_params_.scale_zp_shape,
                                     conv_params_.has_zero_point,
@@ -892,8 +923,18 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
          "src_sub_id += 1) {\n";
     c += "    int src_s = src_group_id * args.src_group_size + src_sub_id;\n";
   } else {
-    c += "  for (int src_s = " + start_slice + "; src_s < " + src_end_slices +
-         "; src_s += " + slice_stride + ") {\n";
+    if (conv_params_.split_k > 1) {
+      const std::string split_k_str = std::to_string(conv_params_.split_k);
+      c += "  int k_start = (split_id * " + src_end_slices + ") / " +
+           split_k_str + ";\n";
+      c += "  int k_end = ((split_id + 1) * " + src_end_slices + ") / " +
+           split_k_str + ";\n";
+      c += "  for (int src_s = k_start + " + start_slice +
+           "; src_s < k_end; src_s += " + slice_stride + ") {\n";
+    } else {
+      c += "  for (int src_s = " + start_slice + "; src_s < " + src_end_slices +
+           "; src_s += " + slice_stride + ") {\n";
+    }
   }
   for (int i = 0; i < block_spatial; ++i) {
     const int3 bhw = fc::GetBlockSpatialCoords(i, conv_params_.block_size);
@@ -1051,16 +1092,24 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += "  if (dst_s >= dst_end_slice) return;\n";
     c += "  if (tid.y != 0) return;\n";
   }
-  c += fc::GenerateDstWrite(conv_params_.block_size, conv_params_.runtime_check,
-                            conv_params_.has_bias, conv_params_.batched_weights,
-                            conv_params_.runtime_batch_ids,
-                            conv_params_.spatial_groups,
-                            /*widen_bias_add=*/!int8_math &&
-                                acc_type == DataType::kFloat32);
+  if (conv_params_.split_k > 1) {
+    c += "  args.dst_tensor::type res_value = "
+         "ucl::Convert<args.dst_tensor::type>(r_sp0);\n";
+    c += "  args.dst_tensor.Write(res_value, split_id, 0, dst_s, 0);\n";
+  } else {
+    c += fc::GenerateDstWrite(conv_params_.block_size,
+                              conv_params_.runtime_check, conv_params_.has_bias,
+                              conv_params_.batched_weights,
+                              conv_params_.runtime_batch_ids,
+                              conv_params_.spatial_groups,
+                              /*widen_bias_add=*/!int8_math &&
+                                  acc_type == DataType::kFloat32);
+  }
   c += "}\n";
 
-  absl::StrReplaceAll({{"SType", ToUclDataType(dst.GetDataType(), 1)},
-                       {"Type", ToUclDataType(dst.GetDataType(), 4)},
+  const DataType io_type = int8_math ? dst.GetDataType() : src.GetDataType();
+  absl::StrReplaceAll({{"SType", ToUclDataType(io_type, 1)},
+                       {"Type", ToUclDataType(io_type, 4)},
                        {"AccSType", ToUclDataType(acc_type, 1)},
                        {"AccType", ToUclDataType(acc_type, 4)},
                        {"WG_SIZE_X", std::to_string(work_group_size_.x)},
@@ -1089,6 +1138,9 @@ absl::Status FullyConnected::BindArguments(ArgumentsBinder* args) {
 }
 
 int3 FullyConnected::GetGridSize() const {
+  if (conv_params_.split_k > 1) {
+    return int3(dst_[0]->Slices(), work_group_size_.y, conv_params_.split_k);
+  }
   int w_batch_size = conv_params_.batched_weights ? dst_[0]->Height() : 1;
   int spatial_groups = 1;
   if (conv_params_.runtime_check.packed_groups.has_value()) {
@@ -1203,12 +1255,146 @@ WeightsDescription GetFullyConnectedWeightsDesc(const GpuInfo& gpu_info,
   return weights_desc;
 }
 
+namespace {
+bool HasRuntimeCheck(const ConvRuntimeCheckDesc& runtime_check) {
+  return runtime_check.HasValues() ||
+         runtime_check.softmax_mask_value.has_value() ||
+         runtime_check.packed_groups.has_value() ||
+         runtime_check.ring_o_offset_index.has_value() ||
+         runtime_check.ring_i_offset_index.has_value() ||
+         runtime_check.ring_size.has_value();
+}
+
+class FullyConnectedSplitKReduce : public GPUOperation {
+ public:
+  FullyConnectedSplitKReduce(const TensorDescriptor& partial_src,
+                             const TensorDescriptor& dst,
+                             const TensorDescriptor* bias, int split_k) {
+    AddSrcTensor("src_tensor", partial_src);
+    if (bias) {
+      AddSrcTensor("biases", *bias);
+    }
+    AddDstTensor("dst_tensor", dst);
+    work_group_size_ = int3(64, 1, 1);
+
+    std::string c;
+    c += "MAIN_FUNCTION($0) {\n";
+    c += "  int dst_s = ucl::GetGlobalId<0>();\n";
+    c += "  if (dst_s >= args.dst_tensor.Slices()) return;\n";
+    c += "  float4 acc = ucl::Convert<float4>(args.src_tensor.Read(0, 0, "
+         "dst_s, 0));\n";
+    c += "  for (int i = 1; i < " + std::to_string(split_k) + "; ++i) {\n";
+    c += "    acc += ucl::Convert<float4>(args.src_tensor.Read(i, 0, dst_s, "
+         "0));\n";
+    c += "  }\n";
+    if (bias) {
+      c += "  acc += ucl::Convert<float4>(args.biases.Read(dst_s));\n";
+    }
+    c += "  args.dst_tensor::type res_value = "
+         "ucl::Convert<args.dst_tensor::type>(acc);\n";
+    c += "  args.dst_tensor.Write(res_value, 0, 0, dst_s, 0);\n";
+    c += "}\n";
+    code_ = std::move(c);
+  }
+
+  int3 GetGridSize() const override { return int3(dst_[0]->Slices(), 1, 1); }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType tuning_type, const GpuInfo& gpu_info,
+      const KernelInfo& kernel_info) const override {
+    return {work_group_size_};
+  }
+};
+}  // namespace
+
+int GetRecommendedFullyConnectedSplitK(
+    const GpuInfo& gpu_info, const ExternalWeights& weights,
+    const BHWC& dst_shape, const TensorDescriptor& src,
+    const TensorDescriptor* src_exp,
+    const ConvRuntimeCheckDesc& runtime_check) {
+  if (gpu_info.IsMobileGpu() || !weights.desc.IsLinearLayout()) {
+    return 1;
+  }
+  int cu_count = gpu_info.GetComputeUnitsCount();
+  if (!gpu_info.IsDesktopGpu() && gpu_info.IsApiWebGpu() &&
+      !gpu_info.webgpu_info.is_integrated_gpu &&
+      gpu_info.GetMaxWorkGroupTotalSize() >= 512 &&
+      gpu_info.webgpu_info.max_compute_workgroup_storage_size >= 32768) {
+    // Conservative desktop-class CU floor when WebGPU adapterInfo is masked.
+    cu_count = std::max(cu_count, 32);
+  }
+  if (cu_count < 16) {
+    return 1;
+  }
+  const DataType weights_type = fc::GetDataTypeForWeights(weights.desc.type);
+  if (!fc::IsQuantized(weights_type) || src.GetDataType() == DataType::kInt8) {
+    return 1;
+  }
+  if (dst_shape.b != 1 || dst_shape.h != 1 || dst_shape.w != 1 ||
+      weights.shape.h != 1 || src_exp != nullptr ||
+      HasRuntimeCheck(runtime_check)) {
+    return 1;
+  }
+  // Compute the x_size needed for a full 128-byte cache line per warp
+  // (16 for INT4/8B and INT2/4B clamped, 8 for INT8/16B).
+  const int bytes_per_thread = 16 * SizeInBitsOf(weights.desc.type) / 8;
+  const int coalesce_x = std::clamp(128 / bytes_per_thread, 8, 16);
+  const int dst_slices = DivideRoundUp(weights.shape.o, 4);
+  if (dst_slices < coalesce_x) {
+    return 1;
+  }
+  // Only split when the full-coalescing grid under-occupies the device's
+  // compute units (< 1 full wave).
+  const int base_wgs = DivideRoundUp(dst_slices, coalesce_x);
+  if (base_wgs >= cu_count) {
+    return 1;
+  }
+
+  // Small-model guard: DRAM bandwidth savings must exceed Pass-2 dispatch
+  // overhead. Severely under-occupied shapes (< 50% of CUs) gain ~2x and break
+  // even around 6 MB; moderately under-occupied shapes (50-99% of CUs) gain
+  // ~1.5x and break even around 12 MB.
+  const int64_t weight_bytes = static_cast<int64_t>(weights.shape.o) *
+                               weights.shape.i *
+                               SizeInBitsOf(weights.desc.type) / 8;
+  const int64_t min_weight_bytes =
+      (base_wgs * 2 < cu_count) ? (6LL * 1024 * 1024) : (12LL * 1024 * 1024);
+  if (weight_bytes < min_weight_bytes) {
+    return 1;
+  }
+
+  const bool is_block_quantized =
+      weights.scale != nullptr &&
+      fc::IsBlockQuantized(weights_type, weights.scale_zp_shape);
+  const int total_k = is_block_quantized ? weights.scale_zp_shape.i
+                                         : DivideRoundUp(weights.shape.i, 4);
+  // Keep at least 16 groups/slices per split so every tid.y lane in a
+  // (16, 16, 1) workgroup performs at least one iteration.
+  const int max_split_by_k = total_k / 16;
+  if (max_split_by_k < 2) {
+    return 1;
+  }
+
+  const int target_wgs = 3 * cu_count;
+  const int desired_split = DivideRoundUp(target_wgs, base_wgs);
+  const int split_k = std::min({desired_split, max_split_by_k, 8});
+  return split_k >= 2 ? split_k : 1;
+}
+
+std::unique_ptr<GPUOperation> CreateFullyConnectedSplitKReduce(
+    const GpuInfo& gpu_info, const TensorDescriptor& partial_src,
+    const TensorDescriptor& dst, const TensorDescriptor* bias, int split_k) {
+  return std::make_unique<FullyConnectedSplitKReduce>(partial_src, dst, bias,
+                                                      split_k);
+}
+
 absl::StatusOr<FullyConnected> CreateFullyConnectedExternalWeights(
     const GpuInfo& gpu_info, CalculationsPrecision precision,
     const TensorDescriptor& src, const TensorDescriptor& dst,
     const ExternalWeights& weights, const TensorDescriptor* bias,
     const BHWC* dst_shape_ptr, const TensorDescriptor* src_exp,
-    const ConvRuntimeCheckDesc& runtime_check, const int3* wg_size) {
+    const ConvRuntimeCheckDesc& runtime_check, const int3* wg_size,
+    int split_k) {
   const auto& weights_desc = weights.desc;
   const auto& weights_shape = weights.shape;
 
@@ -1278,6 +1464,35 @@ absl::StatusOr<FullyConnected> CreateFullyConnectedExternalWeights(
         GetRecommendedMaxTotalSpatialSize(gpu_info, precision));
     conv_params.spatial_groups = HasSpatialGroups(
         dst_shape_ptr, conv_params.block_size, conv_params.batched_weights);
+  }
+  if (split_k < 1) {
+    return absl::InvalidArgumentError("split_k must be >= 1.");
+  }
+  conv_params.split_k = split_k;
+  if (split_k > 1) {
+    const int block_spatial = conv_params.block_size.b *
+                              conv_params.block_size.w *
+                              conv_params.block_size.h;
+    if (block_spatial != 1 || conv_params.spatial_groups ||
+        conv_params.batched_weights || HasRuntimeCheck(runtime_check) ||
+        conv_params.softmax_input_activation ||
+        src.GetDataType() == DataType::kInt8) {
+      return absl::InvalidArgumentError(
+          "Split-K is only supported for single-spatial, non-batched, "
+          "floating-point-activation FullyConnected without runtime checks.");
+    }
+    if (bias != nullptr) {
+      return absl::InvalidArgumentError(
+          "Split-K Pass 1 does not support bias; apply bias in "
+          "CreateFullyConnectedSplitKReduce.");
+    }
+    if (dst.GetDataType() != DataType::kFloat32) {
+      return absl::InvalidArgumentError(
+          "Split-K Pass 1 requires a Float32 partial destination tensor.");
+    }
+    if (precision == CalculationsPrecision::kF16) {
+      precision = CalculationsPrecision::kF32F16;
+    }
   }
   if (wg_size) {
     conv_params.wg_size = *wg_size;

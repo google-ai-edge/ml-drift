@@ -381,6 +381,7 @@ cc_test(
         "//ml_drift/common:precision",
         "//ml_drift/common:shape",
         "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels:fully_connected",
         "//ml_drift/common/task:tensor_desc",
         "//ml_drift/common/task:weights_conversion",
         "@com_google_absl//absl/log:absl_check",

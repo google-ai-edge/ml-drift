@@ -31,6 +31,7 @@
 #include "ml_drift/common/gpu_model.h"
 #include "ml_drift/common/gpu_model_builder.h"
 #include "ml_drift/common/gpu_model_util.h"
+#include "ml_drift/common/kernels/fully_connected.h"
 #include "ml_drift/common/model.h"
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
@@ -774,6 +775,111 @@ TEST_F(InferenceContextTest, MaskedVendorWebGpuWorkGroupTest) {
   ASSERT_EQ(out.data.size(), m);
   for (float v : out.data) {
     EXPECT_NEAR(v, k * 2.0f * 0.25f, 1e-2f);
+  }
+}
+
+TEST_F(InferenceContextTest, SplitKIntraSliceFp16OverflowTest) {
+  if (!env_.GetInfo().SupportsFP16()) {
+    GTEST_SKIP() << "Device does not support FP16";
+  }
+  auto run_case = [&](const GpuInfo& builder_info, int bit_count,
+                      bool blocked) -> int {
+    const int m = 1024;
+    const int k = bit_count == 2 ? 32768 : 16384;
+    CreateGpuModelInfo create_info = {
+        .precision = CalculationsPrecision::kF16,
+        .storage_type = TensorStorageType::kBuffer,
+    };
+    GpuModelBuilder builder(builder_info, create_info.hints,
+                            create_info.precision, create_info.storage_type);
+    auto src = builder.AddTensor(BHWC(1, 1, 1, k), DataType::kFloat16);
+
+    Tensor<OHWI, DataType::kInt8> weights_q;
+    weights_q.shape = OHWI(m, 1, 1, k);
+    weights_q.data.assign(weights_q.shape.DimensionsProduct(),
+                          bit_count == 8 ? 64 : (bit_count == 4 ? 4 : 1));
+
+    Tensor<OHWI, DataType::kFloat32> scales;
+    scales.shape = OHWI(m, 1, 1, blocked ? k / 32 : 1);
+    scales.data.assign(scales.shape.DimensionsProduct(),
+                       bit_count == 2 ? 4.0f : 1.0f);
+
+    GpuModelBuilder::Weights weights;
+    weights.desc =
+        bit_count == 8 ? builder.GetFullyConnectedInt8WeightsDesc(
+                             weights_q.shape)
+        : bit_count == 4
+            ? builder.GetFullyConnectedInt4WeightsDesc(weights_q.shape)
+            : builder.GetFullyConnectedInt2WeightsDesc(weights_q.shape);
+    weights.shape = weights_q.shape;
+    weights.weights = builder.AddConstantTensor(
+        GetTensorDescriptorForWeightsLayout(weights_q, weights.desc));
+    weights.scale_zp_shape = scales.shape;
+    weights.scale = builder.AddConstantTensor(
+        ScaleOrZeroPointToTensorDesc(builder_info, scales, DataType::kFloat16));
+
+    ExternalWeights ext_weights;
+    ext_weights.desc = weights.desc;
+    ext_weights.shape = weights.shape;
+    ext_weights.scale_zp_shape = weights.scale_zp_shape;
+    ext_weights.scale = &weights.scale->tensor_desc;
+    const int expected_split_k = GetRecommendedFullyConnectedSplitK(
+        builder_info, ext_weights, BHWC(1, 1, 1, m), src.tensor_desc);
+
+    auto dst =
+        bit_count == 8
+            ? builder.FullyConnectedInt8ExternalWeights(src, weights, nullptr)
+        : bit_count == 4
+            ? builder.FullyConnectedInt4ExternalWeights(src, weights, nullptr)
+            : builder.FullyConnectedInt2ExternalWeights(src, weights, nullptr);
+
+    GpuModel graph;
+    ABSL_EXPECT_OK(builder.GetGpuModel(std::vector<uint32_t>{src.id},
+                                       std::vector<uint32_t>{dst.id}, &graph));
+    EXPECT_EQ(graph.nodes.size(), expected_split_k > 1 ? 2 : 1);
+
+    InferenceContext ctx;
+    ABSL_EXPECT_OK(ctx.InitFromGpuModel(env_, create_info, &graph));
+
+    TensorFloat32 inp;
+    inp.shape = BHWC(1, 1, 1, k);
+    inp.data.assign(k, 0.0f);
+    // Each nonzero product is +/-16384. Four consecutive positive products in
+    // one 4-channel slice sum to +65536 (> FP16 max 65504) before cancelling
+    // with two negative pairs (-32768 each).
+    const int spacing = blocked ? 4 : 1024;
+    const float x = bit_count == 8 ? 256.0f : 4096.0f;
+    std::fill_n(inp.data.begin(), 2, -x);
+    std::fill_n(inp.data.begin() + spacing, 4, x);
+    std::fill_n(inp.data.begin() + 2 * spacing, 2, -x);
+
+    ABSL_EXPECT_OK(ctx.SetInputTensor(env_, src.id, inp));
+    ABSL_EXPECT_OK(ctx.Execute(env_));
+    TensorFloat32 out;
+    ABSL_EXPECT_OK(ctx.GetOutputTensor(env_, dst.id, &out));
+    EXPECT_EQ(out.data.size(), m);
+    EXPECT_THAT(out.data, ::testing::Each(0.0f));
+    return expected_split_k;
+  };
+
+  GpuInfo high_cu_info = env_.GetInfo();
+  high_cu_info.vendor = GpuVendor::kNvidia;
+  high_cu_info.nvidia_info.architecture = NvidiaArchitecture::kAmpere;
+  high_cu_info.nvidia_info.gpu_type = NvidiaGpu::kRTX3080Ti;
+
+  GpuInfo low_cu_info = env_.GetInfo();
+  low_cu_info.vendor = GpuVendor::kNvidia;
+  low_cu_info.nvidia_info.architecture = NvidiaArchitecture::kPascal;
+  low_cu_info.nvidia_info.gpu_type = NvidiaGpu::kGTX1080Ti;
+
+  for (int bit_count : {8, 4, 2}) {
+    for (bool blocked : {true, false}) {
+      const int expected_split_k = run_case(env_.GetInfo(), bit_count, blocked);
+      if (expected_split_k == 1) {
+        EXPECT_GT(run_case(high_cu_info, bit_count, blocked), 1);
+      }
+      run_case(low_cu_info, bit_count, blocked);
+    }
   }
 }
 

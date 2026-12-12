@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -63,6 +64,7 @@ class FullyConnected : public GPUOperation {
     BHWC block_size = BHWC(1, 1, 1, 1);
     int3 wg_size = int3(0, 0, 0);
     std::optional<BHWC> dst_shape;
+    int split_k = 1;
   };
 
   // Move only
@@ -88,7 +90,8 @@ class FullyConnected : public GPUOperation {
       const TensorDescriptor& src, const TensorDescriptor& dst,
       const ExternalWeights& weights, const TensorDescriptor* bias,
       const BHWC* dst_shape_ptr, const TensorDescriptor* src_exp,
-      const ConvRuntimeCheckDesc& runtime_check, const int3* wg_size);
+      const ConvRuntimeCheckDesc& runtime_check, const int3* wg_size,
+      int split_k);
   friend absl::StatusOr<FullyConnected> CreateFullyConnectedWeightsBatchIds(
       const GpuInfo& gpu_info, CalculationsPrecision precision,
       const TensorDescriptor& src, const TensorDescriptor& batch_ids,
@@ -160,7 +163,24 @@ absl::StatusOr<FullyConnected> CreateFullyConnectedExternalWeights(
     const ExternalWeights& weights, const TensorDescriptor* bias,
     const BHWC* dst_shape_ptr, const TensorDescriptor* src_exp = nullptr,
     const ConvRuntimeCheckDesc& runtime_check = {},
-    const int3* wg_size = nullptr);
+    const int3* wg_size = nullptr, int split_k = 1);
+
+// Returns the recommended Split-K factor (>= 1) for a quantized FullyConnected
+// GEMV operation based on queried device capabilities and problem dimensions.
+// Returns 1 when Split-K is not beneficial or not applicable.
+int GetRecommendedFullyConnectedSplitK(
+    const GpuInfo& gpu_info, const ExternalWeights& weights,
+    const BHWC& dst_shape, const TensorDescriptor& src,
+    const TensorDescriptor* src_exp = nullptr,
+    const ConvRuntimeCheckDesc& runtime_check = {});
+
+// Creates the second-pass reduction operation for a Split-K FullyConnected
+// operation. Sums `split_k` partial outputs of shape [1, 1, split_k, C] along
+// the width dimension, optionally adds `bias`, and writes [1, 1, 1, C].
+// Downstream elementwise post-ops link onto this operation.
+std::unique_ptr<GPUOperation> CreateFullyConnectedSplitKReduce(
+    const GpuInfo& gpu_info, const TensorDescriptor& partial_src,
+    const TensorDescriptor& dst, const TensorDescriptor* bias, int split_k);
 
 // Creates a fully connected operation with batched weights accessed via
 // batch_ids. The batch dimension of src and dst is at the H dimension of their
