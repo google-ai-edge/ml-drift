@@ -950,5 +950,75 @@ TEST_F(InferenceContextTest, SplitKIntraSliceFp16OverflowTest) {
   }
 }
 
+TEST_F(InferenceContextTest, FusedQuantizedFp16OverflowTest) {
+  if (!env_.GetInfo().SupportsFP16()) {
+    GTEST_SKIP() << "Device does not support FP16";
+  }
+  for (bool subgroup : {false, true}) {
+    GpuInfo info = env_.GetInfo();
+    if (!subgroup) {
+      info.webgpu_info.supports_subgroup_id = false;
+    }
+    const int m = 768;
+    const int k = 2048;
+    CreateGpuModelInfo create_info = {
+        .precision = CalculationsPrecision::kF16,
+        .storage_type = TensorStorageType::kBuffer,
+    };
+    GpuModelBuilder builder(info, create_info.hints, create_info.precision,
+                            create_info.storage_type);
+    auto src = builder.AddTensor(BHWC(1, 1, 1, k), DataType::kFloat16);
+
+    Tensor<OHWI, DataType::kInt8> weights_q;
+    weights_q.shape = OHWI(m, 1, 1, k);
+    weights_q.data.assign(weights_q.shape.DimensionsProduct(), 4);
+
+    Tensor<OHWI, DataType::kFloat32> scales;
+    scales.shape = OHWI(m, 1, 1, k / 32);
+    scales.data.assign(scales.shape.DimensionsProduct(), 1.0f);
+
+    GpuModelBuilder::Weights weights;
+    weights.desc = builder.GetFullyConnectedInt4WeightsDesc(weights_q.shape);
+    weights.shape = weights_q.shape;
+    weights.weights = builder.AddConstantTensor(
+        GetTensorDescriptorForWeightsLayout(weights_q, weights.desc));
+    weights.scale_zp_shape = scales.shape;
+    weights.scale = builder.AddConstantTensor(
+        ScaleOrZeroPointToTensorDesc(info, scales, DataType::kFloat16));
+
+    auto dst0 = builder.FullyConnectedInt4ExternalWeights(src, weights,
+                                                          nullptr);
+    auto dst1 = builder.FullyConnectedInt4ExternalWeights(src, weights,
+                                                          nullptr);
+    GpuModel graph;
+    ABSL_ASSERT_OK(builder.GetGpuModel(std::vector<uint32_t>{src.id},
+                                       std::vector<uint32_t>{dst0.id, dst1.id},
+                                       &graph));
+    ASSERT_EQ(graph.nodes.size(), 1);
+
+    InferenceContext ctx;
+    ABSL_ASSERT_OK(ctx.InitFromGpuModel(env_, create_info, &graph));
+
+    TensorFloat32 inp;
+    inp.shape = BHWC(1, 1, 1, k);
+    inp.data.assign(k, 0.0f);
+    std::fill_n(inp.data.begin(), 256, -32.0f);
+    std::fill_n(inp.data.begin() + 256, 256, 64.0f);
+    std::fill_n(inp.data.begin() + 512, 256, -32.0f);
+
+    ABSL_ASSERT_OK(ctx.SetInputTensor(env_, src.id, inp));
+    ABSL_ASSERT_OK(ctx.Execute(env_));
+
+    TensorFloat32 out0, out1;
+    ABSL_ASSERT_OK(ctx.GetOutputTensor(env_, dst0.id, &out0));
+    ASSERT_EQ(out0.data.size(), m);
+    EXPECT_THAT(out0.data, ::testing::Each(0.0f));
+
+    ABSL_ASSERT_OK(ctx.GetOutputTensor(env_, dst1.id, &out1));
+    ASSERT_EQ(out1.data.size(), m);
+    EXPECT_THAT(out1.data, ::testing::Each(0.0f));
+  }
+}
+
 }  // namespace
 }  // namespace ml_drift::webgpu

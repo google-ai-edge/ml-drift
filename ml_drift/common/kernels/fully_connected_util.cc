@@ -79,17 +79,19 @@ void AddRuntimeParam(const ConvRuntimeCheckDesc& runtime_check,
 
 std::string ReadScaleZeroPointBlock(const std::string& o_slice,
                                     const OHWI& scale_zp_shape,
-                                    bool has_zero_point,
-                                    DataType weights_type) {
+                                    bool has_zero_point, DataType weights_type,
+                                    const std::string& arg_suffix) {
   std::string c;
   const int range_shift = GetRangeShift(weights_type);
   std::string coords = o_slice + ", 0, src_group_id";
   if (scale_zp_shape.h != 1) {
     coords = o_slice + ", w_batch_id, src_group_id";
   }
-  c += "    w_scale = args.weights_scale.Read(" + coords + ");\n";
+  c += "    w_scale = args.weights_scale" + arg_suffix + ".Read(" + coords +
+       ");\n";
   if (has_zero_point) {
-    c += "    Type w_zp = args.weights_zero_point.Read(" + coords + ");\n";
+    c += "    Type w_zp = args.weights_zero_point" + arg_suffix + ".Read(" +
+         coords + ");\n";
     c += "    w_bias = -w_scale * (ucl::Init<Type>(" +
          std::to_string(range_shift) + ") + w_zp);\n";
   } else {
@@ -126,17 +128,19 @@ std::string ReadScaleOffsetBlock(const std::string& o_slice,
 
 std::string ReadScaleZeroPointLinear(const std::string& o_slice,
                                      const OHWI& scale_zp_shape,
-                                     bool has_zero_point,
-                                     DataType weights_type) {
+                                     bool has_zero_point, DataType weights_type,
+                                     const std::string& arg_suffix) {
   std::string c;
   const int range_shift = GetRangeShift(weights_type);
   std::string coords = o_slice;
   if (scale_zp_shape.h != 1) {
     coords += ", w_batch_id, 0";
   }
-  c += "  w_scale = args.weights_scale.Read(" + coords + ");\n";
+  c += "  w_scale = args.weights_scale" + arg_suffix + ".Read(" + coords +
+       ");\n";
   if (has_zero_point) {
-    c += "  Type w_zp = args.weights_zero_point.Read(" + coords + ");\n";
+    c += "  Type w_zp = args.weights_zero_point" + arg_suffix + ".Read(" +
+         coords + ");\n";
     c += "  w_bias = -w_scale * (ucl::Init<Type>(" +
          std::to_string(range_shift) + ") + w_zp);\n";
   } else {

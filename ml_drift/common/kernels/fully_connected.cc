@@ -33,7 +33,9 @@
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/arguments.h"
+#include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/compiler_options.h"
+#include "ml_drift/common/task/gpu_object_desc.h"
 #include "ml_drift/common/task/gpu_operation.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/util.h"
@@ -414,6 +416,9 @@ FullyConnected::FullyConnected(const TensorDescriptor& src,
                                const WeightsDescription& weights_desc,
                                const ConvParams& conv_params) {
   conv_params_ = conv_params;
+  precision_ = precision;
+  weights_shape_ = weights_shape;
+  weights_desc_ = weights_desc;
   AddSrcTensor("src_tensor", src);
   AddDstTensor("dst_tensor", dst);
   args_.AddInt("o_group_size", weights_desc.GetOutputGroupSize());
@@ -1138,6 +1143,13 @@ absl::Status FullyConnected::BindArguments(ArgumentsBinder* args) {
 }
 
 int3 FullyConnected::GetGridSize() const {
+  if (dst_.size() > 1) {
+    int total_wg_x = 0;
+    for (const auto* dst : dst_) {
+      total_wg_x += DivideRoundUp(dst->Slices(), work_group_size_.x);
+    }
+    return int3(total_wg_x * work_group_size_.x, work_group_size_.y, 1);
+  }
   if (conv_params_.split_k > 1) {
     return int3(dst_[0]->Slices(), work_group_size_.y, conv_params_.split_k);
   }
@@ -1386,6 +1398,446 @@ std::unique_ptr<GPUOperation> CreateFullyConnectedSplitKReduce(
     const TensorDescriptor& dst, const TensorDescriptor* bias, int split_k) {
   return std::make_unique<FullyConnectedSplitKReduce>(partial_src, dst, bias,
                                                       split_k);
+}
+
+namespace {
+std::string ReadQuantizedWeightsAsFloat(DataType weights_type,
+                                        const WeightsDescription& weights_desc,
+                                        const std::string& arg_suffix) {
+  std::string c;
+  if (weights_desc.IsLinearLayout()) {
+    c += "    int linear_i4o4 = src_s * args.dst_tensor" + arg_suffix +
+         ".Slices() + dst_s;\n";
+    if (weights_type == DataType::kInt2) {
+      c += "    uint w = args.weights" + arg_suffix + ".Read(linear_i4o4);\n";
+      c += "    ucl::U32x1ToU2x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    } else if (weights_type == DataType::kInt4) {
+      c += "    uint2 w = args.weights" + arg_suffix + ".Read(linear_i4o4);\n";
+      c += "    ucl::U32x2ToU4x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    } else {
+      c += "    uint4 w = args.weights" + arg_suffix + ".Read(linear_i4o4);\n";
+      c += "    ucl::U32x4ToU8x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    }
+  } else {
+    if (weights_type == DataType::kInt8) {
+      c += "    uint4 w = args.weights" + arg_suffix + ".Read(dst_s, src_s);\n";
+      c += "    ucl::U32x4ToU8x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    } else if (weights_type == DataType::kInt4) {
+      c += "    ushort4 w = args.weights" + arg_suffix +
+           ".Read(dst_s, src_s);\n";
+      c += "    ucl::U16x4ToU4x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    } else if (weights_type == DataType::kInt2) {
+      c += "    uchar4 w = args.weights" + arg_suffix +
+           ".Read(dst_s, src_s);\n";
+      c += "    ucl::U8x4ToU2x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
+    }
+  }
+  return c;
+}
+}  // namespace
+
+bool FullyConnected::CanFuseHorizontally() const {
+  if (HasLinkedOperations()) {
+    return false;
+  }
+  if (GetDstTensorsNames().size() != 1) {
+    return false;
+  }
+  if (!fc::IsQuantized(conv_params_.weights_type)) {
+    return false;
+  }
+  if (conv_params_.weights_type != DataType::kInt8 &&
+      conv_params_.weights_type != DataType::kInt4 &&
+      conv_params_.weights_type != DataType::kInt2) {
+    return false;
+  }
+  if (conv_params_.block_size.b != 1 || conv_params_.block_size.h != 1 ||
+      conv_params_.block_size.w != 1 || conv_params_.block_size.c != 1) {
+    return false;
+  }
+  if (conv_params_.spatial_groups || conv_params_.batched_weights ||
+      conv_params_.softmax_input_activation || conv_params_.sparse_2x4 ||
+      conv_params_.runtime_batch_ids != 0 ||
+      HasRuntimeCheck(conv_params_.runtime_check) ||
+      conv_params_.split_k != 1) {
+    return false;
+  }
+  if (conv_params_.has_scalar_scale || conv_params_.has_scalar_zero_point) {
+    return false;
+  }
+  if (conv_params_.scale_zp_shape.h != 1 ||
+      !(fc::IsBlockQuantized(conv_params_.weights_type,
+                             conv_params_.scale_zp_shape) ||
+        fc::IsLinearQuantized(conv_params_.weights_type,
+                              conv_params_.scale_zp_shape))) {
+    return false;
+  }
+  if (weights_desc_.layout != WeightsLayout::kOSpatialIOGroupI4O4 &&
+      weights_desc_.layout != WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4) {
+    return false;
+  }
+  TensorDescriptor src_desc;
+  if (!GetTensorDescriptor("src_tensor", &src_desc).ok() ||
+      src_desc.GetDataType() == DataType::kInt8) {
+    return false;
+  }
+  std::vector<std::string> expected_src = {"src_tensor", "weights",
+                                           "weights_scale"};
+  if (conv_params_.has_zero_point) {
+    expected_src.push_back("weights_zero_point");
+  }
+  if (conv_params_.has_bias) {
+    expected_src.push_back("biases");
+  }
+  if (GetSrcTensorsNames() != expected_src ||
+      GetDstTensorsNames() != std::vector<std::string>{"dst_tensor"}) {
+    return false;
+  }
+  return true;
+}
+
+bool FullyConnected::IsHorizontallyCompatibleWith(
+    const FullyConnected& other) const {
+  if (precision_ != other.precision_ ||
+      conv_params_.weights_type != other.conv_params_.weights_type ||
+      weights_desc_.layout != other.weights_desc_.layout ||
+      weights_desc_.type != other.weights_desc_.type ||
+      weights_shape_.i != other.weights_shape_.i ||
+      conv_params_.scale_zp_shape.i != other.conv_params_.scale_zp_shape.i ||
+      conv_params_.has_zero_point != other.conv_params_.has_zero_point ||
+      conv_params_.has_bias != other.conv_params_.has_bias ||
+      conv_params_.wg_size != other.conv_params_.wg_size) {
+    return false;
+  }
+  TensorDescriptor src_a, src_b, dst_a, dst_b;
+  if (!GetTensorDescriptor("src_tensor", &src_a).ok() ||
+      !other.GetTensorDescriptor("src_tensor", &src_b).ok() ||
+      !GetTensorDescriptor("dst_tensor", &dst_a).ok() ||
+      !other.GetTensorDescriptor("dst_tensor", &dst_b).ok()) {
+    return false;
+  }
+  return src_a.GetDataType() == src_b.GetDataType() &&
+         src_a.GetStorageType() == src_b.GetStorageType() &&
+         src_a.GetLayout() == src_b.GetLayout() &&
+         dst_a.GetDataType() == dst_b.GetDataType() &&
+         dst_a.GetStorageType() == dst_b.GetStorageType();
+}
+
+std::string FullyConnected::GetFusedSiblingKernelCode(
+    const TensorDescriptor& src, const TensorDescriptor& dst,
+    const GpuInfo& gpu_info, const std::vector<int>& wg_offsets,
+    const std::vector<int>& wg_ends) {
+  const int num_siblings = static_cast<int>(wg_offsets.size());
+  const int wave_size =
+      wg_reduction_ ? fc::GetFixedSubgroupSizeForShuffleDown(gpu_info) : 0;
+  const int wg_total_size = work_group_size_.x * work_group_size_.y;
+  const bool use_subgroup_reduce =
+      wave_size > 1 && (wave_size & (wave_size - 1)) == 0 &&
+      work_group_size_.x < wave_size &&
+      (work_group_size_.x & (work_group_size_.x - 1)) == 0 &&
+      (wg_total_size & (wg_total_size - 1)) == 0 &&
+      (wave_size % work_group_size_.x) == 0 &&
+      (wg_total_size % wave_size) == 0;
+
+  std::string c;
+  if (use_subgroup_reduce) {
+    if (gpu_info.IsApiWebGpu()) {
+      c += "enable subgroups;\n";
+    } else if (gpu_info.IsApiOpenCl()) {
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : enable\n";
+      if (gpu_info.SupportsExtension("cl_khr_subgroup_extended_types")) {
+        c += "#pragma OPENCL EXTENSION cl_khr_subgroup_extended_types : enable\n";
+      }
+    }
+  }
+
+  const CalculationsPrecision accum_precision =
+      precision_ == CalculationsPrecision::kF16
+          ? CalculationsPrecision::kF32F16
+          : precision_;
+  const DataType acc_type = DataType::kFloat32;
+  const std::string zero_value = GetZeroValue(acc_type);
+  const bool is_block_quantized = fc::IsBlockQuantized(
+      conv_params_.weights_type, conv_params_.scale_zp_shape);
+  const bool late_weights_scaling =
+      is_block_quantized && accum_precision != CalculationsPrecision::kF16 &&
+      (conv_params_.weights_type == DataType::kInt4 ||
+       conv_params_.weights_type == DataType::kInt2);
+  const bool isI4O4 = weights_desc_.IsI4O4();
+  const bool use_fma = fc::UseFMA(gpu_info);
+  const std::string start_slice = wg_reduction_ ? "tid.y" : "0";
+  const std::string slice_stride = wg_reduction_ ? "WG_SIZE_Y" : "1";
+
+  c += "MAIN_FUNCTION($0) {\n";
+  c += "  int wg_x = ucl::GetGroupId<0>();\n";
+  c += "  int2 tid;\n";
+  if (use_subgroup_reduce) {
+    c += "  int sg_linear_tid = ucl::GetSubGroupId() * " +
+         std::to_string(wave_size) + " + ucl::GetSubGroupLocalId();\n";
+    c += "  tid.x = sg_linear_tid % WG_SIZE_X;\n";
+    c += "  tid.y = sg_linear_tid / WG_SIZE_X;\n";
+  } else {
+    c += "  tid.x = ucl::GetLocalId<0>();\n";
+    c += "  tid.y = ucl::GetLocalId<1>();\n";
+  }
+  c += "  AccType r_sp0 = ucl::Init<AccType>(" + zero_value + ");\n";
+
+  for (int k = 0; k < num_siblings; ++k) {
+    const std::string suffix = absl::StrCat("_", k);
+    if (k == 0) {
+      c += "  if (wg_x < " + std::to_string(wg_ends[k]) + ") {\n";
+    } else if (k + 1 < num_siblings) {
+      c += "  } else if (wg_x < " + std::to_string(wg_ends[k]) + ") {\n";
+    } else {
+      c += "  } else {\n";
+    }
+    if (wg_offsets[k] == 0) {
+      c += "    int dst_s = wg_x * WG_SIZE_X + tid.x;\n";
+    } else {
+      c += "    int dst_s = (wg_x - " + std::to_string(wg_offsets[k]) +
+           ") * WG_SIZE_X + tid.x;\n";
+    }
+    c += "    if (dst_s < args.dst_tensor" + suffix + ".Slices()) {\n";
+    c += "      Type w_scale;\n";
+    if (!late_weights_scaling) {
+      c += "      Type w_bias;\n";
+    }
+    if (!is_block_quantized) {
+      c += fc::ReadScaleZeroPointLinear("dst_s", conv_params_.scale_zp_shape,
+                                        conv_params_.has_zero_point,
+                                        conv_params_.weights_type, suffix);
+    }
+    if (is_block_quantized) {
+      c += "      for (int src_group_id = " + start_slice +
+           "; src_group_id < args.src_groups; src_group_id += " + slice_stride +
+           ") {\n";
+      if (late_weights_scaling) {
+        c += fc::ReadScaleOffsetBlock("dst_s", conv_params_.scale_zp_shape,
+                                      conv_params_.has_zero_point,
+                                      conv_params_.weights_type, suffix);
+        c += "        AccType rl = ucl::Init<AccType>(0.0f);\n";
+      } else {
+        c += fc::ReadScaleZeroPointBlock("dst_s", conv_params_.scale_zp_shape,
+                                         conv_params_.has_zero_point,
+                                         conv_params_.weights_type, suffix);
+      }
+      c += "        for (int src_sub_id = 0; src_sub_id < args.src_group_size; "
+           "src_sub_id += 1) {\n";
+      c += "          int src_s = src_group_id * args.src_group_size + "
+           "src_sub_id;\n";
+    } else {
+      c += "      for (int src_s = " + start_slice +
+           "; src_s < args.src_tensor.Slices(); src_s += " + slice_stride +
+           ") {\n";
+    }
+    c += "          Type v0 = args.src_tensor.Read(0, 0, src_s, 0);\n";
+    c += "          Type w0, w1, w2, w3;\n";
+    c += ReadQuantizedWeightsAsFloat(conv_params_.weights_type, weights_desc_,
+                                     suffix);
+    if (!late_weights_scaling) {
+      c += fc::WeightsScaleAddBias("w_scale", "w_bias", isI4O4, use_fma);
+    }
+    if (late_weights_scaling) {
+      c += fc::AccumulateCenteredFloat("rl", "v0", "w_offset", accum_precision,
+                                       isI4O4, conv_params_.has_zero_point,
+                                       use_fma);
+    } else {
+      c += fc::AccumulateFloat("r_sp0", "v0", accum_precision, isI4O4, use_fma,
+                               /*widen_operands=*/true);
+    }
+    if (is_block_quantized) {
+      c += "        }\n";
+      if (late_weights_scaling) {
+        const std::string scale_expr =
+            accum_precision == CalculationsPrecision::kF32F16
+                ? "ucl::Convert<AccType>(w_scale)"
+                : "w_scale";
+        if (use_fma) {
+          c += "        r_sp0 = fma(rl, " + scale_expr + ", r_sp0);\n";
+        } else {
+          c += "        r_sp0 += rl * " + scale_expr + ";\n";
+        }
+      }
+    }
+    c += "      }\n";
+    c += "    }\n";
+  }
+  c += "  }\n";
+
+  if (wg_reduction_) {
+    if (use_subgroup_reduce) {
+      c += fc::GetSubgroupReductionCode(gpu_info, accum_precision,
+                                        /*block_spatial=*/1, work_group_size_,
+                                        wave_size);
+    } else {
+      c += "  __local AccType temp[" +
+           std::to_string(work_group_size_.x * work_group_size_.y) + "];\n";
+      c += fc::GetReductionCode(0, 0, /*local_batch_size=*/1, "tid.x", "tid.y",
+                                "WG_SIZE_Y", "temp");
+    }
+    c += "  if (tid.y != 0) return;\n";
+  }
+
+  for (int k = 0; k < num_siblings; ++k) {
+    const std::string suffix = absl::StrCat("_", k);
+    if (k == 0) {
+      c += "  if (wg_x < " + std::to_string(wg_ends[k]) + ") {\n";
+    } else if (k + 1 < num_siblings) {
+      c += "  } else if (wg_x < " + std::to_string(wg_ends[k]) + ") {\n";
+    } else {
+      c += "  } else {\n";
+    }
+    if (wg_offsets[k] == 0) {
+      c += "    int dst_s = wg_x * WG_SIZE_X + tid.x;\n";
+    } else {
+      c += "    int dst_s = (wg_x - " + std::to_string(wg_offsets[k]) +
+           ") * WG_SIZE_X + tid.x;\n";
+    }
+    c += "    if (dst_s < args.dst_tensor" + suffix + ".Slices()) {\n";
+    if (conv_params_.has_bias) {
+      c += "      Type bias_value = args.biases" + suffix + ".Read(dst_s);\n";
+      c += "      args.dst_tensor" + suffix +
+           "::type res_value = ucl::Convert<args.dst_tensor" + suffix +
+           "::type>(r_sp0 + ucl::Convert<AccType>(bias_value));\n";
+    } else {
+      c += "      args.dst_tensor" + suffix +
+           "::type res_value = ucl::Convert<args.dst_tensor" + suffix +
+           "::type>(r_sp0);\n";
+    }
+    c += "      args.dst_tensor" + suffix + ".Write(res_value, 0, 0, dst_s, 0);\n";
+    c += "    }\n";
+  }
+  c += "  }\n";
+  c += "}\n";
+
+  const DataType io_type = src.GetDataType();
+  absl::StrReplaceAll({{"SType", ToUclDataType(io_type, 1)},
+                       {"Type", ToUclDataType(io_type, 4)},
+                       {"AccSType", ToUclDataType(acc_type, 1)},
+                       {"AccType", ToUclDataType(acc_type, 4)},
+                       {"WG_SIZE_X", std::to_string(work_group_size_.x)},
+                       {"WG_SIZE_Y", std::to_string(work_group_size_.y)}},
+                      &c);
+  return c;
+}
+
+absl::StatusOr<FullyConnected> CreateFusedSiblingFullyConnected(
+    const GpuInfo& gpu_info,
+    const std::vector<const FullyConnected*>& siblings) {
+  if (siblings.size() < 2) {
+    return absl::InvalidArgumentError(
+        "CreateFusedSiblingFullyConnected requires at least 2 siblings.");
+  }
+  const FullyConnected* s0 = siblings[0];
+  if (!s0 || !s0->CanFuseHorizontally()) {
+    return absl::InvalidArgumentError(
+        "First sibling is not eligible for horizontal FullyConnected fusion.");
+  }
+  for (size_t k = 1; k < siblings.size(); ++k) {
+    if (!siblings[k] || !siblings[k]->CanFuseHorizontally() ||
+        !s0->IsHorizontallyCompatibleWith(*siblings[k])) {
+      return absl::InvalidArgumentError(
+          "Incompatible sibling for horizontal FullyConnected fusion.");
+    }
+  }
+
+  TensorDescriptor src_desc;
+  ABSL_RETURN_IF_ERROR(s0->GetTensorDescriptor("src_tensor", &src_desc));
+  TensorDescriptor dst0_desc;
+  ABSL_RETURN_IF_ERROR(s0->GetTensorDescriptor("dst_tensor", &dst0_desc));
+
+  int total_dst_slices = 0;
+  std::vector<int> dst_slices(siblings.size());
+  for (size_t k = 0; k < siblings.size(); ++k) {
+    dst_slices[k] = DivideRoundUp(siblings[k]->weights_shape_.o, 4);
+    total_dst_slices += dst_slices[k];
+  }
+  const OHWI combined_weights_shape(total_dst_slices * 4, 1, 1,
+                                    s0->weights_shape_.i);
+
+  FullyConnected result;
+  result.conv_params_ = s0->conv_params_;
+  result.precision_ = s0->precision_;
+  result.weights_shape_ = combined_weights_shape;
+  result.weights_desc_ = s0->weights_desc_;
+  result.work_group_size_ =
+      result.conv_params_.wg_size.x != 0
+          ? result.conv_params_.wg_size
+          : GetWorkGroupSize(result.conv_params_, gpu_info,
+                             combined_weights_shape, result.weights_desc_);
+  result.wg_reduction_ = result.work_group_size_.y != 1;
+
+  if (result.conv_params_.scale_zp_shape.i != 1) {
+    const int src_slices = DivideRoundUp(s0->weights_shape_.i, 4);
+    const int src_groups = result.conv_params_.scale_zp_shape.i;
+    result.args_.AddInt("src_groups", src_groups);
+    result.args_.AddInt("src_group_size", src_slices / src_groups);
+  }
+
+  result.AddSrcTensor("src_tensor", src_desc);
+  std::vector<int> wg_offsets(siblings.size());
+  std::vector<int> wg_ends(siblings.size());
+  int wg_acc = 0;
+  for (size_t k = 0; k < siblings.size(); ++k) {
+    const std::string suffix = absl::StrCat("_", k);
+    wg_offsets[k] = wg_acc;
+    wg_acc += DivideRoundUp(dst_slices[k], result.work_group_size_.x);
+    wg_ends[k] = wg_acc;
+
+    GPUObjectDescriptor* w_desc = nullptr;
+    ABSL_RETURN_IF_ERROR(siblings[k]->args_.GetDescriptor("weights", &w_desc));
+    if (auto* buf_desc = AsBufferDescriptor(w_desc)) {
+      result.AddSrcBuffer(absl::StrCat("weights", suffix), *buf_desc);
+    } else if (auto* tex_desc = AsTensorDescriptor(w_desc)) {
+      result.AddSrcTensor(absl::StrCat("weights", suffix), *tex_desc);
+    } else {
+      return absl::InternalError("Unsupported weights descriptor type.");
+    }
+
+    TensorDescriptor scale_desc;
+    ABSL_RETURN_IF_ERROR(
+        siblings[k]->GetTensorDescriptor("weights_scale", &scale_desc));
+    result.AddSrcTensor(absl::StrCat("weights_scale", suffix), scale_desc);
+
+    if (result.conv_params_.has_zero_point) {
+      TensorDescriptor zp_desc;
+      ABSL_RETURN_IF_ERROR(
+          siblings[k]->GetTensorDescriptor("weights_zero_point", &zp_desc));
+      result.AddSrcTensor(absl::StrCat("weights_zero_point", suffix), zp_desc);
+    }
+    if (result.conv_params_.has_bias) {
+      TensorDescriptor bias_desc;
+      ABSL_RETURN_IF_ERROR(
+          siblings[k]->GetTensorDescriptor("biases", &bias_desc));
+      result.AddSrcTensor(absl::StrCat("biases", suffix), bias_desc);
+    }
+
+    TensorDescriptor dst_desc;
+    ABSL_RETURN_IF_ERROR(
+        siblings[k]->GetTensorDescriptor("dst_tensor", &dst_desc));
+    result.AddDstTensor(absl::StrCat("dst_tensor", suffix), dst_desc);
+    result.flops_ += siblings[k]->flops_;
+  }
+
+  result.code_ = result.GetFusedSiblingKernelCode(src_desc, dst0_desc, gpu_info,
+                                                  wg_offsets, wg_ends);
+  if (gpu_info.IsMali()) {
+    result.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  }
+  if (gpu_info.IsAdreno()) {
+    result.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  }
+  if (result.precision_ == CalculationsPrecision::kF16 && gpu_info.IsIntel()) {
+    result.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  }
+  if (gpu_info.IsMaleoon()) {
+    result.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  }
+  if (gpu_info.IsPowerVR()) {
+    result.compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
+  }
+  return result;
 }
 
 absl::StatusOr<FullyConnected> CreateFullyConnectedExternalWeights(

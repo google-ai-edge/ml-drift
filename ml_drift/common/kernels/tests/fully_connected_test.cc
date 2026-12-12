@@ -525,6 +525,48 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedSplitKIntraSliceOverflowTest) {
       *exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt4HorizontalFusionTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4HorizontalFusionTest(*exec_env, precision(),
+                                                        storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest(
+          *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt8HorizontalFusionTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt8HorizontalFusionTest(*exec_env, precision(),
+                                                        storage()));
+}
 INSTANTIATE_TEST_SUITE_P(
     FullyConnectedFloatTestSuite, FullyConnectedFloatTest,
     Combine(ValuesIn(GetCalculationsPrecisions()),

@@ -32,15 +32,16 @@ void AddRuntimeParam(const ConvRuntimeCheckDesc& runtime_check,
 
 std::string ReadScaleZeroPointBlock(const std::string& o_slice,
                                     const OHWI& scale_zp_shape,
-                                    bool has_zero_point, DataType weights_type);
+                                    bool has_zero_point, DataType weights_type,
+                                    const std::string& arg_suffix = "");
 std::string ReadScaleOffsetBlock(const std::string& o_slice,
                                  const OHWI& scale_zp_shape,
                                  bool has_zero_point, DataType weights_type,
                                  const std::string& arg_suffix = "");
 std::string ReadScaleZeroPointLinear(const std::string& o_slice,
                                      const OHWI& scale_zp_shape,
-                                     bool has_zero_point,
-                                     DataType weights_type);
+                                     bool has_zero_point, DataType weights_type,
+                                     const std::string& arg_suffix = "");
 std::string ReadScaleZeroPointScalar(bool has_zero_point,
                                      DataType weights_type,
                                      bool has_scalar_scale = true,

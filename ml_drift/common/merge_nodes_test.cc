@@ -28,11 +28,14 @@
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/gpu_model.h"
 #include "ml_drift/common/gpu_model_builder.h"
+#include "ml_drift/common/kernels/fully_connected.h"
 #include "ml_drift/common/kernels/reduce.h"
 #include "ml_drift/common/model.h"
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/tensor_desc.h"
+#include "ml_drift/common/task/weights_conversion.h"
+#include "ml_drift/common/task/weights_layout.h"
 #include "ml_drift/common/tensor.h"
 
 namespace ml_drift {
@@ -775,6 +778,148 @@ TEST(MergeNodesTest, DontMergeLinear1DReshapesGraphOutput) {
   EXPECT_EQ(gpu_model.nodes.size(), 2);
   EXPECT_TRUE(absl::StrContains(gpu_model.nodes[0].name, "reshape"));
   EXPECT_TRUE(absl::StrContains(gpu_model.nodes[1].name, "SplitRoPEConcat"));
+}
+
+namespace {
+GpuModelBuilder::TensorHandle AddSiblingInt4Fc(
+    GpuModelBuilder& builder, const GpuInfo& gpu_info,
+    const GpuModelBuilder::TensorHandle& src, int dst_channels,
+    int group_size = 32,
+    TensorStorageType scale_storage = TensorStorageType::kUnknown) {
+  const int src_channels = src.tensor_desc.GetBHWCShape().c;
+  const int src_groups = src_channels / group_size;
+  const OHWI weights_shape(dst_channels, 1, 1, src_channels);
+  const WeightsDescription weights_desc =
+      GetFullyConnectedInt4WeightsDesc(gpu_info, weights_shape);
+  TensorDescriptor weights_td(DataType::kUint4, TensorStorageType::kBuffer,
+                              Layout::kLinear);
+  weights_td.SetBHWCShape(
+      BHWC(1, 1, 1, GetTotalElementsCountForLayout(weights_desc, weights_shape)));
+  auto weights_th = builder.AddTensor(weights_td);
+
+  Tensor<OHWI, DataType::kFloat32> scale;
+  scale.shape = OHWI(dst_channels, 1, 1, src_groups);
+  scale.data.resize(scale.shape.DimensionsProduct(), 0.02f);
+  TensorDescriptor scale_td =
+      ScaleOrZeroPointToTensorDesc(gpu_info, scale, DataType::kFloat32);
+  if (scale_storage != TensorStorageType::kUnknown) {
+    scale_td.SetStorageType(scale_storage);
+  }
+  auto scale_th = builder.AddTensor(scale_td);
+
+  GpuModelBuilder::Weights ext_weights;
+  ext_weights.weights = weights_th;
+  ext_weights.scale = scale_th;
+  ext_weights.shape = weights_shape;
+  ext_weights.scale_zp_shape = scale.shape;
+  ext_weights.desc = weights_desc;
+  return builder.FullyConnectedInt4ExternalWeights(src, ext_weights,
+                                                   /*biases=*/nullptr);
+}
+}  // namespace
+
+TEST(MergeNodesTest, MergeSiblingFullyConnectedQkv) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  gpu_info.webgpu_info.max_storage_buffers_per_shader_stage = 16;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kBuffer;
+  GpuModelBuilder model_builder(gpu_info, options);
+  auto src_th = model_builder.AddTensor(BHWC(1, 1, 1, 256), DataType::kFloat32);
+  auto q_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 100);
+  auto k_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 68);
+  auto v_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 36);
+
+  GpuModel gpu_model;
+  ABSL_ASSERT_OK(model_builder.GetGpuModel(
+      std::vector<unsigned int>{src_th.id},
+      std::vector<unsigned int>{q_th.id, k_th.id, v_th.id}, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 1);
+  EXPECT_EQ(gpu_model.nodes[0].outputs.size(), 3);
+  EXPECT_EQ(gpu_model.nodes[0].inputs.size(), 7);  // src + 3*(weights, scale)
+  EXPECT_TRUE(absl::StrContains(gpu_model.nodes[0].name, "fused_3"));
+}
+
+TEST(MergeNodesTest, MergeSiblingFullyConnectedBufferCap) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  // Default WebGPU limit: 8 storage buffers.
+  // 2 siblings need 1 (src) + 2 * 3 (w, scale, dst) = 7 <= 8.
+  // 3 siblings need 1 + 3 * 3 = 10 > 8 -> must cap to 2 + 1.
+  gpu_info.webgpu_info.max_storage_buffers_per_shader_stage = 8;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kBuffer;
+  GpuModelBuilder model_builder(gpu_info, options);
+  auto src_th = model_builder.AddTensor(BHWC(1, 1, 1, 256), DataType::kFloat32);
+  auto q_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 100);
+  auto k_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 68);
+  auto v_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 36);
+
+  GpuModel gpu_model;
+  ABSL_ASSERT_OK(model_builder.GetGpuModel(
+      std::vector<unsigned int>{src_th.id},
+      std::vector<unsigned int>{q_th.id, k_th.id, v_th.id}, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 2);
+  EXPECT_EQ(gpu_model.nodes[0].outputs.size(), 2);
+  EXPECT_EQ(gpu_model.nodes[1].outputs.size(), 1);
+  EXPECT_TRUE(absl::StrContains(gpu_model.nodes[0].name, "fused_2"));
+}
+
+TEST(MergeNodesTest, MergeSiblingFullyConnectedMixedScaleStorageBufferCap) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  // Limit of 8 storage buffers:
+  // src (1) + proj0 {w, dst; scale is kTexture2D} (2) = 3 buffers.
+  // + proj1 {w, scale(kBuffer), dst} (3) = 6 buffers <= 8 -> fused.
+  // + proj2 {w, scale(kBuffer), dst} (3) = 9 buffers > 8 -> must not fuse.
+  gpu_info.webgpu_info.max_storage_buffers_per_shader_stage = 8;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kBuffer;
+  GpuModelBuilder model_builder(gpu_info, options);
+  auto src_th = model_builder.AddTensor(BHWC(1, 1, 1, 256), DataType::kFloat32);
+  auto q_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 100,
+                               /*group_size=*/32,
+                               TensorStorageType::kTexture2D);
+  auto k_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 68,
+                               /*group_size=*/32, TensorStorageType::kBuffer);
+  auto v_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 36,
+                               /*group_size=*/32, TensorStorageType::kBuffer);
+
+  GpuModel gpu_model;
+  ABSL_ASSERT_OK(model_builder.GetGpuModel(
+      std::vector<unsigned int>{src_th.id},
+      std::vector<unsigned int>{q_th.id, k_th.id, v_th.id}, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 2);
+  EXPECT_EQ(gpu_model.nodes[0].outputs.size(), 2);
+  EXPECT_EQ(gpu_model.nodes[1].outputs.size(), 1);
+  EXPECT_TRUE(absl::StrContains(gpu_model.nodes[0].name, "fused_2"));
+}
+
+TEST(MergeNodesTest, DontMergeLinkedSiblingFullyConnected) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  gpu_info.webgpu_info.max_storage_buffers_per_shader_stage = 16;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kBuffer;
+  GpuModelBuilder model_builder(gpu_info, options);
+  auto src_th = model_builder.AddTensor(BHWC(1, 1, 1, 256), DataType::kFloat32);
+  auto gate_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 128);
+  ReLUAttributes relu_attr;
+  auto gate_act = model_builder.ReLU(gate_th, relu_attr);
+  auto up_th = AddSiblingInt4Fc(model_builder, gpu_info, src_th, 128);
+
+  GpuModel gpu_model;
+  ABSL_ASSERT_OK(model_builder.GetGpuModel(
+      std::vector<unsigned int>{src_th.id},
+      std::vector<unsigned int>{gate_act.id, up_th.id}, &gpu_model));
+  // gate_proj links with ReLU, so it must not merge with up_proj.
+  ASSERT_EQ(gpu_model.nodes.size(), 2);
+  EXPECT_EQ(gpu_model.nodes[0].outputs.size(), 1);
+  EXPECT_EQ(gpu_model.nodes[1].outputs.size(), 1);
 }
 
 }  // namespace ml_drift

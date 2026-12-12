@@ -3353,4 +3353,424 @@ absl::Status FullyConnectedSplitKIntraSliceOverflowTest(
   return absl::OkStatus();
 }
 
+namespace {
+absl::Status RunQuantizedHorizontalFusionTest(TestExecutionEnvironment& env,
+                                              CalculationsPrecision precision,
+                                              TensorStorageType storage,
+                                              bool is_int4) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision);
+  constexpr int kSrcChannels = 256;
+  constexpr int kGroupSize = 32;
+  constexpr int kSrcGroups = kSrcChannels / kGroupSize;
+
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, kSrcChannels);
+  src_tensor.data.resize(kSrcChannels);
+  for (int i = 0; i < kSrcChannels; ++i) {
+    src_tensor.data[i] =
+        static_cast<float>(((i * 11 + 5) % 19) - 9) * 0.05f;
+  }
+
+  const GpuInfo& gpu_info = env.GetGpuInfo();
+  const int max_buffers = gpu_info.IsApiMetal()
+                              ? gpu_info.GetMaxBufferArguments() - 2
+                              : gpu_info.GetMaxBufferArguments();
+
+  const std::vector<std::vector<int>> sibling_channel_configs = {
+      {100, 68, 36},  // 3-way non-equal, non-multiple of WG_SIZE_X (25, 17, 9)
+      {256, 128},     // 2-way unequal
+  };
+
+  for (const auto& dst_channels_list : sibling_channel_configs) {
+    const int n = static_cast<int>(dst_channels_list.size());
+    for (bool with_zero_point : {false, true}) {
+      for (bool with_bias : {false, true}) {
+        const int required_buffers =
+            1 + n * (1 + 1 + (with_zero_point ? 1 : 0) + (with_bias ? 1 : 0) +
+                     1);
+        if (required_buffers > max_buffers) {
+          continue;
+        }
+        if (storage != TensorStorageType::kBuffer &&
+            storage != TensorStorageType::kImageBuffer) {
+          const int required_images =
+              env.GetGpuInfo().IsApiWebGpu() ? (1 + n) : n;
+          if (required_images > env.GetGpuInfo().GetMaxImageArguments() ||
+              (1 + n) > env.GetGpuInfo().GetMaxTextureArguments()) {
+            continue;
+          }
+        }
+
+        TensorDescriptor src_td(data_type, storage, Layout::kHWC);
+        src_td.UploadData(src_tensor);
+
+        std::vector<TensorDescriptor> weights_tds(n);
+        std::vector<TensorDescriptor> scale_tds(n);
+        std::vector<TensorDescriptor> zp_tds(n);
+        std::vector<TensorDescriptor> bias_tds(n);
+        std::vector<TensorDescriptor> dst_tds(n);
+        std::vector<std::vector<float>> expected(n);
+        std::vector<FullyConnected> sibling_ops;
+        sibling_ops.reserve(n);
+
+        for (int s = 0; s < n; ++s) {
+          const int dst_ch = dst_channels_list[s];
+          Tensor<OHWI, DataType::kInt8> weights_q;
+          weights_q.shape = OHWI(dst_ch, 1, 1, kSrcChannels);
+          weights_q.data.resize(weights_q.shape.DimensionsProduct());
+          for (int idx = 0; idx < static_cast<int>(weights_q.data.size());
+               ++idx) {
+            if (is_int4) {
+              weights_q.data[idx] =
+                  static_cast<int8_t>(((idx * 7 + s * 13 + 3) % 15) - 7);
+            } else {
+              weights_q.data[idx] =
+                  static_cast<int8_t>(((idx * 13 + s * 17 + 7) % 121) - 60);
+            }
+          }
+
+          Tensor<OHWI, DataType::kFloat32> weights_scales;
+          weights_scales.shape = OHWI(dst_ch, 1, 1, kSrcGroups);
+          weights_scales.data.resize(weights_scales.shape.DimensionsProduct());
+          for (int idx = 0; idx < static_cast<int>(weights_scales.data.size());
+               ++idx) {
+            weights_scales.data[idx] =
+                0.02f + 0.004f * static_cast<float>((idx + s * 3) % 7);
+          }
+
+          Tensor<OHWI, DataType::kFloat32> weights_zp;
+          weights_zp.shape = OHWI(dst_ch, 1, 1, kSrcGroups);
+          weights_zp.data.resize(weights_zp.shape.DimensionsProduct(), 0.0f);
+          if (with_zero_point) {
+            for (int idx = 0; idx < static_cast<int>(weights_zp.data.size());
+                 ++idx) {
+              weights_zp.data[idx] =
+                  static_cast<float>(((idx * 3 + s * 5) % 5) - 2);
+            }
+          }
+
+          Tensor<Linear, DataType::kFloat32> biases;
+          biases.shape = Linear(dst_ch);
+          biases.data.resize(dst_ch, 0.0f);
+          if (with_bias) {
+            for (int o = 0; o < dst_ch; ++o) {
+              biases.data[o] =
+                  static_cast<float>(((o * 5 + s * 3 + 1) % 11) - 5) * 0.05f;
+            }
+          }
+
+          expected[s].resize(dst_ch, 0.0f);
+          for (int o = 0; o < dst_ch; ++o) {
+            float acc = with_bias ? biases.data[o] : 0.0f;
+            for (int g = 0; g < kSrcGroups; ++g) {
+              const float scale = weights_scales.data[o * kSrcGroups + g];
+              const float zp =
+                  with_zero_point ? weights_zp.data[o * kSrcGroups + g] : 0.0f;
+              for (int k = 0; k < kGroupSize; ++k) {
+                const int i = g * kGroupSize + k;
+                const float w =
+                    (static_cast<float>(weights_q.data[o * kSrcChannels + i]) -
+                     zp) *
+                    scale;
+                acc += src_tensor.data[i] * w;
+              }
+            }
+            expected[s][o] = acc;
+          }
+
+          dst_tds[s] = TensorDescriptor(data_type, storage, Layout::kHWC);
+          dst_tds[s].SetBHWCShape(BHWC(1, 1, 1, dst_ch));
+          scale_tds[s] =
+              ScaleOrZeroPointToTensorDesc(gpu_info, weights_scales, data_type);
+          if (with_zero_point) {
+            zp_tds[s] =
+                ScaleOrZeroPointToTensorDesc(gpu_info, weights_zp, data_type);
+          }
+          if (with_bias) {
+            bias_tds[s] =
+                CreateConstantLinearTensorDescriptor(gpu_info, data_type, biases);
+          }
+          WeightsDescription weights_desc =
+              is_int4 ? GetFullyConnectedInt4WeightsDesc(gpu_info, weights_q.shape)
+                      : GetFullyConnectedInt8WeightsDesc(gpu_info, weights_q.shape);
+          weights_tds[s] =
+              GetTensorDescriptorForWeightsLayout(weights_q, weights_desc);
+
+          ExternalWeights external_weights;
+          external_weights.desc = weights_desc;
+          external_weights.shape = weights_q.shape;
+          external_weights.scale_zp_shape = weights_scales.shape;
+          external_weights.scale = &scale_tds[s];
+          if (with_zero_point) {
+            external_weights.zero_point = &zp_tds[s];
+          }
+
+          const BHWC logical_dst_shape(1, 1, 1, dst_ch);
+          ABSL_ASSIGN_OR_RETURN(
+              auto fc_op,
+              CreateFullyConnectedExternalWeights(
+                  gpu_info, precision, src_td, dst_tds[s], external_weights,
+                  with_bias ? &bias_tds[s] : nullptr, &logical_dst_shape));
+          fc_op.flops_ = static_cast<uint64_t>(2) * dst_ch * kSrcChannels;
+          sibling_ops.push_back(std::move(fc_op));
+        }
+
+        std::vector<const FullyConnected*> sibling_ptrs;
+        uint64_t expected_flops = 0;
+        for (const auto& op : sibling_ops) {
+          sibling_ptrs.push_back(&op);
+          expected_flops += op.flops_;
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            auto fused_op,
+            CreateFusedSiblingFullyConnected(gpu_info, sibling_ptrs));
+        EXPECT_EQ(fused_op.flops_, expected_flops);
+
+        std::vector<TensorDescriptor*> srcs = {&src_td};
+        std::vector<TensorDescriptor*> dsts;
+        for (int s = 0; s < n; ++s) {
+          srcs.push_back(&weights_tds[s]);
+          srcs.push_back(&scale_tds[s]);
+          if (with_zero_point) {
+            srcs.push_back(&zp_tds[s]);
+          }
+          if (with_bias) {
+            srcs.push_back(&bias_tds[s]);
+          }
+          dsts.push_back(&dst_tds[s]);
+        }
+
+        ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+            srcs, dsts,
+            std::make_unique<FullyConnected>(std::move(fused_op))));
+
+        const float eps =
+            precision == CalculationsPrecision::kF32 ? 1e-4f : 0.1f;
+        for (int s = 0; s < n; ++s) {
+          TensorFloat32 dst_tensor;
+          dst_tds[s].DownloadData(&dst_tensor);
+          EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), expected[s]));
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+}  // namespace
+
+absl::Status FullyConnectedInt4HorizontalFusionTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage) {
+  return RunQuantizedHorizontalFusionTest(env, precision, storage,
+                                          /*is_int4=*/true);
+}
+
+absl::Status FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage) {
+  const GpuInfo& gpu_info = env.GetGpuInfo();
+  const DataType data_type = DeduceDataTypeFromPrecision(precision);
+  constexpr int kSrcChannels = 384;
+  constexpr int kGroupSize = 32;
+  constexpr int kSrcGroups = kSrcChannels / kGroupSize;
+  const std::vector<int> dst_channels_list = {16, 32};
+  const int n = static_cast<int>(dst_channels_list.size());
+
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, kSrcChannels);
+  src_tensor.data.assign(kSrcChannels, 0.0f);
+  for (int i = 0; i < 4; ++i) {
+    src_tensor.data[i] = 2048.0f;
+  }
+  TensorDescriptor src_td(data_type, storage, Layout::kHWC);
+  src_td.UploadData(src_tensor);
+
+  std::vector<TensorDescriptor> weights_tds(n);
+  std::vector<TensorDescriptor> scale_tds(n);
+  std::vector<TensorDescriptor> bias_tds(n);
+  std::vector<TensorDescriptor> dst_tds(n);
+  std::vector<FullyConnected> sibling_ops;
+  sibling_ops.reserve(n);
+
+  for (int s = 0; s < n; ++s) {
+    const int dst_ch = dst_channels_list[s];
+    ml_drift::Tensor<OHWI, DataType::kInt8> weights_i4;
+    weights_i4.shape = OHWI(dst_ch, 1, 1, kSrcChannels);
+    weights_i4.data.resize(weights_i4.shape.DimensionsProduct(), 7);
+
+    ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scales;
+    weights_scales.shape = OHWI(dst_ch, 1, 1, kSrcGroups);
+    weights_scales.data.resize(weights_scales.shape.DimensionsProduct(),
+                               0.125f);
+
+    ml_drift::Tensor<Linear, DataType::kFloat32> biases;
+    biases.shape = Linear(dst_ch);
+    biases.data.resize(dst_ch, 0.0f);
+
+    dst_tds[s] = TensorDescriptor(data_type, storage, Layout::kHWC);
+    dst_tds[s].SetBHWCShape(BHWC(1, 1, 1, dst_ch));
+    scale_tds[s] =
+        ScaleOrZeroPointToTensorDesc(gpu_info, weights_scales, data_type);
+    bias_tds[s] =
+        CreateConstantLinearTensorDescriptor(gpu_info, data_type, biases);
+    WeightsDescription weights_desc =
+        GetFullyConnectedInt4WeightsDesc(gpu_info, weights_i4.shape);
+    weights_tds[s] =
+        GetTensorDescriptorForWeightsLayout(weights_i4, weights_desc);
+
+    ExternalWeights external_weights;
+    external_weights.desc = weights_desc;
+    external_weights.shape = weights_i4.shape;
+    external_weights.scale_zp_shape = weights_scales.shape;
+    external_weights.scale = &scale_tds[s];
+
+    const BHWC logical_dst_shape(1, 1, 1, dst_ch);
+    ABSL_ASSIGN_OR_RETURN(
+        auto fc_op,
+        CreateFullyConnectedExternalWeights(gpu_info, precision, src_td,
+                                            dst_tds[s], external_weights,
+                                            &bias_tds[s], &logical_dst_shape));
+    sibling_ops.push_back(std::move(fc_op));
+  }
+
+  std::vector<const FullyConnected*> sibling_ptrs;
+  for (const auto& op : sibling_ops) {
+    sibling_ptrs.push_back(&op);
+  }
+  ABSL_ASSIGN_OR_RETURN(auto fused_op, CreateFusedSiblingFullyConnected(
+                                           gpu_info, sibling_ptrs));
+
+  std::vector<TensorDescriptor*> srcs = {&src_td};
+  std::vector<TensorDescriptor*> dsts;
+  for (int s = 0; s < n; ++s) {
+    srcs.push_back(&weights_tds[s]);
+    srcs.push_back(&scale_tds[s]);
+    srcs.push_back(&bias_tds[s]);
+    dsts.push_back(&dst_tds[s]);
+  }
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      srcs, dsts, std::make_unique<FullyConnected>(std::move(fused_op))));
+
+  const float eps = precision == CalculationsPrecision::kF32 ? 1e-4f : 1e-1f;
+  for (int s = 0; s < n; ++s) {
+    TensorFloat32 dst_tensor;
+    dst_tds[s].DownloadData(&dst_tensor);
+    std::vector<float> expected(dst_channels_list[s], 7168.0f);
+    EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), expected));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage) {
+  const GpuInfo& gpu_info = env.GetGpuInfo();
+  const DataType data_type = DeduceDataTypeFromPrecision(precision);
+  constexpr int kSrcChannels = 4096;
+  constexpr int kGroupSize = 32;
+  constexpr int kSrcGroups = kSrcChannels / kGroupSize;
+  const std::vector<int> dst_channels_list = {16, 32, 16};
+  const int n = static_cast<int>(dst_channels_list.size());
+
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, kSrcChannels);
+  src_tensor.data.assign(kSrcChannels, 0.0f);
+  for (int g = 0; g < kSrcGroups; ++g) {
+    src_tensor.data[g * kGroupSize + 0] = 256.0f;
+    for (int j = 1; j <= 30; ++j) {
+      src_tensor.data[g * kGroupSize + j] = 1025.0f / 65536.0f;
+    }
+    src_tensor.data[g * kGroupSize + 31] = 1.0f / 512.0f;
+  }
+  TensorDescriptor src_td(data_type, storage, Layout::kHWC);
+  src_td.UploadData(src_tensor);
+
+  std::vector<TensorDescriptor> weights_tds(n);
+  std::vector<TensorDescriptor> scale_tds(n);
+  std::vector<TensorDescriptor> bias_tds(n);
+  std::vector<TensorDescriptor> dst_tds(n);
+  std::vector<FullyConnected> sibling_ops;
+  sibling_ops.reserve(n);
+
+  for (int s = 0; s < n; ++s) {
+    const int dst_ch = dst_channels_list[s];
+    ml_drift::Tensor<OHWI, DataType::kInt8> weights_i4;
+    weights_i4.shape = OHWI(dst_ch, 1, 1, kSrcChannels);
+    weights_i4.data.assign(weights_i4.shape.DimensionsProduct(), 0);
+    for (int o = 0; o < dst_ch; ++o) {
+      for (int g = 0; g < kSrcGroups; ++g) {
+        weights_i4.data[weights_i4.shape.LinearIndex(
+            {o, 0, 0, g * kGroupSize + 31})] = 1;
+      }
+    }
+
+    ml_drift::Tensor<OHWI, DataType::kFloat32> weights_scales;
+    weights_scales.shape = OHWI(dst_ch, 1, 1, kSrcGroups);
+    weights_scales.data.resize(weights_scales.shape.DimensionsProduct(), 1.0f);
+
+    ml_drift::Tensor<Linear, DataType::kFloat32> biases;
+    biases.shape = Linear(dst_ch);
+    biases.data.resize(dst_ch, 0.0f);
+
+    dst_tds[s] = TensorDescriptor(data_type, storage, Layout::kHWC);
+    dst_tds[s].SetBHWCShape(BHWC(1, 1, 1, dst_ch));
+    scale_tds[s] =
+        ScaleOrZeroPointToTensorDesc(gpu_info, weights_scales, data_type);
+    bias_tds[s] =
+        CreateConstantLinearTensorDescriptor(gpu_info, data_type, biases);
+    WeightsDescription weights_desc =
+        GetFullyConnectedInt4WeightsDesc(gpu_info, weights_i4.shape);
+    weights_tds[s] =
+        GetTensorDescriptorForWeightsLayout(weights_i4, weights_desc);
+
+    ExternalWeights external_weights;
+    external_weights.desc = weights_desc;
+    external_weights.shape = weights_i4.shape;
+    external_weights.scale_zp_shape = weights_scales.shape;
+    external_weights.scale = &scale_tds[s];
+
+    const BHWC logical_dst_shape(1, 1, 1, dst_ch);
+    ABSL_ASSIGN_OR_RETURN(
+        auto fc_op,
+        CreateFullyConnectedExternalWeights(gpu_info, precision, src_td,
+                                            dst_tds[s], external_weights,
+                                            &bias_tds[s], &logical_dst_shape));
+    sibling_ops.push_back(std::move(fc_op));
+  }
+
+  std::vector<const FullyConnected*> sibling_ptrs;
+  for (const auto& op : sibling_ops) {
+    sibling_ptrs.push_back(&op);
+  }
+  ABSL_ASSIGN_OR_RETURN(auto fused_op, CreateFusedSiblingFullyConnected(
+                                           gpu_info, sibling_ptrs));
+
+  std::vector<TensorDescriptor*> srcs = {&src_td};
+  std::vector<TensorDescriptor*> dsts;
+  for (int s = 0; s < n; ++s) {
+    srcs.push_back(&weights_tds[s]);
+    srcs.push_back(&scale_tds[s]);
+    srcs.push_back(&bias_tds[s]);
+    dsts.push_back(&dst_tds[s]);
+  }
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      srcs, dsts, std::make_unique<FullyConnected>(std::move(fused_op))));
+
+  const float eps = precision == CalculationsPrecision::kF16 ? 1e-3f : 1e-5f;
+  for (int s = 0; s < n; ++s) {
+    TensorFloat32 dst_tensor;
+    dst_tds[s].DownloadData(&dst_tensor);
+    std::vector<float> expected(dst_channels_list[s], 0.25f);
+    EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), expected));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status FullyConnectedInt8HorizontalFusionTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage) {
+  return RunQuantizedHorizontalFusionTest(env, precision, storage,
+                                          /*is_int4=*/false);
+}
+
 }  // namespace ml_drift

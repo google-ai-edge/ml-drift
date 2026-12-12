@@ -47,6 +47,10 @@ class FullyConnected : public GPUOperation {
   }
   absl::Status BindArguments(ArgumentsBinder* args) override;
   int3 GetGridSize() const override;
+  bool IsFullyConnected() const override { return true; }
+
+  bool CanFuseHorizontally() const;
+  bool IsHorizontallyCompatibleWith(const FullyConnected& other) const;
 
   struct ConvParams {
     DataType weights_type;
@@ -66,6 +70,12 @@ class FullyConnected : public GPUOperation {
     std::optional<BHWC> dst_shape;
     int split_k = 1;
   };
+
+  const ConvParams& GetConvParams() const { return conv_params_; }
+  const WeightsDescription& GetWeightsDescription() const {
+    return weights_desc_;
+  }
+  const OHWI& GetWeightsShape() const { return weights_shape_; }
 
   // Move only
   FullyConnected(FullyConnected&& kernel) = default;
@@ -103,14 +113,25 @@ class FullyConnected : public GPUOperation {
       const TensorDescriptor& src, const TensorDescriptor& dst,
       const ExternalWeights& weights, const TensorDescriptor* bias,
       const BHWC* dst_shape_ptr, const int3* wg_size);
+  friend absl::StatusOr<FullyConnected> CreateFusedSiblingFullyConnected(
+      const GpuInfo& gpu_info,
+      const std::vector<const FullyConnected*>& siblings);
 
   std::string GetFullyConnectedKernelCode(
       const TensorDescriptor& src, const TensorDescriptor& dst,
       CalculationsPrecision precision, const GpuInfo& gpu_info,
       const WeightsDescription& weights_desc, int scale_zp_group_size);
+  std::string GetFusedSiblingKernelCode(const TensorDescriptor& src,
+                                        const TensorDescriptor& dst,
+                                        const GpuInfo& gpu_info,
+                                        const std::vector<int>& wg_offsets,
+                                        const std::vector<int>& wg_ends);
 
   bool wg_reduction_;
   ConvParams conv_params_;
+  CalculationsPrecision precision_ = CalculationsPrecision::kF32;
+  OHWI weights_shape_ = OHWI(0, 0, 0, 0);
+  WeightsDescription weights_desc_;
 };
 
 // Returns the recommended maximum total spatial size for the given GPU and
@@ -181,6 +202,15 @@ int GetRecommendedFullyConnectedSplitK(
 std::unique_ptr<GPUOperation> CreateFullyConnectedSplitKReduce(
     const GpuInfo& gpu_info, const TensorDescriptor& partial_src,
     const TensorDescriptor& dst, const TensorDescriptor* bias, int split_k);
+
+// Fuses `siblings` (N >= 2) horizontal sibling single-spatial quantized
+// FullyConnected operations sharing the same input activation tensor into a
+// single multi-output FullyConnected kernel. Each sibling keeps its own
+// external weight/scale/zero-point/bias/dst tensors and owns a contiguous
+// workgroup-aligned slice of grid_size.x (zero warp divergence).
+absl::StatusOr<FullyConnected> CreateFusedSiblingFullyConnected(
+    const GpuInfo& gpu_info,
+    const std::vector<const FullyConnected*>& siblings);
 
 // Creates a fully connected operation with batched weights accessed via
 // batch_ids. The batch dimension of src and dst is at the H dimension of their
