@@ -1291,6 +1291,7 @@ cc_library(
         "//ml_drift/common:util",
         "//ml_drift/common/task:buffer_desc",
         "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:quant_params_conversion",
         "//ml_drift/common/task:tensor_desc",
         "//ml_drift/common/task:weights_conversion",
         "//ml_drift/common/task:weights_layout",
