@@ -50,6 +50,13 @@
 #define MLD_TENSOR_REORDER_X86_F16C 0
 #endif
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define MLD_TENSOR_REORDER_WASM_SIMD128 1
+#else
+#define MLD_TENSOR_REORDER_WASM_SIMD128 0
+#endif
+
 namespace ml_drift {
 namespace {
 
@@ -866,6 +873,61 @@ __attribute__((target("avx,f16c"))) void ConvertF32ToF16F16c(const float* src,
 }
 #endif  // MLD_TENSOR_REORDER_X86_F16C
 
+#if MLD_TENSOR_REORDER_WASM_SIMD128
+// Bit-exact IEEE 754 binary32 -> binary16 (round-to-nearest-even) for 4 lanes,
+// matching `fp16_ieee_from_fp32_value`. Returns each half in the low 16 bits of
+// its 32-bit lane.
+inline v128_t Convert4FloatToHalfBitsWasm(v128_t f) {
+  const v128_t scale_to_inf = wasm_f32x4_splat(0x1.0p+112f);
+  const v128_t scale_to_zero = wasm_f32x4_splat(0x1.0p-110f);
+  const v128_t abs_mask = wasm_u32x4_splat(0x7FFFFFFFu);
+  const v128_t sign_mask = wasm_u32x4_splat(0x80000000u);
+  const v128_t exp_mask = wasm_u32x4_splat(0xFF000000u);
+  const v128_t min_bias = wasm_u32x4_splat(0x71000000u);
+  const v128_t bias_offset = wasm_u32x4_splat(0x07800000u);
+
+  const v128_t abs_f = wasm_v128_and(f, abs_mask);
+  const v128_t saturated_f = wasm_f32x4_mul(abs_f, scale_to_inf);
+  v128_t base = wasm_f32x4_mul(saturated_f, scale_to_zero);
+
+  const v128_t shl1_w = wasm_i32x4_add(f, f);
+  const v128_t sign = wasm_v128_and(f, sign_mask);
+  const v128_t bias = wasm_u32x4_max(wasm_v128_and(shl1_w, exp_mask), min_bias);
+  base = wasm_f32x4_add(wasm_i32x4_add(wasm_u32x4_shr(bias, 1), bias_offset),
+                        base);
+
+  const v128_t exp_bits =
+      wasm_v128_and(wasm_u32x4_shr(base, 13), wasm_u32x4_splat(0x00007C00u));
+  const v128_t mantissa_bits =
+      wasm_v128_and(base, wasm_u32x4_splat(0x00000FFFu));
+  const v128_t nonsign = wasm_i32x4_add(exp_bits, mantissa_bits);
+  const v128_t is_nan = wasm_u32x4_gt(shl1_w, exp_mask);
+  const v128_t clamped =
+      wasm_v128_bitselect(wasm_u32x4_splat(0x00007E00u), nonsign, is_nan);
+  return wasm_v128_or(wasm_u32x4_shr(sign, 16), clamped);
+}
+
+void ConvertF32ToF16WasmSimd128(const float* src, half* dst, size_t count) {
+  static_assert(sizeof(half) == 2);
+  size_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    const v128_t lo = Convert4FloatToHalfBitsWasm(wasm_v128_load(src + i));
+    const v128_t hi = Convert4FloatToHalfBitsWasm(wasm_v128_load(src + i + 4));
+    const v128_t packed = wasm_i16x8_shuffle(lo, hi, 0, 2, 4, 6, 8, 10, 12, 14);
+    wasm_v128_store(dst + i, packed);
+  }
+  if (i + 4 <= count) {
+    const v128_t lo = Convert4FloatToHalfBitsWasm(wasm_v128_load(src + i));
+    const v128_t packed = wasm_i16x8_shuffle(lo, lo, 0, 2, 4, 6, 0, 0, 0, 0);
+    wasm_v128_store64_lane(dst + i, packed, 0);
+    i += 4;
+  }
+  for (; i < count; ++i) {
+    dst[i] = half(src[i]);
+  }
+}
+#endif  // MLD_TENSOR_REORDER_WASM_SIMD128
+
 }  // namespace
 
 void TransposeCpu(const void* src, void* dst, size_t element_size,
@@ -937,6 +999,9 @@ void ConstantPadCpu(const void* src, void* dst, size_t element_size,
 }
 
 void ConvertF32ToF16Cpu(const float* src, half* dst, size_t count) {
+#if MLD_TENSOR_REORDER_WASM_SIMD128
+  ConvertF32ToF16WasmSimd128(src, dst, count);
+#else
 #if MLD_TENSOR_REORDER_X86_F16C
   static const bool has_f16c = HasAvxAndF16c();
   if (has_f16c) {
@@ -948,6 +1013,7 @@ void ConvertF32ToF16Cpu(const float* src, half* dst, size_t count) {
   for (size_t i = 0; i < count; ++i) {
     dst[i] = half(src[i]);
   }
+#endif  // MLD_TENSOR_REORDER_WASM_SIMD128
 }
 
 }  // namespace ml_drift

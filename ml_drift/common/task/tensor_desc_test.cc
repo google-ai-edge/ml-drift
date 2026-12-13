@@ -109,8 +109,8 @@ TEST(TensorDescriptorTest, UploadRawDataToHalfOutOfBounds) {
                         Layout::kBHWC);
   desc.SetBHWCShape(BHWC(1, 1, 1, 4));
   std::vector<float> in_data(3, 0.1f);
-  EXPECT_DEATH(desc.UploadDataRaw(absl::MakeConstSpan(in_data)),
-               "src.size\\(\\) >= count");
+  EXPECT_DEATH_IF_SUPPORTED(desc.UploadDataRaw(absl::MakeConstSpan(in_data)),
+                            "src.size\\(\\) >= count");
 }
 
 TEST(TensorDescriptorTest, UploadRawDataToHalfStorageTooSmall) {
@@ -119,8 +119,8 @@ TEST(TensorDescriptorTest, UploadRawDataToHalfStorageTooSmall) {
                         Layout::kHW);
   desc.SetBHWCShape(BHWC(1, 2, 2, 8));
   std::vector<float> in_data(32, 0.1f);
-  EXPECT_DEATH(desc.UploadDataRaw(absl::MakeConstSpan(in_data)),
-               "data_.size\\(\\) >= count");
+  EXPECT_DEATH_IF_SUPPORTED(desc.UploadDataRaw(absl::MakeConstSpan(in_data)),
+                            "data_.size\\(\\) >= count");
 }
 
 TEST(TensorDescriptorTest, UploadDataOutOfBounds) {
