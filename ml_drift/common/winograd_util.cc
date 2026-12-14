@@ -206,7 +206,11 @@ bool IsRecommendedForWinograd3x3TileNxN(const Convolution2DAttributes& attr,
   const int dst_depth = DivideRoundUp(weights_shape.o, 4);
   int min_src_depth = 16;
   int min_dst_depth = 16;
-  if (gpu_info.IsAdreno()) {
+  const bool is_mali_g2_wave_matrix =
+      gpu_info.IsApiOpenCl() && gpu_info.IsMali() &&
+      gpu_info.mali_info.IsMaliG2() &&
+      gpu_info.SupportsExtension("cl_arm_matrix_multiply");
+  if (gpu_info.IsAdreno() || is_mali_g2_wave_matrix) {
     min_src_depth = 32;
     min_dst_depth = 32;
   } else if (gpu_info.IsAMD()) {
@@ -216,6 +220,8 @@ bool IsRecommendedForWinograd3x3TileNxN(const Convolution2DAttributes& attr,
   if (gpu_info.IsPowerVR() &&
       (gpu_info.powervr_info.IsImgCxx() || gpu_info.powervr_info.IsImgDxx())) {
     min_combined_depth = 16 * 32;
+  } else if (is_mali_g2_wave_matrix) {
+    min_combined_depth = 32 * 64;
   }
   int min_tiles = 32;
   if (gpu_info.IsAdreno()) {
