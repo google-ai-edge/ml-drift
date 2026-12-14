@@ -4633,12 +4633,16 @@ GpuModelBuilder::Weights CreateExternalWeights(
 }
 
 bool WeightsManager::IsGpuWeightsPreparationSupported(const GpuInfo& gpu_info) {
-  // TODO: Enable weights preparation on Gpu for PowerVR and Broadcom
-  // GPUs.
+  // TODO: Enable weights preparation on Gpu for PowerVR, Broadcom,
+  // and Mali GPUs.
   // Weights preparation on Gpu for PowerVR Gpu is currently disabled
   // because it's slow on Pixel 10 (Pixel 10:) and doesn't
   // compatible with Broadcom GPUs.
-  bool is_gpu_chip_supported = !gpu_info.IsPowerVR() && !gpu_info.IsBroadcom();
+  // Weights preparation on Gpu for Mali Gpu is currently disabled
+  // because Mali GPUs crash during weight conversion due to memory
+  // exhaustion and known driver issues.
+  bool is_gpu_chip_supported =
+      !gpu_info.IsPowerVR() && !gpu_info.IsBroadcom() && !gpu_info.IsMali();
   bool is_api_supported = gpu_info.gpu_api == GpuApi::kOpenCl ||
                           gpu_info.gpu_api == GpuApi::kWebGpu ||
                           gpu_info.gpu_api == GpuApi::kMetal;
@@ -4646,7 +4650,8 @@ bool WeightsManager::IsGpuWeightsPreparationSupported(const GpuInfo& gpu_info) {
   bool is_supported = is_gpu_chip_supported && is_api_supported;
   if (!is_supported) {
     ABSL_LOG(WARNING) << "Weights preparation on Gpu is disabled for PowerVR, "
-                         "Broadcom GPUs and non-OpenCL/WebGPU/Metal backends.";
+                         "Broadcom, Mali GPUs and non-OpenCL/WebGPU/Metal "
+                         "backends.";
   }
   return is_supported;
 }
