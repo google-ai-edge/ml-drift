@@ -1026,6 +1026,37 @@ absl::Status AddWithConstantBHWCTensorTest(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status AddWithConstantBHWCTensorBroadcastBatchTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage) {
+  TensorFloat32 src_tensor_0;
+  src_tensor_0.shape = BHWC(1, 1, 1, 1);
+  src_tensor_0.data = {10.0f};
+
+  TensorFloat32 const_tensor;
+  const_tensor.shape = BHWC(4, 1, 1, 1);
+  const_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+  ElementwiseAttributes attr;
+  attr.param = const_tensor;
+
+  const float eps = data_type == DataType::kFloat32 ? 1e-6f : 1e-2f;
+  OperationDef op_def;
+  // Runtime input has batch == 1 (Layout::kHWC) while the constant and output
+  // have batch == 4 (Layout::kBHWC).
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation = CreateElementwiseWithBroadcast(
+      env.GetGpuInfo(), op_def, OperationType::kAdd, attr, src_tensor_0.shape,
+      BHWC(4, 1, 1, 1));
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor_0, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(4, 1, 1, 1), &dst_tensor));
+  EXPECT_THAT(dst_tensor.data,
+              Pointwise(FloatNear(eps), {10.0f, 11.0f, 12.0f, 13.0f}));
+  return absl::OkStatus();
+}
+
 absl::Status AddTiledTest(TestExecutionEnvironment& env,
                           DataType data_type,
                           TensorStorageType storage) {

@@ -172,6 +172,7 @@ target_link_libraries(mld_common_kernels_embedding_lookup
     mld_common_shape
     mld_common_task_buffer_desc
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_weights_conversion
     mld_common_task_weights_layout
@@ -626,7 +627,10 @@ target_link_libraries(mld_common_kernels_depthwise_conv_tiled
   PUBLIC
     mld_common_operations
     mld_common_shape
+    mld_common_task_compiler_options
+    mld_common_task_gpu_object_desc
     mld_common_task_gpu_operation
+    mld_common_task_wave_memory_util
 )
 
 add_library(mld_common_kernels_convolution_transposed convolution_transposed.cc convolution_transposed.h)

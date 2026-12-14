@@ -158,7 +158,6 @@ std::string ConvolutionTransposed3x3::GenerateConvolutionTransposedCode(
   launch_remap[work_group_launch_order.y] = 1;
   launch_remap[work_group_launch_order.z] = 2;
   auto GetGlobalID = [&](int id) {
-    std::string result;
     const std::string sid = std::to_string(id);
     if (work_group_launch_order[id] == id) {
       return "ucl::GetGlobalId<" + sid + ">()";
@@ -379,7 +378,6 @@ std::string ConvolutionTransposed3x3::GenerateConvolutionTransposedCode(
     for (int i = 0; i < 9; ++i) {
       const std::string r_name = "r" + std::to_string(permutation[i].first);
       const std::string s_name = "src" + std::to_string(permutation[i].second);
-      const std::string w_name = std::to_string(i * 4);
       c += GenerateConv(precision, is_i4o4, r_name, s_name, i);
     }
   }

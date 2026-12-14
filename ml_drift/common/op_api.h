@@ -21,7 +21,8 @@
 // ---------------
 // - OpBase<Self> (op_base.h): CRTP base class for custom GPU operations.
 //   Subclasses implement `Build()` to stage one or more kernels onto a
-//   `GpuModelBuilder` graph via helpers such as `AppendNewOp`:
+//   `GpuModelBuilder` graph via helpers such as `AppendNewOp` and
+//   `AppendNewElementwiseOp`:
 //     absl::Status Build(GpuModelBuilder& graph,
 //                        const std::vector<TensorHandle>& inputs,
 //                        Attrs& attrs,
@@ -50,10 +51,10 @@
 //   MLD_OP_ATTR(T, name, default)          "name"      auto-bound (scalar T)
 //   MLD_OP_ATTR_NO_BIND(T, name, default)  "name"      not auto-bound (any T)
 //
-// - Shader auto-binding (`MLD_OP_ATTR`): Passing `attrs` to `AppendNewOp`
-//   attaches it to that kernel. `MLD_OP_ATTR` fields are automatically bound to
-//   `args.<name>` in the shader. Currently supported auto-bound types `T` are
-//   scalars:
+// - Shader auto-binding (`MLD_OP_ATTR`): Passing `attrs` to `AppendNewOp` or
+//   `AppendNewElementwiseOp` attaches it to that kernel. `MLD_OP_ATTR` fields
+//   are automatically bound to `args.<name>` in the shader. Currently supported
+//   auto-bound types `T` are scalars:
 //     - `int`/`int32_t`
 //     - `unsigned int`/`uint32_t`
 //     - `float`
@@ -78,8 +79,52 @@
 //     -> MLD_OP_ATTR fields on `attrs` are written to attached GPUOperations
 //     -> outputs are returned to the caller
 //
-// Example Usage
-// -------------
+// Elementwise Operations (`AppendNewElementwiseOp`)
+// -------------------------------------------------
+// Prefer `AppendNewElementwiseOp` over `AppendNewOp` whenever an op maps
+// element-by-element from 1 or 2 inputs (`srcs`) to 1 output (`dst`). Unlike a
+// standalone `AppendNewOp` kernel, you only write the per-4-channel math body
+// -- ML Drift generates the rest and marks the op linkable so `MergeNodes` can
+// fuse it into adjacent kernels without intermediate global-memory round trips.
+//
+// Handled automatically for you:
+// - Kernel boilerplate: `MAIN_FUNCTION($0)`, `ucl::GetGlobalId`, batch/depth
+//   unpacking (`SetBatchRef`), and out-of-bounds guards.
+// - Dispatch grid sizing (`TensorToGrid::kWBToX_HDToY_SToZ`, derived from
+//   `dst`).
+// - Tensor registration & I/O: no `AddSrcTensor`/`AddDstTensor` and no manual
+//   `.Read()`/`.Write()` calls for `srcs` or `dst`.
+// - Second-input broadcasting: if `srcs.size() > 1` and `code` references
+//   `in2_value`, `srcs[1]` is loaded automatically, including `Layout::kLinear`
+//   tensors, size-1 dims (with single-channel `.x` splatted to `.y/.z/.w`),
+//   and tiled dims (`coord % dim`). `srcs[0]` aligns 1:1 with `dst`.
+// - Kernel fusion & arg renaming: ops can fuse into a preceding producer (e.g.,
+//   conv / `fc1x1`) or elementwise op, and `args.<name>` symbols are renamed
+//   automatically so fused ops never collide.
+//
+// Available inside the `code` snippet (value variables are pre-declared
+// 4-channel slice vectors matching each tensor's dtype, e.g., `float4`,
+// `half4`):
+// - `in_value`:  current 4-channel vector from `srcs[0]` (or upstream fused
+//                producer output in registers).
+// - `in2_value`: current 4-channel vector from `srcs[1]` (when present and
+//                referenced in `code`; broadcast automatically if smaller).
+// - `out_value`: pre-declared 4-channel output vector to assign to.
+// - `args.<name>`: auto-bound `MLD_OP_ATTR` scalars (plus any args added
+//                manually to the returned `GPUOperation*`).
+// - `X_COORD`, `Y_COORD`, `Z_COORD`, `S_COORD`, `B_COORD`: optional coordinate
+//                placeholders (W, H, D, C/4 slice, B), valid both standalone
+//                and when fused.
+//
+// In `Build()`, validate inputs/attrs, allocate outputs via
+// `graph.AddTensors(...)`, call `AppendNewElementwiseOp(...)`, and optionally
+// set `op->flops_` or extra `op->args_` on the returned op. Avoid writing
+// `MAIN_FUNCTION` or referencing `args.src_tensor`/`args.dst_tensor` in `code`:
+// the snippet may be inlined into another kernel during fusion, so use
+// `ToUclDataType(dst.tensor_desc.GetDataType(), 4)` for output casts.
+//
+// Example 1: Standalone Custom Kernel (`AppendNewOp`)
+// ---------------------------------------------------
 // #include "ml_drift/common/op_api.h"
 // #include "ml_drift/common/shape.h"
 //
@@ -133,6 +178,38 @@
 // // Registration must happen in a namespace context where the generated
 // // variable name is valid (i.e. without colons like custom_ns::MyCustomOp).
 // MLD_REGISTER_OP(MyCustomOp);
+//
+// Example 2: Linkable Elementwise Op (`AppendNewElementwiseOp`)
+// -------------------------------------------------------------
+// // Compare with Example 1: no MAIN_FUNCTION, grid size, thread IDs, bounds
+// // checks, AddSrcTensor/AddDstTensor, or .Read()/.Write() calls.
+// class ScaleAdd : public ::ml_drift::OpBase<ScaleAdd> {
+//  public:
+//   MLD_OP_ATTRS(
+//       MLD_OP_ATTR(float, scale, 1.0f);  // -> shader args.scale
+//       MLD_OP_ATTR(float, bias, 0.0f);   // -> shader args.bias
+//   )
+//
+//   absl::Status Build(
+//       ::ml_drift::GpuModelBuilder& graph,
+//       const std::vector<::ml_drift::GpuModelBuilder::TensorHandle>& inputs,
+//       Attrs& attrs,
+//       std::vector<::ml_drift::GpuModelBuilder::TensorHandle>& outputs)
+//       const {
+//     outputs = graph.AddTensors({inputs[0].tensor_desc});
+//     const std::string dst_type =
+//         ::ml_drift::ToUclDataType(outputs[0].tensor_desc.GetDataType(), 4);
+//     AppendNewElementwiseOp(
+//         graph, attrs, inputs, outputs[0],
+//         "float4 x = ucl::Convert<float4>(in_value);\n"
+//         "float4 y = ucl::Convert<float4>(in2_value);\n"
+//         "float4 res = x * ucl::Init<float4>(args.scale) + y +\n"
+//         "             ucl::Init<float4>(args.bias);\n"
+//         "out_value = ucl::Convert<" + dst_type + ">(res);");
+//     return absl::OkStatus();
+//   }
+// };
+// MLD_REGISTER_OP(ScaleAdd);
 // }  // namespace custom_ns
 
 #include "absl/status/status.h"         // IWYU pragma: export

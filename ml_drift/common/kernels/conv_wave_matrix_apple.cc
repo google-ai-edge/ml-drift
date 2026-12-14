@@ -1859,8 +1859,7 @@ void ConvWaveMatrixApple::AddWeights(
 namespace {
 
 bool SupportsConvWaveMatrixAppleGpu(const GpuInfo& gpu_info) {
-  return gpu_info.SupportsAppleWaveMatrix16x16x16() &&
-         !gpu_info.metal_info.has_bugs_with_mpp;
+  return gpu_info.SupportsAppleWaveMatrix16x16x16();
 }
 
 }  // namespace

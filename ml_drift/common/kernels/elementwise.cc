@@ -619,6 +619,8 @@ absl::StatusOr<ElementwiseDescriptor> CreateElementwiseTwoInput(
     const OperationType& op_type,
     const Tensor<BHWC, DataType::kFloat32>& constant_tensor, bool swap_inputs) {
   TensorDescriptor const_tensor_desc = definition.src_tensors[0];
+  const_tensor_desc.SetLayout(constant_tensor.shape.b > 1 ? Layout::kBHWC
+                                                          : Layout::kHWC);
   ABSL_RETURN_IF_ERROR(const_tensor_desc.UpdateToSupportedStorageType(
       gpu_info, constant_tensor.shape));
   const_tensor_desc.UploadData(constant_tensor);

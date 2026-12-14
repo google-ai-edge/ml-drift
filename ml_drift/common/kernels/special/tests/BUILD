@@ -54,6 +54,33 @@ mld_kernel_test(
 )
 
 cc_test(
+    name = "concat_conv_matcher_test",
+    srcs = ["concat_conv_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:concat_conv",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "concat_conv_test",
     srcs = [
         "concat_conv_test.cc",
@@ -113,6 +140,31 @@ cc_test(
 )
 
 cc_test(
+    name = "conv_pointwise_matcher_test",
+    srcs = ["conv_pointwise_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common/kernels/special:conv_pointwise",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "conv_softmax_conv_test",
     srcs = [
         "conv_softmax_conv_test.cc",
@@ -158,6 +210,34 @@ mld_kernel_test(
         "//ml_drift/common/task:testing_ref_ops",
         "//ml_drift/common/task:testing_util",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "dw7x7_conv2to6_concat_conv8to8_matcher_test",
+    srcs = ["dw7x7_conv2to6_concat_conv8to8_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:dw7x7_conv2to6_concat_conv8to8",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -267,6 +347,33 @@ cc_test(
 )
 
 cc_test(
+    name = "thin_local_memory_fuser_matcher_test",
+    srcs = ["thin_local_memory_fuser_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:thin_local_memory_fuser",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "thin_local_memory_fuser_test",
     srcs = [
         "thin_local_memory_fuser_test.cc",
@@ -295,6 +402,33 @@ cc_test(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "thin_pointwise_fuser_matcher_test",
+    srcs = ["thin_pointwise_fuser_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:thin_pointwise_fuser",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

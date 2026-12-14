@@ -161,6 +161,7 @@ cc_library(
         "//ml_drift/common/kernels/special:conv_softmax_conv",
         "//ml_drift/common/selectors:convolution_selector",
         "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:quant_params_conversion",
         "//ml_drift/common/task:tensor_desc",
         "//ml_drift/common/task:testing_ref_ops",
         "//ml_drift/common/task:testing_util",

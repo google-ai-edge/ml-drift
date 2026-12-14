@@ -433,6 +433,15 @@ TEST_P(ElementwiseFloatTest, AddWithConstantBHWCTensorTest) {
   ABSL_ASSERT_OK(AddWithConstantBHWCTensorTest(*exec_env, data_type(), storage()));
 }
 
+TEST_P(ElementwiseFloatTest, AddWithConstantBHWCTensorBroadcastBatchTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(AddWithConstantBHWCTensorBroadcastBatchTest(*exec_env, data_type(),
+                                                        storage()));
+}
+
 TEST_P(ElementwiseFloatTest, AddTiledTest) {
   if (!exec_env->IsStorageSupported(storage(), data_type())) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())

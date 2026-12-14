@@ -503,6 +503,8 @@ TensorDescriptor CreateConstantHWVec4TensorDescriptor(
     const uint8_t* data);
 
 // Converts a scale or zero point tensor to a tensor descriptor.
+// TODO: Remove this forwarding declaration once all callers
+// migrate to quant_params_conversion.h.
 TensorDescriptor ScaleOrZeroPointToTensorDesc(
     const GpuInfo& gpu_info, const Tensor<OHWI, DataType::kFloat32>& src,
     DataType dst_data_type);

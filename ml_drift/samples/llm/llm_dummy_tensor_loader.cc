@@ -26,6 +26,7 @@
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/gpu_tensor.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/task/weights_layout.h"

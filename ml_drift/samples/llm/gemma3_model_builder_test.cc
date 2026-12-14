@@ -416,6 +416,65 @@ TEST(Gemma3ModelBuilderTest, BuildModelWithRingBufferKVCache) {
   EXPECT_LT(local_k_elements, global_k_elements);
 }
 
+TEST(Gemma3ModelBuilderTest, BuildSmallModelWithNonMultipleOf8HeadDim) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF32;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  LlmConfig config{
+      .batch_size = 1,
+      .sequence_size = 4,
+      .model_dimension = 48,
+      .hidden_dimension = 96,
+      .head_dimension = 12,  // Not divisible by 8 -> exercises UpdateKVCache.
+      .number_of_heads = 4,
+      .number_of_kv_heads = 1,
+      .vocabulary_size = 100,
+      .stack_size = 2,
+      .cache_size = 16,
+      .num_local_layers_per_global = 1,
+      .sliding_window_size = 16,
+  };
+
+  std::vector<std::unique_ptr<DummyGpuSpatialTensor>> allocated_tensors;
+  auto dummy_loader = std::make_unique<LlmDummyTensorLoader>();
+  dummy_loader->SetCreateTensorFn(
+      [&allocated_tensors](
+          const TensorDescriptor& desc) -> absl::StatusOr<GpuSpatialTensor*> {
+        allocated_tensors.push_back(
+            std::make_unique<DummyGpuSpatialTensor>(desc));
+        return allocated_tensors.back().get();
+      });
+
+  auto tensor_loader = LlmTensorLoader::MakeCaching(std::move(dummy_loader));
+  Gemma3ModelBuilder builder(config, gpu_info, create_info,
+                             std::move(tensor_loader));
+
+  GpuModel prefill_model;
+  GpuModel decode_model;
+  GpuModelBuilder::TensorHandle input_handle;
+  GpuModelBuilder::TensorHandle decode_input_handle;
+  GpuModelBuilder::TensorHandle params_i32_handle;
+  GpuModelBuilder::TensorHandle output_handle;
+  GpuModelBuilder::TensorHandle decode_output_handle;
+  std::vector<GpuModelBuilder::TensorHandle> k_caches_in_handles;
+  std::vector<GpuModelBuilder::TensorHandle> v_caches_in_handles;
+
+  ABSL_ASSERT_OK(builder.Build(&prefill_model, &decode_model, &input_handle,
+                          &decode_input_handle, &params_i32_handle,
+                          &output_handle, &decode_output_handle,
+                          &k_caches_in_handles, &v_caches_in_handles));
+  EXPECT_THAT(prefill_model.nodes,
+              ::testing::Contains(::testing::Field(
+                  &GpuNode::name, ::testing::HasSubstr("UpdateKVCache"))));
+  EXPECT_THAT(decode_model.nodes,
+              ::testing::Contains(::testing::Field(
+                  &GpuNode::name, ::testing::HasSubstr("UpdateKVCache"))));
+}
+
 TEST(Gemma3ModelBuilderTest, Gemma3ModelConfig270M) {
   LlmConfig config = GetGemma3ModelConfig270M();
   EXPECT_EQ(config.model_dimension, 640);

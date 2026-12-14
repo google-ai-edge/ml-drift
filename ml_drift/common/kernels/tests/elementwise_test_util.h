@@ -119,6 +119,9 @@ absl::Status AddTest(TestExecutionEnvironment& env,
 absl::Status AddWithConstantBHWCTensorTest(TestExecutionEnvironment& env,
                                            DataType data_type,
                                            TensorStorageType storage);
+absl::Status AddWithConstantBHWCTensorBroadcastBatchTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage);
 absl::Status AddTiledTest(TestExecutionEnvironment& env,
                           DataType data_type,
                           TensorStorageType storage);

@@ -84,6 +84,7 @@
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/gpu_operation.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/task/weights_layout.h"
@@ -177,6 +178,39 @@ absl::Status CheckBufferSizeLimits(const GpuInfo& gpu_info,
     return absl::OkStatus();
   }
   return status;
+}
+
+// Returns whether to fuse the softmax into the second BatchedMatMul for the
+// searched devices and workloads, or std::nullopt to fall back to the default
+// heuristic (UseFusedSoftmaxWithBatchedMatMul).
+std::optional<bool> UseFusedSoftmaxWithBatchedMatMulExperimental(
+    const GpuInfo& gpu_info, CalculationsPrecision precision,
+    const BHWC& softmax_input_shape, int c_weights_output_channels,
+    DataType c_weights_data_type, WeightsLayout c_weights_layout) {
+
+  const bool searched_devices =
+      /* Mac Studio (Apple M5 Max) - Metal */
+      (gpu_info.IsApiMetal() && gpu_info.IsApple() &&
+      gpu_info.apple_info.gpu_type == AppleGpu::kM5Max);
+
+  const bool searched_workloads =
+      /* Gemma 4 12B global attention: */
+      (softmax_input_shape.b == 1 && softmax_input_shape.h == 1 &&
+      softmax_input_shape.w == 16 && c_weights_output_channels == 512 &&
+      c_weights_data_type == DeduceDataTypeFromPrecision(precision) &&
+      c_weights_layout == WeightsLayout::kOSpatialIOGroupI4O4) ||
+      // TODO: Add searched workloads for other Attention types.
+      /* Gemma 4 12B local attention: */
+      false;
+
+  if (!searched_devices || !searched_workloads) {
+    return std::nullopt;
+  }
+
+  if (precision == CalculationsPrecision::kF16) {
+    return softmax_input_shape.c >= 8192;
+  }
+  return true;
 }
 
 }  // namespace
@@ -3895,7 +3929,11 @@ GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul(
     second_fc_src =
         Softmax(interm, softmax_runtime_check, runtime_check_tensor);
     second_fc_src = Multiplication(second_fc_src, *options.interm_scale);
-  } else if (UseFusedSoftmaxWithBatchedMatMul(interm)) {
+  } else if (UseFusedSoftmaxWithBatchedMatMulExperimental(
+                 gpu_info_, GetConvPrecision(interm.tensor_desc.GetDataType()),
+                 interm.tensor_desc.GetBHWCShape(), fc1_weights.shape.o,
+                 fc1_weights.desc.type, fc1_weights.desc.layout)
+                 .value_or(UseFusedSoftmaxWithBatchedMatMul(interm))) {
     interm_exp =
         SoftmaxReduce(interm, softmax_runtime_check, runtime_check_tensor);
     second_fc_src_exp = &interm_exp;
@@ -4595,16 +4633,12 @@ GpuModelBuilder::Weights CreateExternalWeights(
 }
 
 bool WeightsManager::IsGpuWeightsPreparationSupported(const GpuInfo& gpu_info) {
-  // TODO: Enable weights preparation on Gpu for PowerVR, Broadcom,
-  // and Mali GPUs.
+  // TODO: Enable weights preparation on Gpu for PowerVR and Broadcom
+  // GPUs.
   // Weights preparation on Gpu for PowerVR Gpu is currently disabled
   // because it's slow on Pixel 10 (Pixel 10:) and doesn't
   // compatible with Broadcom GPUs.
-  // Weights preparation on Gpu for Mali Gpu is currently disabled
-  // because Mali GPUs crash during weight conversion due to memory
-  // exhaustion and known driver issues.
-  bool is_gpu_chip_supported =
-      !gpu_info.IsPowerVR() && !gpu_info.IsBroadcom() && !gpu_info.IsMali();
+  bool is_gpu_chip_supported = !gpu_info.IsPowerVR() && !gpu_info.IsBroadcom();
   bool is_api_supported = gpu_info.gpu_api == GpuApi::kOpenCl ||
                           gpu_info.gpu_api == GpuApi::kWebGpu ||
                           gpu_info.gpu_api == GpuApi::kMetal;
@@ -4612,8 +4646,7 @@ bool WeightsManager::IsGpuWeightsPreparationSupported(const GpuInfo& gpu_info) {
   bool is_supported = is_gpu_chip_supported && is_api_supported;
   if (!is_supported) {
     ABSL_LOG(WARNING) << "Weights preparation on Gpu is disabled for PowerVR, "
-                         "Broadcom, Mali GPUs and non-OpenCL/WebGPU/Metal "
-                         "backends.";
+                         "Broadcom GPUs and non-OpenCL/WebGPU/Metal backends.";
   }
   return is_supported;
 }
@@ -4882,13 +4915,12 @@ WeightsManager::BatchGpuOperations(
     case ScheduleStrategy::kBatchByMaxWeightSize: {
       // 10% was chosen through some very rough experiments and may need to be
       // tuned in the future.
-      const size_t percentage_of_total_shared_tensor_size =
-          total_shared_tensor_size / 10;
-      const size_t min_sum_of_weight_sizes_per_batch = std::min<size_t>(
-          256 * 1024 * 1024, percentage_of_total_shared_tensor_size);
-      size_t max_size = min_sum_of_weight_sizes_per_batch;
-      for (const auto& op : operations) {
-        max_size = std::max(max_size, op.size);
+      size_t max_size =
+          std::min<size_t>(256 * 1024 * 1024, total_shared_tensor_size / 10);
+      if (max_size == 0) {
+        for (const auto& op : operations) {
+          max_size = std::max(max_size, op.size);
+        }
       }
       std::vector<WeightsPrepOperationInfo> current_batch;
       size_t current_batch_size = 0;

@@ -79,7 +79,30 @@ target_link_libraries(mld_common_task_qcom_thin_filter_desc
     absl::strings
 )
 
-add_library(mld_common_task_tensor_desc tensor_desc.cc tensor_desc.h)
+# Temporary forwarding shim: quant_params_conversion.cc is compiled in
+# mld_common_task_tensor_desc until all callers migrate to
+# mld_common_task_quant_params_conversion.
+# TODO: Move quant_params_conversion.cc here once all callers
+# migrate.
+add_library(mld_common_task_quant_params_conversion INTERFACE
+  quant_params_conversion.h
+)
+target_include_directories(mld_common_task_quant_params_conversion INTERFACE $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_common_task_quant_params_conversion
+  INTERFACE
+    mld_common_data_type
+    mld_common_gpu_info
+    mld_common_shape
+    mld_common_task_tensor_desc
+    mld_common_tensor
+)
+add_dependencies(mld_common_task_quant_params_conversion mld_common_task_serialization_base_cc_fbs_gen)
+
+add_library(mld_common_task_tensor_desc
+  quant_params_conversion.cc
+  tensor_desc.cc
+  tensor_desc.h
+)
 target_include_directories(mld_common_task_tensor_desc PUBLIC
   $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>
   "${FLATBUFFERS_GEN_INCLUDE_DIR}"
@@ -93,6 +116,7 @@ target_link_libraries(mld_common_task_tensor_desc
     absl::statusor
     flatbuffers
     mld_common_data_type
+    mld_common_gpu_info
     mld_common_shape
     mld_common_task_gpu_object_desc
     mld_common_task_serialization_base_cc_fbs
