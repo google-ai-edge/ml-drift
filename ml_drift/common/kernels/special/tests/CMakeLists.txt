@@ -190,6 +190,34 @@ target_link_libraries(experts_remap_test_opencl
     mld_common_task_testing_util
 )
 
+add_executable(resize_commuted_mbconv_fuser_test_opencl ../../tests/opencl_kernel_test.cc resize_commuted_mbconv_fuser_test.cc)
+target_link_libraries(resize_commuted_mbconv_fuser_test_opencl
+  PUBLIC
+    absl::flat_hash_map
+    absl::flat_hash_set
+    absl::status
+    absl::strings
+    gmock
+    gtest
+    mld_cl_testing_cl_test
+    mld_common_data_type
+    mld_common_gpu_model
+    mld_common_gpu_model_builder
+    mld_common_gpu_model_util
+    mld_common_ir_model
+    mld_common_ir_model_util
+    mld_common_kernels_special_resize_commuted_mbconv_fuser
+    mld_common_model
+    mld_common_model_hints
+    mld_common_operations
+    mld_common_precision
+    mld_common_shape
+    mld_common_task_tensor_desc
+    mld_common_task_testing_ref_ops
+    mld_common_task_testing_util
+    mld_common_tensor
+)
+
 add_executable(thin_local_memory_fuser_test_opencl ../../tests/opencl_kernel_test.cc thin_local_memory_fuser_test.cc)
 target_link_libraries(thin_local_memory_fuser_test_opencl
   PUBLIC

@@ -137,6 +137,70 @@ target_link_libraries(mld_common_kernels_special_experts_remap
     mld_common_types
 )
 
+add_library(mld_common_kernels_special_mbconv_fuser_util mbconv_fuser_util.cc mbconv_fuser_util.h)
+target_include_directories(mld_common_kernels_special_mbconv_fuser_util PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_common_kernels_special_mbconv_fuser_util
+  PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
+    absl::span
+    absl::status
+    absl::status_macros
+    absl::statusor
+    absl::strings
+    mld_common_data_type
+    mld_common_gpu_info
+    mld_common_gpu_model_builder
+    mld_common_ir_model
+    mld_common_kernel_info
+    mld_common_model
+    mld_common_operations
+    mld_common_shape
+    mld_common_subgraph_matcher
+    mld_common_task_arguments
+    mld_common_task_buffer_desc
+    mld_common_task_gpu_object_desc
+    mld_common_task_gpu_operation
+    mld_common_task_tensor_desc
+    mld_common_task_tuning_type
+    mld_common_task_wave_memory_util
+    mld_common_tensor
+    mld_common_tensor_handle
+    mld_common_types
+    mld_common_util
+)
+
+add_library(mld_common_kernels_special_resize_commuted_mbconv_fuser resize_commuted_mbconv_fuser.cc resize_commuted_mbconv_fuser.h)
+target_include_directories(mld_common_kernels_special_resize_commuted_mbconv_fuser PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_common_kernels_special_resize_commuted_mbconv_fuser
+  PUBLIC
+    absl::flat_hash_set
+    absl::function_ref
+    absl::status
+    absl::status_macros
+    absl::statusor
+    absl::strings
+    mld_common_data_type
+    mld_common_flops_util
+    mld_common_gpu_info
+    mld_common_gpu_model_builder
+    mld_common_ir_model
+    mld_common_kernels_special_mbconv_fuser_util
+    mld_common_model
+    mld_common_operations
+    mld_common_shape
+    mld_common_subgraph_matcher
+    mld_common_task_arguments
+    mld_common_task_buffer_desc
+    mld_common_task_compiler_options
+    mld_common_task_gpu_object_desc
+    mld_common_task_tensor_desc
+    mld_common_tensor
+    mld_common_tensor_handle
+    mld_common_types
+    mld_common_util
+)
+
 add_library(mld_common_kernels_special_thin_local_memory_fuser thin_local_memory_fuser.cc thin_local_memory_fuser.h)
 target_include_directories(mld_common_kernels_special_thin_local_memory_fuser PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_kernels_special_thin_local_memory_fuser
