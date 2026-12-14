@@ -1199,7 +1199,10 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     } else {
       kernel_params.work_group_size = int3(
           optimal_2d_group_size.x, optimal_2d_group_size.y, src_slices_per_wg);
-      kernel_params.work_group_launch_order = int3(0, 1, 2);
+      // On Intel, launch dst slices first so that work-groups reading the same
+      // source tile run together and reuse it from cache, as oneDNN does.
+      kernel_params.work_group_launch_order =
+          gpu_info.IsIntel() ? int3(2, 0, 1) : int3(0, 1, 2);
       kernel_params.linear_spatial = false;
     }
   }
