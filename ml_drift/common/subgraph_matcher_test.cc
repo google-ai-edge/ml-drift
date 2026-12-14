@@ -642,7 +642,9 @@ TEST(SubgraphMatcherIrModelTest, HandlesTombstonedOpsAndTensorsSafely) {
   model.SetProducer(relu_out->id, relu->id);
   model.add_output(relu_out->id);
 
-  ABSL_ASSERT_OK(model.RemoveSimpleOp(dead_relu->id));
+  const ir::IrOpId dead_relu_id = dead_relu->id;
+  const ir::IrTensorId dead_out_id = dead_out->id;
+  ABSL_ASSERT_OK(model.RemoveSimpleOp(dead_relu_id));
 
   PatternBuilder b;
   const PatternTensor src = b.Input("src");
@@ -652,9 +654,9 @@ TEST(SubgraphMatcherIrModelTest, HandlesTombstonedOpsAndTensorsSafely) {
 
   IrModelView view(model);
   // Tombstoned IDs must safely return empty/nullopt rather than crash.
-  EXPECT_FALSE(view.HasOp(dead_relu->id));
-  EXPECT_EQ(view.Producer(dead_out->id), std::nullopt);
-  EXPECT_THAT(view.Consumers(dead_out->id), IsEmpty());
+  EXPECT_FALSE(view.HasOp(dead_relu_id));
+  EXPECT_EQ(view.Producer(dead_out_id), std::nullopt);
+  EXPECT_THAT(view.Consumers(dead_out_id), IsEmpty());
 
   const std::vector<SubgraphMatch> matches = pattern.FindAllMatches(view);
   ASSERT_EQ(matches.size(), 1);
