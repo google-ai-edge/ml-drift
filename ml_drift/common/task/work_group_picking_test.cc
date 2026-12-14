@@ -134,4 +134,45 @@ TEST(WorkGroupPickingTest, GetPossibleWorkGroupsPerDimAndKernelLimits) {
             kernel_info.max_work_group_size);
 }
 
+TEST(WorkGroupPickingTest, GetCompactWorkGroupsXMultipleOf) {
+  ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ml_drift::GpuApi::kOpenCl;
+  gpu_info.opencl_info.max_work_group_size_x = 1024;
+  gpu_info.opencl_info.max_work_group_size_y = 1024;
+  gpu_info.opencl_info.max_work_group_size_z = 1024;
+  gpu_info.opencl_info.max_work_group_total_size = 2048;
+  ml_drift::KernelInfo kernel_info;
+  kernel_info.max_work_group_size = 2048;
+
+  const auto wgs = ml_drift::GetCompactWorkGroupsXMultipleOf(
+      /*multiplier=*/16, gpu_info, kernel_info, ml_drift::int3(1024, 48, 1),
+      /*min_total_size=*/32, /*max_total_size=*/256,
+      /*max_wg_size=*/ml_drift::int3(256, 8, 16));
+  ASSERT_FALSE(wgs.empty());
+  bool has_48_2_1 = false;
+  bool has_32_6_1 = false;
+  for (const auto& wg : wgs) {
+    EXPECT_EQ(wg.x % 16, 0);
+    EXPECT_LE(wg.x, 256);
+    EXPECT_LE(wg.y, 8);
+    EXPECT_EQ(wg.z, 1);
+    const int total = wg.x * wg.y * wg.z;
+    EXPECT_GE(total, 32);
+    EXPECT_LE(total, 256);
+    if (wg == ml_drift::int3(48, 2, 1)) has_48_2_1 = true;
+    if (wg == ml_drift::int3(32, 6, 1)) has_32_6_1 = true;
+  }
+  EXPECT_TRUE(has_48_2_1);
+  EXPECT_TRUE(has_32_6_1);
+
+  // Respects smaller kernel max_work_group_size (clamping min_total_size too).
+  kernel_info.max_work_group_size = 16;
+  const auto small_wgs = ml_drift::GetCompactWorkGroupsXMultipleOf(
+      /*multiplier=*/16, gpu_info, kernel_info, ml_drift::int3(128, 8, 128),
+      /*min_total_size=*/32, /*max_total_size=*/256,
+      /*max_wg_size=*/ml_drift::int3(256, 8, 16));
+  ASSERT_EQ(small_wgs.size(), 1);
+  EXPECT_EQ(small_wgs[0], ml_drift::int3(16, 1, 1));
+}
+
 }  // namespace

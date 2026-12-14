@@ -152,7 +152,7 @@ MAIN_FUNCTION($0) {
       weights_offset = "(subgroup_dst_s_base * args.src.Height() + dst_y)";
     }
   }
-  weights_offset += " * 4 * args.src.Slices()";
+  weights_offset += " * 4 * ((args.src.Slices() + 1) & ~1)";
   weights_offset += " * " + std::to_string(kernel_params.s_block_size * 4);
   if (!conv_params.x_kernel_is_1) {
     weights_offset += " * args.kernel_size_x";
@@ -465,8 +465,11 @@ std::vector<int3> ConvWaveMatrixMaliF16::GetPossibleKernelWorkGroups(
   }
   switch (tuning_type) {
     case TuningType::kExhaustive:
-      return GetWorkGroupsXMultipleOf(/*wave_size=*/16, gpu_info, kernel_info,
-                                      grid_size_);
+      // faster tuning vs GetWorkGroupsXMultipleOf
+      return GetCompactWorkGroupsXMultipleOf(
+          /*multiplier=*/16, gpu_info, kernel_info, grid_size_,
+          /*min_total_size=*/32, /*max_total_size=*/256,
+          /*max_wg_size=*/int3(256, 8, 16));
     case TuningType::kFast:
     default:
       return {{32, 2, 1}};

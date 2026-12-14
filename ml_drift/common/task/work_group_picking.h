@@ -35,6 +35,17 @@ std::vector<int3> GetWorkGroupsXMultipleOf(int multiplier,
                                            const KernelInfo& kernel_info,
                                            const int3& grid);
 
+// Same as GetWorkGroupsXMultipleOf, but restricts per-axis factors to compact
+// default sizes ({1, 2, 3, 4, 6, 8, 16, ...} for x/y—retaining 3x multiples
+// such as 48 and 96 when multiplier=16—and powers of two for z, omitting
+// arbitrary grid divisors) and clamps to `max_wg_size` per axis and
+// `[min_total_size, max_total_size]` overall. Falls back to
+// GetWorkGroupsXMultipleOf if no candidates match.
+std::vector<int3> GetCompactWorkGroupsXMultipleOf(
+    int multiplier, const GpuInfo& gpu_info, const KernelInfo& kernel_info,
+    const int3& grid, int min_total_size = 1, int max_total_size = 256,
+    const int3& max_wg_size = int3(256, 256, 256));
+
 int3 GetConvWorkGroupXisMultipleKYis1(int k, const int3& grid);
 int3 GetConvWorkGroupXYisMultipleK(int k, const int3& grid,
                                    int max_wg_size = 512, int max_z_size = 4);
