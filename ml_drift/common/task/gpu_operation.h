@@ -151,6 +151,10 @@ class GPUOperation {
                     const BufferDescriptor& desc);
 
   bool IsLinkable() const { return elementwise_; }
+  virtual bool IsFullyConnected() const { return false; }
+  bool HasLinkedOperations() const {
+    return linkable_count_ > 0 || !input_reorder_linkables_.empty();
+  }
   void SetReorderCode(const std::string& code) {
     reorder_code_ = code;
     reorder_op_ = true;

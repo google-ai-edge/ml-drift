@@ -83,6 +83,7 @@
 #include "ml_drift/webgpu/environment.h"
 #include "ml_drift/webgpu/inference_context.h"
 #include "ml_drift/webgpu/spatial_tensor.h"
+#include "ml_drift/webgpu/webgpu_api_util.h"
 #include "ml_drift/webgpu/webgpu_headers.h"
 #endif
 
@@ -406,6 +407,21 @@ LlmDispatchClassification ClassifyDispatch(
   if (absl::StartsWith(label, "fc1x1") ||
       absl::StartsWith(label, "fully_connected") ||
       absl::StartsWith(label, "convolution")) {
+    if (dispatch.outshape.size() > 1) {
+      if (in_c == d_model && out_c == d_ff) {
+        return {"MLP / FeedForward", "MLP fused gate_up_proj"};
+      }
+      if (in_c == d_model) {
+        if (dispatch.outshape.size() == 2 &&
+            config.global_head_dimension.has_value() &&
+            out_c == q_global_ch && q_global_ch != q_local_ch) {
+          return {"Attention Projections (QKV/O)",
+                  "Attn fused qk_proj (Global)"};
+        }
+        return {"Attention Projections (QKV/O)", "Attn fused qkv_proj"};
+      }
+      return {"Other Linear / MatMul", absl::StrCat("Fused ", label)};
+    }
     if (absl::StrContains(label, "select_mask") ||
         (in_h == config.number_of_heads && out_h == config.number_of_heads)) {
       if (config.global_head_dimension.has_value() && in_c == global_head_dim) {
@@ -1183,6 +1199,8 @@ absl::Status RunLlmPerformanceProfiling() {
         ABSL_RETURN_IF_ERROR(env->queue()->WaitForCompletion());
 #else
         ABSL_RETURN_IF_ERROR(prefill_context.Execute(*env));
+        ABSL_RETURN_IF_ERROR(webgpu::WaitUntilCompleted(
+            env->queue(), env->device(), absl::Seconds(60)));
 #endif
       }
       const double avg_e2e_ms =
@@ -1273,6 +1291,8 @@ absl::Status RunLlmPerformanceProfiling() {
         ABSL_RETURN_IF_ERROR(env->queue()->WaitForCompletion());
 #else
         ABSL_RETURN_IF_ERROR(decode_context.Execute(*env));
+        ABSL_RETURN_IF_ERROR(webgpu::WaitUntilCompleted(
+            env->queue(), env->device(), absl::Seconds(60)));
 #endif
       }
       const double avg_e2e_ms =

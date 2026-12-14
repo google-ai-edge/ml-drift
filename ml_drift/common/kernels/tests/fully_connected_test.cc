@@ -317,6 +317,28 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedInt4BlockwiseTest) {
   ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseTest(*exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4BlockwiseDeferredScalingOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseDeferredScalingOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4BlockwiseDeferredScalingCancellationTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseDeferredScalingCancellationTest(
+      *exec_env, precision(), storage()));
+}
+
 TEST_P(FullyConnectedFloatTest, FullyConnectedInt4WidthIs4BigTest) {
   const DataType data_type = DeduceDataTypeFromPrecision(precision());
   if (!exec_env->IsStorageSupported(storage(), data_type)) {
@@ -364,6 +386,16 @@ TEST_P(FullyConnectedFloatTest,
                  << " storage type: " << ToString(storage());
   }
   ABSL_ASSERT_OK(FullyConnectedInt4ExternalGroupedQuantizationBigTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt4BlockwiseZeroPointTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4BlockwiseZeroPointTest(
       *exec_env, precision(), storage()));
 }
 
@@ -444,6 +476,97 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedPackedGroupsTest) {
   ABSL_ASSERT_OK(FullyConnectedPackedGroupsTest(*exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt4SplitKTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      FullyConnectedInt4SplitKTest(*exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4SplitKCancellingPartialsOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  TensorDescriptor src_td(data_type, storage(), Layout::kHWC);
+  if (!src_td
+           .CanCreateTensorWithShape(exec_env->GetGpuInfo(),
+                                     BHWC(1, 1, 1, 16384))
+           .ok()) {
+    GTEST_SKIP() << "Unsupported shape for storage type: "
+                 << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4SplitKCancellingPartialsOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt8SplitKTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      FullyConnectedInt8SplitKTest(*exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedSplitKIntraSliceOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedSplitKIntraSliceOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt4HorizontalFusionTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4HorizontalFusionTest(*exec_env, precision(),
+                                                        storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest(
+      *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest,
+       FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest(
+          *exec_env, precision(), storage()));
+}
+
+TEST_P(FullyConnectedFloatTest, FullyConnectedInt8HorizontalFusionTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(FullyConnectedInt8HorizontalFusionTest(*exec_env, precision(),
+                                                        storage()));
+}
 INSTANTIATE_TEST_SUITE_P(
     FullyConnectedFloatTestSuite, FullyConnectedFloatTest,
     Combine(ValuesIn(GetCalculationsPrecisions()),

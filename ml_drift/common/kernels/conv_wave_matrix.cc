@@ -223,32 +223,33 @@ void AddLinearizeWGReplacements(
   replacements["LINEAR_WG_ID"] = patch;
 }
 
-std::string ReadWeights1D(const ConvWaveMatrix::ConvParams& conv_params) {
+std::string ReadWeights1D(const ConvWaveMatrix::ConvParams& conv_params,
+                          const std::string& offset_expr) {
   std::string c;
   if (conv_params.weights_desc.type == DataType::kUint8) {
-    c += "    uint4 u8_i4o4 = args.weights.Read(w_sg_offset);\n";
+    c += "    uint4 u8_i4o4 = args.weights.Read(" + offset_expr + ");\n";
     c += "    ucl::U32x4ToU8x16AsVec4x4<SType>(u8_i4o4, w0, w1, w2, w3);\n";
   } else if (conv_params.weights_desc.type == DataType::kUint4) {
-    c += "    uint2 u4_i4o4 = args.weights.Read(w_sg_offset);\n";
+    c += "    uint2 u4_i4o4 = args.weights.Read(" + offset_expr + ");\n";
     c += "    ucl::U32x2ToU4x16AsVec4x4<SType>(u4_i4o4, w0, w1, w2, w3);\n";
   } else if (conv_params.weights_desc.type == DataType::kUint2) {
-    c += "    uint u2_i4o4 = args.weights.Read(w_sg_offset);\n";
+    c += "    uint u2_i4o4 = args.weights.Read(" + offset_expr + ");\n";
     c += "    ucl::U32x1ToU2x16AsVec4x4<SType>(u2_i4o4, w0, w1, w2, w3);\n";
   } else {
-    c += "    args.weights.ReadVec16AsVec4x4<SType>(w0, w1, w2, w3, "
-         "w_sg_offset);\n";
+    c += "    args.weights.ReadVec16AsVec4x4<SType>(w0, w1, w2, w3, " +
+         offset_expr + ");\n";
   }
-  c += "    w_sg_offset += stride;\n";
   return c;
 }
 
-std::string ReadWeights2D(const ConvWaveMatrix::ConvParams& conv_params) {
+std::string ReadWeights2D(const ConvWaveMatrix::ConvParams& conv_params,
+                          const std::string& sub_i_expr) {
   std::string c;
   const std::string xc = "w_o_slice";
   const std::string batch_part = conv_params.different_weights_for_height
                                      ? "w_batch_id * args.src_tensor.Slices()"
                                      : "0";
-  const std::string yc = batch_part + " + s + sub_i";
+  const std::string yc = batch_part + " + s + " + sub_i_expr;
   if (conv_params.weights_desc.layout ==
       WeightsLayout::k2DX4I4YIsSpatialIAndXIsOOGroupO4) {
     c += "    w0 = args.weights0.Read<SType>(" + xc + ", " + yc + ");\n";
@@ -269,32 +270,41 @@ std::string ReadWeights2D(const ConvWaveMatrix::ConvParams& conv_params) {
 }
 
 std::string ReadWeights(const ConvWaveMatrix::ConvParams& conv_params,
-                        int src_x4_slices) {
+                        int src_x4_slices, const std::string& offset_expr,
+                        const std::string& sub_i_expr,
+                        bool read_grouped_scale_zp, bool use_group_cache) {
   const bool weights_conversion =
       conv_params.weights_desc.layout != WeightsLayout::kUnknown;
   const bool quantized_weights =
       weights_conversion && SizeInBitsOf(conv_params.weights_desc.type) <= 8;
   std::string c;
-  if (quantized_weights && conv_params.scale_zp_shape.i != 1) {
+  if (quantized_weights && read_grouped_scale_zp &&
+      conv_params.scale_zp_shape.i != 1) {
     // grouped quantization
     std::string src_id = "s";
     if (conv_params.src_group_slices % src_x4_slices != 0) {
-      src_id = "(s + sub_i)";
+      src_id = "(s + " + sub_i_expr + ")";
     }
     c += "    int src_group_id = " + src_id + " / " +
          std::to_string(conv_params.src_group_slices) + ";\n";
-    c += "    if (last_src_group_id != src_group_id) {\n";
-    c += "      last_src_group_id = src_group_id;\n";
-    c += fc::ReadScaleZeroPointBlock(
-        "w_o_slice", conv_params.scale_zp_shape, conv_params.has_zero_point,
-        fc::GetDataTypeForWeights(conv_params.weights_desc.type));
-    c += "    }\n";
+    if (use_group_cache) {
+      c += "    if (last_src_group_id != src_group_id) {\n";
+      c += "      last_src_group_id = src_group_id;\n";
+      c += fc::ReadScaleZeroPointBlock(
+          "w_o_slice", conv_params.scale_zp_shape, conv_params.has_zero_point,
+          fc::GetDataTypeForWeights(conv_params.weights_desc.type));
+      c += "    }\n";
+    } else {
+      c += fc::ReadScaleZeroPointBlock(
+          "w_o_slice", conv_params.scale_zp_shape, conv_params.has_zero_point,
+          fc::GetDataTypeForWeights(conv_params.weights_desc.type));
+    }
   }
   c += "    Type w0, w1, w2, w3;\n";
   if (conv_params.weights_desc.IsLinearLayout()) {
-    c += ReadWeights1D(conv_params);
+    c += ReadWeights1D(conv_params, offset_expr);
   } else {
-    c += ReadWeights2D(conv_params);
+    c += ReadWeights2D(conv_params, sub_i_expr);
   }
   if (quantized_weights) {
     c += R"(
@@ -305,6 +315,48 @@ std::string ReadWeights(const ConvWaveMatrix::ConvParams& conv_params,
 )";
   }
   return c;
+}
+
+std::string WriteWeightsToLocalCache(bool supports_x4_reinterpret,
+                                     int weights_per_slice, int dst_xN_slices,
+                                     int wm_k, int wm_n_slices,
+                                     const std::string& i1_expr,
+                                     const std::string& i2_expr) {
+  std::string c;
+  for (int i = 0; i < 4; ++i) {
+    std::string addr =
+        "slice_id * " + std::to_string(weights_per_slice / 4) + " + ((" +
+        i2_expr + " * " + std::to_string(dst_xN_slices) + " + o2) * " +
+        std::to_string(wm_k) + " + " + i1_expr + " * 4 + " + std::to_string(i) +
+        ") * " + std::to_string(wm_n_slices) + " + o1";
+    if (supports_x4_reinterpret) {
+      c += "    weights_cache_wg_x4[" + addr + "] = w" + std::to_string(i) +
+           ";\n";
+    } else {
+      c += "    {\n";
+      c += "      int base_id = (" + addr + ") * 4;\n";
+      c += "      weights_cache_wg[base_id + 0] = w" + std::to_string(i) +
+           ".x;\n";
+      c += "      weights_cache_wg[base_id + 1] = w" + std::to_string(i) +
+           ".y;\n";
+      c += "      weights_cache_wg[base_id + 2] = w" + std::to_string(i) +
+           ".z;\n";
+      c += "      weights_cache_wg[base_id + 3] = w" + std::to_string(i) +
+           ".w;\n";
+      c += "    }\n";
+    }
+  }
+  return c;
+}
+
+// Returns true if each lane's output channel (sub_o) is invariant across all
+// i4o4 blocks it loads per K-step, allowing precomputed per-lane addressing
+// and per-channel scale/zero-point caching outside the K-loop.
+bool CanUseInvariantOutputLane(const ConvWaveMatrix::KernelParams& kernel_params) {
+  const int i4o4_blocks =
+      kernel_params.GetSrcX4SlicesCount() * kernel_params.dst_slices_per_thread;
+  return i4o4_blocks <= kernel_params.wave_size ||
+         kernel_params.wave_size % kernel_params.dst_slices_per_thread == 0;
 }
 
 // Local weights cache declaration and thread/quantization index setup before
@@ -322,6 +374,7 @@ std::string GenerateWeightsConversionInit(
   const int i4o4_blocks = src_x4_slices * dst_x4_slices;
   const int weights_per_slice = i4o4_blocks * 16;
   const bool supports_x4_reinterpret = gpu_info.IsApiMetal();
+  const bool invariant_o_lane = CanUseInvariantOutputLane(kernel_params);
   std::string c;
   c += "  __local SType weights_cache_wg[" +
        std::to_string(wg_slices * weights_per_slice) + "];\n";
@@ -330,16 +383,7 @@ std::string GenerateWeightsConversionInit(
          "Type*)weights_cache_wg;\n";
   }
   const int o_groups = dst_x4_slices;
-  if (conv_params.weights_desc.IsLinearLayout()) {
-    c += "  int w_sg_offset, stride;\n";
-  }
-  c += "  int o1, o2, i1, i2;\n";
   c += "  Type w_scale, w_bias;\n";
-  c += "  int sub_i, sub_o, w_o_slice;\n";
-  if (quantized_weights && conv_params.scale_zp_shape.i != 1) {
-    // grouped quantization
-    c += "  int last_src_group_id = -1;\n";
-  }
   if (quantized_weights && conv_params.scale_zp_shape.i == 1 &&
       conv_params.scale_zp_shape.o == 1) {
     // scalar quantization
@@ -347,6 +391,18 @@ std::string GenerateWeightsConversionInit(
         conv_params.has_zero_point,
         fc::GetDataTypeForWeights(conv_params.weights_desc.type),
         conv_params.has_scalar_scale, conv_params.has_scalar_zero_point);
+  }
+  if (!invariant_o_lane) {
+    return c;
+  }
+  if (conv_params.weights_desc.IsLinearLayout()) {
+    c += "  int w_sg_offset, stride;\n";
+  }
+  c += "  int o1, o2, i1, i2;\n";
+  c += "  int sub_i, sub_o, w_o_slice;\n";
+  if (quantized_weights && conv_params.scale_zp_shape.i != 1) {
+    // grouped quantization
+    c += "  int last_src_group_id = -1;\n";
   }
   if (i4o4_blocks < kernel_params.wave_size) {
     c += "  if (spatial_id < " + std::to_string(i4o4_blocks) + ") {\n";
@@ -385,42 +441,105 @@ std::string GenerateWeightsConversionInit(
 std::string GenerateLoadWeightsToLocalCache(
     const GpuInfo& gpu_info, const ConvWaveMatrix::ConvParams& conv_params,
     const ConvWaveMatrix::KernelParams& kernel_params) {
+  const bool quantized_weights =
+      SizeInBitsOf(conv_params.weights_desc.type) <= 8;
   const int wm_n_slices = kernel_params.wave_matrix_n / 4;
   const int wm_k = kernel_params.wave_matrix_k;
+  const int wm_k_slices = wm_k / 4;
   const int src_x4_slices = kernel_params.GetSrcX4SlicesCount();
   const int dst_x4_slices = kernel_params.dst_slices_per_thread;
+  const int dst_xN_slices = dst_x4_slices / wm_n_slices;
   const int i4o4_blocks = src_x4_slices * dst_x4_slices;
   const int weights_per_slice = i4o4_blocks * 16;
   const bool supports_x4_reinterpret = gpu_info.IsApiMetal();
+  const bool invariant_o_lane = CanUseInvariantOutputLane(kernel_params);
   std::string c;
+  if (!invariant_o_lane) {
+    // General strided loop when wave_size is not a multiple of dst_x4_slices
+    // and i4o4_blocks > wave_size (each iteration maps to a different sub_o).
+    const std::string batch_part = conv_params.different_weights_for_height
+                                       ? "w_batch_id * args.src_tensor.Slices()"
+                                       : "0";
+    c += "  for (int block_id = spatial_id; block_id < " +
+         std::to_string(i4o4_blocks) + "; block_id += " +
+         std::to_string(kernel_params.wave_size) + ") {\n";
+    c += "    int sub_i = block_id / " + std::to_string(dst_x4_slices) + ";\n";
+    c += "    int sub_o = block_id % " + std::to_string(dst_x4_slices) + ";\n";
+    c += "    int w_o_slice = min(DST_S + sub_o, args.dst_tensor.Slices()-1);\n";
+    c += "    int o1 = sub_o % " + std::to_string(wm_n_slices) + ";\n";
+    c += "    int o2 = sub_o / " + std::to_string(wm_n_slices) + ";\n";
+    c += "    int i1 = sub_i % " + std::to_string(wm_k_slices) + ";\n";
+    c += "    int i2 = sub_i / " + std::to_string(wm_k_slices) + ";\n";
+    if (quantized_weights && conv_params.scale_zp_shape.i == 1 &&
+        conv_params.scale_zp_shape.o != 1) {
+      c += fc::ReadScaleZeroPointLinear(
+          "w_o_slice", conv_params.scale_zp_shape, conv_params.has_zero_point,
+          fc::GetDataTypeForWeights(conv_params.weights_desc.type));
+    }
+    const std::string offset_expr = "(" + batch_part +
+                                    " + s + sub_i) * args.dst_tensor.Slices() "
+                                    "+ w_o_slice";
+    c += ReadWeights(conv_params, src_x4_slices, offset_expr, "sub_i",
+                     /*read_grouped_scale_zp=*/true, /*use_group_cache=*/false);
+    c += WriteWeightsToLocalCache(supports_x4_reinterpret, weights_per_slice,
+                                  dst_xN_slices, wm_k, wm_n_slices, "i1", "i2");
+    c += "  }\n";
+    return c;
+  }
+
+  const int iters = DivideRoundUp(i4o4_blocks, kernel_params.wave_size);
+  const int step_i = kernel_params.wave_size / dst_x4_slices;
+  const bool group_invariant_across_iters =
+      quantized_weights && conv_params.scale_zp_shape.i != 1 &&
+      conv_params.src_group_slices % src_x4_slices == 0;
+
   if (i4o4_blocks < kernel_params.wave_size) {
     c += "  if (spatial_id < " + std::to_string(i4o4_blocks) + ") {\n";
   } else {
     c += "  {\n";
   }
-  c += ReadWeights(conv_params, src_x4_slices);
-  for (int i = 0; i < 4; ++i) {
-    std::string addr =
-        "slice_id * " + std::to_string(weights_per_slice / 4) + " + ((i2 * " +
-        std::to_string(dst_x4_slices / wm_n_slices) + " + o2) * " +
-        std::to_string(wm_k) + " + i1 * 4 + " + std::to_string(i) + ") * " +
-        std::to_string(wm_n_slices) + " + o1";
-    if (supports_x4_reinterpret) {
-      c += "    weights_cache_wg_x4[" + addr + "] = w" + std::to_string(i) +
-           ";\n";
-    } else {
+  for (int iter = 0; iter < iters; ++iter) {
+    const bool need_guard =
+        iter > 0 && (iter + 1) * kernel_params.wave_size > i4o4_blocks;
+    if (need_guard) {
+      c += "    if (spatial_id < " +
+           std::to_string(i4o4_blocks - iter * kernel_params.wave_size) +
+           ") {\n";
+    } else if (iters > 1) {
       c += "    {\n";
-      c += "      int base_id = (" + addr + ") * 4;\n";
-      c += "      weights_cache_wg[base_id + 0] = w" + std::to_string(i) +
-           ".x;\n";
-      c += "      weights_cache_wg[base_id + 1] = w" + std::to_string(i) +
-           ".y;\n";
-      c += "      weights_cache_wg[base_id + 2] = w" + std::to_string(i) +
-           ".z;\n";
-      c += "      weights_cache_wg[base_id + 3] = w" + std::to_string(i) +
-           ".w;\n";
+    }
+    const int sub_i_delta = iter * step_i;
+    const std::string sub_i_expr =
+        sub_i_delta == 0 ? "sub_i"
+                         : "(sub_i + " + std::to_string(sub_i_delta) + ")";
+    const std::string offset_expr =
+        sub_i_delta == 0
+            ? "w_sg_offset"
+            : "(w_sg_offset + " + std::to_string(sub_i_delta) +
+                  " * args.dst_tensor.Slices())";
+    const bool read_grouped_scale_zp =
+        !group_invariant_across_iters || iter == 0;
+    c += ReadWeights(conv_params, src_x4_slices, offset_expr, sub_i_expr,
+                     read_grouped_scale_zp, /*use_group_cache=*/true);
+    std::string i1_expr = "i1";
+    std::string i2_expr = "i2";
+    if (sub_i_delta != 0) {
+      if (sub_i_delta % wm_k_slices == 0) {
+        i2_expr = "(i2 + " + std::to_string(sub_i_delta / wm_k_slices) + ")";
+      } else {
+        i1_expr = "(" + sub_i_expr + " % " + std::to_string(wm_k_slices) + ")";
+        i2_expr = "(" + sub_i_expr + " / " + std::to_string(wm_k_slices) + ")";
+      }
+    }
+    c += WriteWeightsToLocalCache(supports_x4_reinterpret, weights_per_slice,
+                                  dst_xN_slices, wm_k, wm_n_slices, i1_expr,
+                                  i2_expr);
+    if (need_guard || iters > 1) {
       c += "    }\n";
     }
+  }
+  if (conv_params.weights_desc.IsLinearLayout()) {
+    c += "    w_sg_offset += stride;\n";
   }
   c += "  }\n";
   return c;
@@ -478,6 +597,7 @@ std::string GenerateWriteDst(const OperationDef& definition,
   const int dst_x4_slices = kernel_params.dst_slices_per_thread;
   const bool supports_x4_reinterpret = gpu_info.IsApiMetal();
   const DataType dst_type = definition.dst_tensors[0].GetDataType();
+  const int spatial_steps = kernel_params.spatial_steps;
   std::string c;
   for (int slice = 0; slice < dst_x4_slices; slice += 1) {
     c += "  " + ToUclDataType(dst_type, 4) + " r" + std::to_string(slice) +
@@ -485,70 +605,84 @@ std::string GenerateWriteDst(const OperationDef& definition,
          GetZeroValue(dst_type) + ");\n";
   }
   c += "  // transferring from wave matrix to private registers.\n";
-  for (int slice_offset = 0; slice_offset < dst_x4_slices;
-       slice_offset += wm_n_slices) {
-    const std::string ch = "ch" + std::to_string(slice_offset * 4) + "_" +
-                           std::to_string(slice_offset * 4 + wm_n);
-    for (int sp = 0; sp < kernel_params.wave_size; sp += wm_m) {
-      const std::string sp_start = std::to_string(sp);
-      const std::string sp_end = std::to_string(sp + wm_m);
-      const std::string dst_name_sp = "dst_sp" + sp_start + "_" + sp_end;
-      const int spatial_id = sp / wm_m;
-      std::string dst_name = dst_name_sp + "_" + ch;
-      c += "  ucl::WaveMatrixStore(" + dst_name + ", " + dst_cache_name + ", " +
-           std::to_string(spatial_id) +
-           " * WM_M * WM_N + slice_id * SPATIAL_THREADS * WM_N, WM_N);\n";
-    }
-    c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-    for (int slice = 0; slice < wm_n_slices; slice += 1) {
-      c += "  {\n";
-      c += "    int base_id = (slice_id * "
-           "SPATIAL_THREADS + spatial_id) * (WM_N / 4) + " +
-           std::to_string(slice) + ";\n";
-      if (supports_x4_reinterpret) {
-        c += "    r" + std::to_string(slice_offset + slice) +
-             " = ucl::Convert<" + ToUclDataType(dst_type, 4) + ">(" +
-             dst_cache_x4_name + "[base_id]);\n";
-      } else {
-        c += "    r" + std::to_string(slice_offset + slice) +
-             ".x = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
-             dst_cache_name + "[base_id * 4 + 0]);\n";
-        c += "    r" + std::to_string(slice_offset + slice) +
-             ".y = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
-             dst_cache_name + "[base_id * 4 + 1]);\n";
-        c += "    r" + std::to_string(slice_offset + slice) +
-             ".z = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
-             dst_cache_name + "[base_id * 4 + 2]);\n";
-        c += "    r" + std::to_string(slice_offset + slice) +
-             ".w = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
-             dst_cache_name + "[base_id * 4 + 3]);\n";
+  for (int m = 0; m < spatial_steps; ++m) {
+    const std::string suffix = spatial_steps > 1 ? "_" + std::to_string(m) : "";
+    const std::string dst_x_var = "DST_X" + suffix;
+    const std::string dst_y_var = "DST_Y" + suffix;
+    const int sp_base = m * kernel_params.wave_size;
+    for (int slice_offset = 0; slice_offset < dst_x4_slices;
+         slice_offset += wm_n_slices) {
+      const std::string ch = "ch" + std::to_string(slice_offset * 4) + "_" +
+                             std::to_string(slice_offset * 4 + wm_n);
+      for (int sp = 0; sp < kernel_params.wave_size; sp += wm_m) {
+        const std::string sp_start = std::to_string(sp_base + sp);
+        const std::string sp_end = std::to_string(sp_base + sp + wm_m);
+        const std::string dst_name_sp = "dst_sp" + sp_start + "_" + sp_end;
+        const int spatial_id = sp / wm_m;
+        std::string dst_name = dst_name_sp + "_" + ch;
+        c += "  ucl::WaveMatrixStore(" + dst_name + ", " + dst_cache_name +
+             ", " + std::to_string(spatial_id) +
+             " * WM_M * WM_N + slice_id * SPATIAL_THREADS * WM_N, WM_N);\n";
       }
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      for (int slice = 0; slice < wm_n_slices; slice += 1) {
+        c += "  {\n";
+        c += "    int base_id = (slice_id * "
+             "SPATIAL_THREADS + spatial_id) * (WM_N / 4) + " +
+             std::to_string(slice) + ";\n";
+        if (supports_x4_reinterpret) {
+          c += "    r" + std::to_string(slice_offset + slice) +
+               " = ucl::Convert<" + ToUclDataType(dst_type, 4) + ">(" +
+               dst_cache_x4_name + "[base_id]);\n";
+        } else {
+          c += "    r" + std::to_string(slice_offset + slice) +
+               ".x = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
+               dst_cache_name + "[base_id * 4 + 0]);\n";
+          c += "    r" + std::to_string(slice_offset + slice) +
+               ".y = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
+               dst_cache_name + "[base_id * 4 + 1]);\n";
+          c += "    r" + std::to_string(slice_offset + slice) +
+               ".z = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
+               dst_cache_name + "[base_id * 4 + 2]);\n";
+          c += "    r" + std::to_string(slice_offset + slice) +
+               ".w = ucl::Convert<" + ToUclDataType(dst_type, 1) + ">(" +
+               dst_cache_name + "[base_id * 4 + 3]);\n";
+        }
+        c += "  }\n";
+      }
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    }
+    if (spatial_steps == 1) {
+      c += "  if (DST_X >= args.dst_tensor.Width() || DST_Y >= "
+           "args.dst_tensor.Height()) {\n";
+      c += "    return;\n";
+      c += "  }\n";
+      if (conv_params.runtime_check.packed_groups.has_value()) {
+        c += "  if (DST_X >= w_group_offset + w_group_size) return;\n";
+      }
+    } else {
+      c += "  if (" + dst_x_var + " < args.dst_tensor.Width() && " + dst_y_var +
+           " < args.dst_tensor.Height()) {\n";
+    }
+    for (int slice = 0; slice < dst_x4_slices; slice += 2) {
+      const std::string dst_s0 = "DST_S + " + std::to_string(slice);
+      const std::string dst_s1 = "DST_S + " + std::to_string(slice + 1);
+      const std::string r0_name = "r" + std::to_string(slice);
+      const std::string r1_name = "r" + std::to_string(slice + 1);
+      c += "  if (" + dst_s0 + " < args.dst_tensor.Slices()) {\n";
+      if (conv_params.has_bias) {
+        c += "    " + r0_name + " += args.biases.Read(" + dst_s0 + ");\n";
+        c += "    " + r1_name + " += args.biases.Read(" + dst_s1 + ");\n";
+      }
+      c += "    args.dst_tensor.Write(" + r0_name + ", " + dst_x_var + ", " +
+           dst_y_var + ", " + dst_s0 + ");\n";
+      c += "    args.dst_tensor.Write(" + r1_name + ", " + dst_x_var + ", " +
+           dst_y_var + ", " + dst_s1 + ");\n";
       c += "  }\n";
     }
-    c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-  }
-  c += "  if (DST_X >= args.dst_tensor.Width() || DST_Y >= "
-       "args.dst_tensor.Height()) {\n";
-  c += "    return;\n";
-  c += "  }\n";
-  if (conv_params.runtime_check.packed_groups.has_value()) {
-    c += "  if (DST_X >= w_group_offset + w_group_size) return;\n";
-  }
-  for (int slice = 0; slice < dst_x4_slices; slice += 2) {
-    const std::string dst_s0 = "DST_S + " + std::to_string(slice);
-    const std::string dst_s1 = "DST_S + " + std::to_string(slice + 1);
-    const std::string r0_name = "r" + std::to_string(slice);
-    const std::string r1_name = "r" + std::to_string(slice + 1);
-    c += "  if (" + dst_s0 + " < args.dst_tensor.Slices()) {\n";
-    if (conv_params.has_bias) {
-      c += "    " + r0_name + " += args.biases.Read(" + dst_s0 + ");\n";
-      c += "    " + r1_name + " += args.biases.Read(" + dst_s1 + ");\n";
+    if (spatial_steps > 1) {
+      c += "  }\n";
     }
-    c += "    args.dst_tensor.Write(" + r0_name + ", DST_X, DST_Y, " + dst_s0 +
-         ");\n";
-    c += "    args.dst_tensor.Write(" + r1_name + ", DST_X, DST_Y, " + dst_s1 +
-         ");\n";
-    c += "  }\n";
   }
   return c;
 }
@@ -571,29 +705,47 @@ std::string GenerateConvolution(
   if (kernel_params.linearized_wg) {
     c += "LINEAR_WG_ID\n";
   }
-  c += GenerateDstCoords(
-      kernel_params.work_group_launch_order, kernel_params.linear_spatial,
-      src_def.HasAxis(Axis::kDepth), src_def.HasAxis(Axis::kBatch));
-  if (src_def.HasAxis(Axis::kBatch)) {
-    c += "  args.src_tensor.SetBatchRef(B);\n";
-    c += "  args.dst_tensor.SetBatchRef(B);\n";
-  }
-  if (conv_params.runtime_check.packed_groups.has_value()) {
-    c += "  int w_batch_id = " +
-         GetWorkGroupBaseDstY(kernel_params.work_group_launch_order) + ";\n";
-    c += "  DST_Y = 0;\n";
-    c += "  int w_group_size = args.params.Read(args.packed_params_offset + "
-         "w_batch_id);\n";
-    c += "  int w_group_offset = args.params.Read(args.packed_params_offset + "
-         "w_batch_id + " +
-         std::to_string(conv_params.runtime_check.packed_groups->num_groups) +
-         ");\n";
-    c += "  int wg_first_w = " +
-         GetWorkGroupBaseDstX(kernel_params.work_group_launch_order) + ";\n";
-    c += "  if (wg_first_w >= w_group_size) return;\n";
-    c += "  DST_X = w_group_offset + DST_X;\n";
+  const int spatial_steps = kernel_params.spatial_steps;
+  if (spatial_steps > 1) {
+    c += "  int linear_spatial_base = ucl::GetGroupId<0>() * (SPATIAL_THREADS "
+         "* " +
+         std::to_string(spatial_steps) + ") + ucl::GetLocalId<0>();\n";
+    for (int m = 0; m < spatial_steps; ++m) {
+      const std::string m_str = std::to_string(m);
+      c += "  int linear_spatial_" + m_str + " = linear_spatial_base + " +
+           std::to_string(m * kernel_params.wave_size) + ";\n";
+      c += "  int DST_Y_" + m_str + " = linear_spatial_" + m_str +
+           " / args.dst_tensor.Width();\n";
+      c += "  int DST_X_" + m_str + " = linear_spatial_" + m_str +
+           " % args.dst_tensor.Width();\n";
+    }
+    c += "  int DST_S = ucl::GetGlobalId<1>();\n";
+    c += "  int w_batch_id = 0;\n";
   } else {
-    c += "  int w_batch_id = DST_Y;\n";
+    c += GenerateDstCoords(
+        kernel_params.work_group_launch_order, kernel_params.linear_spatial,
+        src_def.HasAxis(Axis::kDepth), src_def.HasAxis(Axis::kBatch));
+    if (src_def.HasAxis(Axis::kBatch)) {
+      c += "  args.src_tensor.SetBatchRef(B);\n";
+      c += "  args.dst_tensor.SetBatchRef(B);\n";
+    }
+    if (conv_params.runtime_check.packed_groups.has_value()) {
+      c += "  int w_batch_id = " +
+           GetWorkGroupBaseDstY(kernel_params.work_group_launch_order) + ";\n";
+      c += "  DST_Y = 0;\n";
+      c += "  int w_group_size = args.params.Read(args.packed_params_offset + "
+           "w_batch_id);\n";
+      c += "  int w_group_offset = args.params.Read(args.packed_params_offset "
+           "+ w_batch_id + " +
+           std::to_string(conv_params.runtime_check.packed_groups->num_groups) +
+           ");\n";
+      c += "  int wg_first_w = " +
+           GetWorkGroupBaseDstX(kernel_params.work_group_launch_order) + ";\n";
+      c += "  if (wg_first_w >= w_group_size) return;\n";
+      c += "  DST_X = w_group_offset + DST_X;\n";
+    } else {
+      c += "  int w_batch_id = DST_Y;\n";
+    }
   }
   const bool weights_conversion =
       conv_params.weights_desc.layout != WeightsLayout::kUnknown;
@@ -661,7 +813,8 @@ std::string GenerateConvolution(
   }
   const DataType src_cache_type = src_def.GetDataType();
   const DataType dst_cache_type = acc_type;
-  const int src_cache_size = kernel_params.wave_size * 4 * src_x4_slices;
+  const int total_spatial_threads = kernel_params.wave_size * spatial_steps;
+  const int src_cache_size = total_spatial_threads * 4 * src_x4_slices;
   const int dst_cache_size = kernel_params.wave_size *
                              kernel_params.wave_matrix_n *
                              kernel_params.GetX4SlicesCount();
@@ -702,7 +855,7 @@ std::string GenerateConvolution(
   }
   c += "  // sp - spatial dimensions, ch - channels dimension\n";
   c += "  // indexing relative to wave\n";
-  for (int sp = 0; sp < kernel_params.wave_size; sp += wm_m) {
+  for (int sp = 0; sp < total_spatial_threads; sp += wm_m) {
     const std::string sp_start = std::to_string(sp);
     const std::string sp_end = std::to_string(sp + wm_m);
     const std::string dst_name_sp = "dst_sp" + sp_start + "_" + sp_end;
@@ -752,39 +905,59 @@ std::string GenerateConvolution(
   c += "  int t2 = spatial_id * " + wave_matrix_k_slices + " + t0;\n";
   c += "  int tid2 = t1 * SPATIAL_THREADS * " + wave_matrix_k_slices +
        " + t2;\n";
-  if (!conv_params.y_kernel_is_1) {
-    c += "  for (int ky = 0; ky < args.kernel_size_y; ++ky) {\n";
-    c += "  int temp_y = DST_Y * args.stride_y + args.padding_y;\n";
-    c += "  int src_y = ky * args.dilation_y + temp_y;\n";
-    if (!src_def.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
-      c += "  bool in_y = src_y >= 0 && src_y < args.src_tensor.Height();\n";
-      if (!src_def.CanReadOutOfBorder(Axis::kHeight, gpu_info)) {
-        c += "  src_y = clamp(src_y, 0, args.src_tensor.Height() - 1);\n";
+  if (spatial_steps > 1) {
+    for (int m = 0; m < spatial_steps; ++m) {
+      const std::string m_str = std::to_string(m);
+      c += "  int src_y_" + m_str + " = min(DST_Y_" + m_str +
+           ", args.src_tensor.Height() - 1);\n";
+      c += "  int src_x_" + m_str + " = min(DST_X_" + m_str +
+           ", args.src_tensor.Width() - 1);\n";
+      if (conv_params.softmax_input_activation) {
+        c += "  " + ToUclDataType(src_def.GetDataType(), 2) + " exp_val_" +
+             m_str + " = args.src_exp.Read(src_x_" + m_str + ", src_y_" +
+             m_str + ", 0).xy;\n";
+      }
+      if (src_def.IsLinear()) {
+        c += "  int src_address_" + m_str +
+             " = args.src_tensor.GetAddress(src_x_" + m_str + ", src_y_" +
+             m_str + ", slice_id);\n";
       }
     }
   } else {
-    c += "  int src_y = min(DST_Y, args.src_tensor.Height() - 1);\n";
-  }
-  if (!conv_params.x_kernel_is_1) {
-    c += "  for (int kx = 0; kx < args.kernel_size_x; ++kx) {\n";
-    c += "  int temp_x = DST_X * args.stride_x + args.padding_x;\n";
-    c += "  int src_x = kx * args.dilation_x + temp_x;\n";
-    if (!src_def.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
-      c += "  bool in_x = src_x >= 0 && src_x < args.src_tensor.Width();\n";
-      if (!src_def.CanReadOutOfBorder(Axis::kWidth, gpu_info)) {
-        c += "  src_x = clamp(src_x, 0, args.src_tensor.Width() - 1);\n";
+    if (!conv_params.y_kernel_is_1) {
+      c += "  for (int ky = 0; ky < args.kernel_size_y; ++ky) {\n";
+      c += "  int temp_y = DST_Y * args.stride_y + args.padding_y;\n";
+      c += "  int src_y = ky * args.dilation_y + temp_y;\n";
+      if (!src_def.SupportsZeroClamp(Axis::kHeight, gpu_info)) {
+        c += "  bool in_y = src_y >= 0 && src_y < args.src_tensor.Height();\n";
+        if (!src_def.CanReadOutOfBorder(Axis::kHeight, gpu_info)) {
+          c += "  src_y = clamp(src_y, 0, args.src_tensor.Height() - 1);\n";
+        }
       }
+    } else {
+      c += "  int src_y = min(DST_Y, args.src_tensor.Height() - 1);\n";
     }
-  } else {
-    c += "  int src_x = min(DST_X, args.src_tensor.Width() - 1);\n";
-  }
-  if (conv_params.softmax_input_activation) {
-    c += "  " + ToUclDataType(src_def.GetDataType(), 2) +
-         " exp_val = args.src_exp.Read(src_x, src_y, 0).xy;\n";
-  }
-  if (src_def.IsLinear()) {
-    c += "  int src_address = args.src_tensor.GetAddress(src_x, src_y, "
-         "slice_id);\n";
+    if (!conv_params.x_kernel_is_1) {
+      c += "  for (int kx = 0; kx < args.kernel_size_x; ++kx) {\n";
+      c += "  int temp_x = DST_X * args.stride_x + args.padding_x;\n";
+      c += "  int src_x = kx * args.dilation_x + temp_x;\n";
+      if (!src_def.SupportsZeroClamp(Axis::kWidth, gpu_info)) {
+        c += "  bool in_x = src_x >= 0 && src_x < args.src_tensor.Width();\n";
+        if (!src_def.CanReadOutOfBorder(Axis::kWidth, gpu_info)) {
+          c += "  src_x = clamp(src_x, 0, args.src_tensor.Width() - 1);\n";
+        }
+      }
+    } else {
+      c += "  int src_x = min(DST_X, args.src_tensor.Width() - 1);\n";
+    }
+    if (conv_params.softmax_input_activation) {
+      c += "  " + ToUclDataType(src_def.GetDataType(), 2) +
+           " exp_val = args.src_exp.Read(src_x, src_y, 0).xy;\n";
+    }
+    if (src_def.IsLinear()) {
+      c += "  int src_address = args.src_tensor.GetAddress(src_x, src_y, "
+           "slice_id);\n";
+    }
   }
   std::string src_slices_count = "args.src_tensor.Slices()";
   if (conv_params.runtime_check.src_end_ch_index.has_value()) {
@@ -822,8 +995,9 @@ std::string GenerateConvolution(
                                        "weights_wgs_offset");
   }
   const std::string check = GenerateCheck(definition, gpu_info, conv_params);
-  // Each Y-wave loads k_loads_per_wave tensor slices sequentially.
-  if (kernel_params.k_loads_per_wave == 1) {
+  // Each Y-wave loads k_loads_per_wave tensor slices sequentially for each
+  // spatial step.
+  if (kernel_params.k_loads_per_wave == 1 && spatial_steps == 1) {
     // One load per wave: keep the original code unchanged.
     std::string src_read_func =
         src_def.IsLinear() ? "args.src_tensor.Read(src_address)"
@@ -853,45 +1027,62 @@ std::string GenerateConvolution(
     // Each load is stored in the matrix cache as if a separate Y-wave had
     // loaded it, so the loads together fill the same K tile as one load per
     // wave.
-    for (int load_i = 0; load_i < kernel_params.k_loads_per_wave; ++load_i) {
-      const int slice_off = load_i * kernel_params.GetX4SlicesCount();
-      std::string src_read_func =
-          src_def.IsLinear()
-              ? ("args.src_tensor.Read(src_address + " +
-                 std::to_string(slice_off) +
-                 " * args.src_tensor.SliceStride())")
-              : ("args.src_tensor.Read(src_x, src_y, s + slice_id + " +
-                 std::to_string(slice_off) + ")");
-      if (!check.empty()) {
-        src_read_func += " * ucl::Convert<" +
-                         ToUclDataType(src_def.GetDataType(), 1) + ">(" +
-                         check + ")";
-      }
-      const std::string vname = "src_val_" + std::to_string(load_i);
-      c += "    Type " + vname + " = " + src_read_func + ";\n";
-      if (conv_params.softmax_input_activation) {
-        c +=
-            "    " + vname + " = exp(" + vname + " - exp_val.y) * exp_val.x;\n";
-      }
-      const std::string virtual_slice =
-          "(slice_id + " + std::to_string(slice_off) + ")";
-      const std::string t = "((" + virtual_slice + " / " +
-                            wave_matrix_k_slices + ") * SPATIAL_THREADS * " +
-                            wave_matrix_k_slices + " + spatial_id * " +
-                            wave_matrix_k_slices + " + " + virtual_slice +
-                            " % " + wave_matrix_k_slices + ")";
-      if (supports_x4_reinterpret) {
-        c += "    " + std::string(src_cache_x4_name) + "[" + t +
-             "] = " + vname + ";\n";
-      } else {
-        c += "    " + std::string(src_cache_name) + "[(" + t +
-             ") * 4 + 0] = " + vname + ".x;\n";
-        c += "    " + std::string(src_cache_name) + "[(" + t +
-             ") * 4 + 1] = " + vname + ".y;\n";
-        c += "    " + std::string(src_cache_name) + "[(" + t +
-             ") * 4 + 2] = " + vname + ".z;\n";
-        c += "    " + std::string(src_cache_name) + "[(" + t +
-             ") * 4 + 3] = " + vname + ".w;\n";
+    const std::string total_spatial_str = std::to_string(total_spatial_threads);
+    for (int m = 0; m < spatial_steps; ++m) {
+      const std::string m_suffix =
+          spatial_steps > 1 ? "_" + std::to_string(m) : "";
+      const std::string addr_var = "src_address" + m_suffix;
+      const std::string sx_var = "src_x" + m_suffix;
+      const std::string sy_var = "src_y" + m_suffix;
+      const std::string exp_var = "exp_val" + m_suffix;
+      const std::string sp_expr =
+          m == 0 ? "spatial_id"
+                 : "(spatial_id + " + std::to_string(m * kernel_params.wave_size) +
+                       ")";
+      for (int load_i = 0; load_i < kernel_params.k_loads_per_wave; ++load_i) {
+        const int slice_off = load_i * kernel_params.GetX4SlicesCount();
+        std::string src_read_func =
+            src_def.IsLinear()
+                ? (slice_off == 0
+                       ? ("args.src_tensor.Read(" + addr_var + ")")
+                       : ("args.src_tensor.Read(" + addr_var + " + " +
+                          std::to_string(slice_off) +
+                          " * args.src_tensor.SliceStride())"))
+                : ("args.src_tensor.Read(" + sx_var + ", " + sy_var +
+                   ", s + slice_id + " + std::to_string(slice_off) + ")");
+        if (!check.empty()) {
+          src_read_func += " * ucl::Convert<" +
+                           ToUclDataType(src_def.GetDataType(), 1) + ">(" +
+                           check + ")";
+        }
+        const std::string vname =
+            "src_val" + m_suffix + "_" + std::to_string(load_i);
+        c += "    Type " + vname + " = " + src_read_func + ";\n";
+        if (conv_params.softmax_input_activation) {
+          c += "    " + vname + " = exp(" + vname + " - " + exp_var + ".y) * " +
+               exp_var + ".x;\n";
+        }
+        const std::string virtual_slice =
+            "(slice_id + " + std::to_string(slice_off) + ")";
+        const std::string t = "((" + virtual_slice + " / " +
+                              wave_matrix_k_slices + ") * " +
+                              total_spatial_str + " * " + wave_matrix_k_slices +
+                              " + " + sp_expr + " * " + wave_matrix_k_slices +
+                              " + " + virtual_slice + " % " +
+                              wave_matrix_k_slices + ")";
+        if (supports_x4_reinterpret) {
+          c += "    " + std::string(src_cache_x4_name) + "[" + t +
+               "] = " + vname + ";\n";
+        } else {
+          c += "    " + std::string(src_cache_name) + "[(" + t +
+               ") * 4 + 0] = " + vname + ".x;\n";
+          c += "    " + std::string(src_cache_name) + "[(" + t +
+               ") * 4 + 1] = " + vname + ".y;\n";
+          c += "    " + std::string(src_cache_name) + "[(" + t +
+               ") * 4 + 2] = " + vname + ".z;\n";
+          c += "    " + std::string(src_cache_name) + "[(" + t +
+               ") * 4 + 3] = " + vname + ".w;\n";
+        }
       }
     }
   }
@@ -900,8 +1091,16 @@ std::string GenerateConvolution(
          std::to_string(src_xK_slices * dst_xN_slices) + ";\n";
   }
   if (src_def.IsLinear()) {
-    c += "    src_address += args.src_tensor.SliceStride() * " +
-         std::to_string(src_x4_slices) + ";\n";
+    if (spatial_steps > 1) {
+      for (int m = 0; m < spatial_steps; ++m) {
+        c += "    src_address_" + std::to_string(m) +
+             " += args.src_tensor.SliceStride() * " +
+             std::to_string(src_x4_slices) + ";\n";
+      }
+    } else {
+      c += "    src_address += args.src_tensor.SliceStride() * " +
+           std::to_string(src_x4_slices) + ";\n";
+    }
   }
   c += "    ucl::SyncThreads<WorkGroup, Local>();\n";
   if (weights_conversion) {
@@ -914,11 +1113,11 @@ std::string GenerateConvolution(
       conv_params.Is8Bit() ? DataType::kInt8 : src_def.GetDataType();
   c += "    ucl::wave_matrix<left, " + ToUclDataType(left_matrix_type, 1) +
        ", WM_M, WM_K> mat_src;\n";
-  const int spatial_matrix_count = kernel_params.wave_size / wm_m;
+  const int spatial_matrix_count = total_spatial_threads / wm_m;
   for (int src_s = 0; src_s < src_xK_slices; ++src_s) {
     const std::string src_s_range = std::to_string(src_s * wm_k) + "_" +
                                     std::to_string(src_s * wm_k + wm_k);
-    for (int sp = 0; sp < kernel_params.wave_size; sp += wm_m) {
+    for (int sp = 0; sp < total_spatial_threads; sp += wm_m) {
       const std::string sp_range =
           std::to_string(sp) + "_" + std::to_string(sp + wm_m);
       const int src_tile_offset = src_s * spatial_matrix_count + (sp / wm_m);
@@ -1048,9 +1247,48 @@ std::pair<int, int> GetIntelWaveTuning(const BHWC& dst_shape, int dst_slices,
   return best;
 }
 
+int GetMaxWorkGroupSharedMemoryBytes(const GpuInfo& gpu_info) {
+  if (gpu_info.IsApiWebGpu()) {
+    return gpu_info.webgpu_info.max_compute_workgroup_storage_size;
+  }
+  if (gpu_info.IsApiMetal()) {
+    return 32768;
+  }
+  return 16384;
+}
+
+int GetConvWaveMatrixSharedMemoryBytes(
+    const ConvWaveMatrix::ConvParams& params,
+    const ConvWaveMatrix::KernelParams& kernel_params) {
+  const DataType src_cache_type =
+      params.Is8Bit() ? DataType::kInt32
+                      : DeduceDataTypeFromPrecision(params.precision);
+  const DataType dst_cache_type = GetAccumulatorType(params, params.precision);
+  const int src_cache_bytes = kernel_params.wave_size *
+                              kernel_params.spatial_steps * 4 *
+                              kernel_params.GetSrcX4SlicesCount() *
+                              SizeOf(src_cache_type);
+  const int dst_cache_bytes = kernel_params.wave_size *
+                              kernel_params.wave_matrix_n *
+                              kernel_params.GetX4SlicesCount() *
+                              SizeOf(dst_cache_type);
+  int total_bytes = (src_cache_type == dst_cache_type)
+                        ? std::max(src_cache_bytes, dst_cache_bytes)
+                        : (src_cache_bytes + dst_cache_bytes);
+  if (params.weights_desc.layout != WeightsLayout::kUnknown) {
+    const int weights_cache_bytes =
+        kernel_params.GetX4SlicesCount() *
+        kernel_params.GetSrcX4SlicesCount() *
+        kernel_params.dst_slices_per_thread * 16 * SizeOf(src_cache_type);
+    total_bytes += weights_cache_bytes;
+  }
+  return total_bytes;
+}
+
 ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     const GpuInfo& gpu_info, const OHWI& weights_shape, const BHWC& dst_shape,
-    const ConvWaveMatrix::ConvParams& params) {
+    const ConvWaveMatrix::ConvParams& params,
+    bool allow_multi_spatial = false) {
   ConvWaveMatrix::KernelParams kernel_params;
   if (gpu_info.IsApple()) {
     kernel_params.wave_size = 32;
@@ -1127,6 +1365,12 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     if (params.Is8Bit()) {
       kernel_params.load_right_transposed = true;
       kernel_params.dst_slices_per_thread = 4;
+    } else if (src_slices % (src_slices_per_wg * 2) == 0 &&
+               (!params.runtime_check.src_end_ch_index.has_value() ||
+                params.runtime_check.GetSlicesAlignment() %
+                        (src_slices_per_wg * 2) ==
+                    0)) {
+      kernel_params.k_loads_per_wave = 2;
     }
   }
   if (gpu_info.IsIntel()) {
@@ -1178,8 +1422,50 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
       kernel_params.dst_slices_per_thread = 4;
     }
   }
+  if (params.weights_desc.layout != WeightsLayout::kUnknown &&
+      kernel_params.wave_matrix_m > 0 && kernel_params.wave_matrix_n > 0) {
+    // On-the-fly dequantization increases live register state inside the K
+    // loop. Cap live wave_matrix accumulator tiles per wave at 8 so register
+    // files (e.g. 128 GRFs with wm_m=8 -> 4 spatial tiles/wave) avoid spilling,
+    // while keeping dst_slices_per_thread aligned to wave_matrix_n / 4.
+    const int spatial_tiles_per_wave =
+        std::max(1, kernel_params.wave_size / kernel_params.wave_matrix_m);
+    const int wm_n_slices = std::max(1, kernel_params.wave_matrix_n / 4);
+    const int max_n_tiles = std::max(1, 8 / spatial_tiles_per_wave);
+    const int max_dpt = max_n_tiles * wm_n_slices;
+    if (kernel_params.dst_slices_per_thread > max_dpt) {
+      kernel_params.dst_slices_per_thread = max_dpt;
+    }
+  }
 
-  if (params.different_weights_for_height) {
+  if (allow_multi_spatial && params.x_kernel_is_1 && params.y_kernel_is_1 &&
+      !params.different_weights_for_height &&
+      !params.runtime_check.packed_groups.has_value() && !params.Is8Bit() &&
+      kernel_params.wave_matrix_m == 16 && kernel_params.wave_matrix_n == 16 &&
+      kernel_params.wave_matrix_k == 16) {
+    const int total_spatial = dst_shape.w * dst_shape.b * dst_shape.h;
+    const int cu_count = gpu_info.GetComputeUnitsCount();
+    const int wg_s = DivideRoundUp(
+        dst_slices, kernel_params.dst_slices_per_thread * src_slices_per_wg);
+    const int wg_spatial_4 =
+        DivideRoundUp(total_spatial, kernel_params.wave_size * 4);
+    const int wg_spatial_2 =
+        DivideRoundUp(total_spatial, kernel_params.wave_size * 2);
+    if (total_spatial >= kernel_params.wave_size * 4 &&
+        wg_spatial_4 * wg_s >= cu_count * 2) {
+      kernel_params.spatial_steps = 4;
+    } else if (total_spatial >= kernel_params.wave_size * 2 &&
+               wg_spatial_2 * wg_s >= cu_count) {
+      kernel_params.spatial_steps = 2;
+    }
+  }
+
+  if (kernel_params.spatial_steps > 1) {
+    kernel_params.work_group_size =
+        int3(kernel_params.wave_size, src_slices_per_wg, 1);
+    kernel_params.work_group_launch_order = int3(0, 1, 2);
+    kernel_params.linear_spatial = true;
+  } else if (params.different_weights_for_height) {
     kernel_params.work_group_size =
         int3(kernel_params.wave_size, 1, src_slices_per_wg);
     kernel_params.work_group_launch_order = int3(0, 1, 2);
@@ -1206,6 +1492,21 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
       kernel_params.linear_spatial = false;
     }
   }
+  // Ensure shared memory stays within the device's workgroup storage limit.
+  const int max_shared_mem = GetMaxWorkGroupSharedMemoryBytes(gpu_info);
+  while (kernel_params.spatial_steps > 1 &&
+         GetConvWaveMatrixSharedMemoryBytes(params, kernel_params) >
+             max_shared_mem) {
+    kernel_params.spatial_steps /= 2;
+  }
+  if (kernel_params.k_loads_per_wave > 1 &&
+      kernel_params.GetX4SlicesCount() >= kernel_params.wave_matrix_k / 4 &&
+      kernel_params.GetX4SlicesCount() % (kernel_params.wave_matrix_k / 4) ==
+          0 &&
+      GetConvWaveMatrixSharedMemoryBytes(params, kernel_params) >
+          max_shared_mem) {
+    kernel_params.k_loads_per_wave = 1;
+  }
   // ConvWaveMatrix has assumption about mapping of subgroups to work-group that
   // in general not enforced in APIs and can lead to incorrect results.
   // Assumption is that subgroups linearly mapped to linearized work-group.
@@ -1220,14 +1521,9 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     kernel_params.linearized_wg = true;
   }
   if (params.runtime_check.src_end_ch_index.has_value()) {
-    ABSL_CHECK(params.runtime_check.GetSlicesAlignment() % src_slices_per_wg ==
+    ABSL_CHECK(params.runtime_check.GetSlicesAlignment() %
+                   kernel_params.GetSrcX4SlicesCount() ==
                0);
-  }
-  if (params.weights_desc.layout != WeightsLayout::kUnknown) {
-    const int src_x4_slices = kernel_params.GetSrcX4SlicesCount();
-    const int dst_x4_slices = kernel_params.dst_slices_per_thread;
-    const int i4o4_blocks = src_x4_slices * dst_x4_slices;
-    ABSL_CHECK(i4o4_blocks <= kernel_params.wave_size);
   }
   return kernel_params;
 }
@@ -1435,7 +1731,16 @@ int3 ConvWaveMatrix::GetGridSize() const {
       DivideRoundUp(dst_[0]->Slices(), kernel_params_.dst_slices_per_thread);
   int grid_x, grid_y, grid_z;
   if (kernel_params_.linear_spatial) {
-    grid_x = task_size_x * task_size_y * task_size_z;
+    const int total_spatial = task_size_x * task_size_y * task_size_z;
+    if (kernel_params_.spatial_steps > 1) {
+      grid_x = DivideRoundUp(
+                   total_spatial,
+                   kernel_params_.work_group_size.x *
+                       kernel_params_.spatial_steps) *
+               kernel_params_.work_group_size.x;
+    } else {
+      grid_x = total_spatial;
+    }
     grid_y = task_size_s;
     grid_z = 1;
   } else {
@@ -1484,8 +1789,11 @@ ConvWaveMatrix CreateConvWaveMatrix(const OperationDef& definition,
   params.has_bias = !attr.bias.data.empty();
   params.precision = precision;
   params.weights_data_type = DeduceDataTypeFromPrecision(precision);
-  auto kernel_params =
-      InitParamsForTaskSize(gpu_info, weights_shape, dst_shape, params);
+  const bool allow_multi_spatial =
+      !definition.src_tensors[0].HasAxis(Axis::kBatch) &&
+      !definition.src_tensors[0].HasAxis(Axis::kDepth);
+  auto kernel_params = InitParamsForTaskSize(
+      gpu_info, weights_shape, dst_shape, params, allow_multi_spatial);
   ConvWaveMatrix desc(definition, gpu_info, params, kernel_params);
   desc.AddConvParams(attr);
   const int dst_slices_xN =
@@ -1521,8 +1829,11 @@ ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
   params.softmax_input_activation = src_exp != nullptr;
   params.runtime_check = runtime_check;
   params.has_bias = bias != nullptr;
-  auto kernel_params =
-      InitParamsForTaskSize(gpu_info, weights_shape, dst_shape, params);
+  const bool allow_multi_spatial =
+      !definition.src_tensors[0].HasAxis(Axis::kBatch) &&
+      !definition.src_tensors[0].HasAxis(Axis::kDepth);
+  auto kernel_params = InitParamsForTaskSize(
+      gpu_info, weights_shape, dst_shape, params, allow_multi_spatial);
   ConvWaveMatrix desc(definition, gpu_info, params, kernel_params);
   desc.AddConvParams(attr);
   const int dst_slices_xN =
@@ -1574,8 +1885,11 @@ ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
   params.softmax_input_activation = src_exp != nullptr;
   params.runtime_check = runtime_check;
   params.has_bias = bias != nullptr;
-  auto kernel_params =
-      InitParamsForTaskSize(gpu_info, weights.shape, dst_shape, params);
+  const bool allow_multi_spatial =
+      !definition.src_tensors[0].HasAxis(Axis::kBatch) &&
+      !definition.src_tensors[0].HasAxis(Axis::kDepth);
+  auto kernel_params = InitParamsForTaskSize(
+      gpu_info, weights.shape, dst_shape, params, allow_multi_spatial);
   ConvWaveMatrix desc(definition, gpu_info, params, kernel_params);
   const int dst_slices_xN =
       DivideRoundUp(weights.shape.o, kernel_params.wave_matrix_n);
@@ -1656,7 +1970,7 @@ ConvWaveMatrix CreateConvWaveMatrixInt8ExternalWeights(
 bool SupportsConvWaveMatrix(const GpuInfo& gpu_info,
                             CalculationsPrecision precision,
                             const ExternalWeights& weights) {
-  if (!gpu_info.IsApiMetal() || !gpu_info.IsApple()) {
+  if (!SupportsConvWaveMatrix(gpu_info, precision, weights.shape)) {
     return false;
   }
   const int dst_slices = DivideRoundUp(weights.shape.o, 4);
@@ -1669,7 +1983,20 @@ bool SupportsConvWaveMatrix(const GpuInfo& gpu_info,
       weights.desc.output_group_size != dst_slices || !supported_type) {
     return false;
   }
-  return SupportsConvWaveMatrix(gpu_info, precision, weights.shape);
+  ConvWaveMatrix::ConvParams params;
+  params.weights_desc = weights.desc;
+  params.precision = precision;
+  params.weights_data_type = DeduceDataTypeFromPrecision(precision);
+  const auto kernel_params = InitParamsForTaskSize(
+      gpu_info, weights.shape, BHWC(1, 1, 1, weights.shape.o), params);
+  if (kernel_params.load_right_transposed) {
+    return false;
+  }
+  if (GetConvWaveMatrixSharedMemoryBytes(params, kernel_params) >
+      GetMaxWorkGroupSharedMemoryBytes(gpu_info)) {
+    return false;
+  }
+  return true;
 }
 
 // Checks if general 2D or batched convolution (with pre-rearranged weights) is

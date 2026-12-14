@@ -1168,6 +1168,7 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
   const uint64_t dst_weights_size =
       weights.shape.DimensionsProduct() *
       SizeInBitsOf(src.tensor_desc.GetDataType()) / 8;
+  ExternalWeights external_weights = ToExternalWeights(weights);
   double flops_per_byte = 32;
   // const double flops_per_byte = device_compute_gflops/device_bandwidth_gbs;
   if (gpu_info_.IsApple()) {
@@ -1183,6 +1184,13 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
     // Intel LNL:
     // const double device_bandwidth_gbs = 40;  // in some cases
     // const double device_compute_gflops = 10000;  // in MLDrift convolution
+    flops_per_byte = 250;
+  } else if (SupportsConvWaveMatrix(gpu_info_, conv_precision,
+                                    external_weights)) {
+    // GPUs supporting on-the-fly dequantizing WaveMatMul (Tensor Cores /
+    // cooperative matrix) have a high compute-to-bandwidth ratio (~100-150
+    // FLOP/byte) and low on-the-fly dequant overhead, making separate weight
+    // materialization expensive even at large sequence lengths (e.g. 1024).
     flops_per_byte = 250;
   }
   // const double conv_gflops = flops * 1e-9;
@@ -1204,7 +1212,6 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
   // conversion(on Apple GPUs in MLDrift implementation).
   const bool recommended_single_conv = !ringed_weights && conversion_cost > 20;
 
-  ExternalWeights external_weights = ToExternalWeights(weights);
   const bool use_single_conv_wave_matrix_apple =
       recommended_single_conv &&
       SupportsConvWaveMatrixApple(gpu_info_, src.tensor_desc, dst.tensor_desc,
@@ -1231,6 +1238,10 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
         src_exp ? &src_exp->tensor_desc : nullptr;
     const TensorDescriptor* bias_td = biases ? &biases->tensor_desc : nullptr;
 
+    const bool has_large_wm_m = absl::c_any_of(
+        gpu_info_.wave_mat_mul_ops, [](const WaveMatMulOpDescriptor& op) {
+          return op.m_size >= 16 && op.n_size >= 16 && op.k_size >= 16;
+        });
     if (use_single_conv_wave_matrix_apple) {
       auto conv_wave_matrix_apple = CreateConvWaveMatrixAppleExternalWeights(
           gpu_info_, op_def.src_tensors[0], op_def.dst_tensors[0],
@@ -1242,7 +1253,8 @@ GpuModelBuilder::FullyConnectedSrcFloatExternalWeightsWithConversion(
       conv_need_scale_zp = true;
     } else if (recommended_single_conv &&
                SupportsConvWaveMatrix(gpu_info_, conv_precision,
-                                      external_weights)) {
+                                      external_weights) &&
+               (has_large_wm_m || dst_weights_size >= 8 * 1024 * 1024)) {
       auto conv_wave_matrix = CreateConvWaveMatrixExternalWeights(
           op_def, conv_precision, dst_shape, external_weights, gpu_info_,
           bias_td, src_exp_td, different_weights_for_height, runtime_check);
@@ -1637,6 +1649,48 @@ GpuModelBuilder::FullyConnectedInt8ExternalWeights(
         runtime_check.ring_size.value()) {
       external_weights.shape.i = runtime_check.ring_size.value();
     }
+    const int split_k = GetRecommendedFullyConnectedSplitK(
+        gpu_info_, external_weights, dst_shape, src.tensor_desc, src_exp_td,
+        runtime_check);
+    if (split_k > 1) {
+      const BHWC partial_shape(1, 1, split_k, dst_shape.c);
+      GpuModelBuilder::TensorHandle partial =
+          AddTensor(partial_shape, DataType::kFloat32);
+      const CalculationsPrecision pass1_precision =
+          conv_precision == CalculationsPrecision::kF16
+              ? CalculationsPrecision::kF32F16
+              : conv_precision;
+
+      auto fc_op = CreateFullyConnectedExternalWeights(
+          gpu_info_, pass1_precision, src.tensor_desc, partial.tensor_desc,
+          external_weights, /*bias=*/nullptr, &dst_shape, src_exp_td,
+          runtime_check, /*wg_size=*/nullptr, split_k);
+      ABSL_QCHECK_OK(fc_op);
+
+      gpu_node.gpu_operation =
+          std::make_unique<ml_drift::FullyConnected>(std::move(*fc_op));
+      gpu_node.inputs = {src.id, weights.weights.id, weights.scale->id};
+      if (weights.zero_point) {
+        gpu_node.inputs.push_back(weights.zero_point->id);
+      }
+      gpu_node.outputs = {partial.id};
+      gpu_node.gpu_operation->flops_ =
+          GetConvolutionFlops(dst_shape, weights.shape) / weights.shape.h;
+
+      gpu_model_.nodes.push_back({});
+      auto& reduce_node = gpu_model_.nodes.back();
+      reduce_node.name = "fc1x1_split_k_reduce";
+      reduce_node.gpu_operation = CreateFullyConnectedSplitKReduce(
+          gpu_info_, partial.tensor_desc, dst.tensor_desc, bias_desc, split_k);
+      reduce_node.inputs = {partial.id};
+      if (biases) {
+        reduce_node.inputs.push_back(biases->id);
+      }
+      reduce_node.outputs = {dst.id};
+      reduce_node.gpu_operation->flops_ =
+          static_cast<uint64_t>(dst_shape.c) * (split_k - 1);
+      return dst;
+    }
     auto fc_op = CreateFullyConnectedExternalWeights(
         gpu_info_, conv_precision, src.tensor_desc, dst.tensor_desc,
         external_weights, bias_desc, &dst_shape, src_exp_td, runtime_check);
@@ -1734,6 +1788,47 @@ GpuModelBuilder::FullyConnectedInt4ExternalWeights(const TensorHandle& src,
     gpu_node.name = "fc1x1_int4_weights";
 
     ExternalWeights external_weights = ToExternalWeights(weights);
+    const int split_k = GetRecommendedFullyConnectedSplitK(
+        gpu_info_, external_weights, dst_shape, src.tensor_desc);
+    if (split_k > 1) {
+      const BHWC partial_shape(1, 1, split_k, dst_shape.c);
+      GpuModelBuilder::TensorHandle partial =
+          AddTensor(partial_shape, DataType::kFloat32);
+      const CalculationsPrecision pass1_precision =
+          conv_precision == CalculationsPrecision::kF16
+              ? CalculationsPrecision::kF32F16
+              : conv_precision;
+
+      auto fc_op = CreateFullyConnectedExternalWeights(
+          gpu_info_, pass1_precision, src.tensor_desc, partial.tensor_desc,
+          external_weights, /*bias=*/nullptr, &dst_shape, /*src_exp=*/nullptr,
+          /*runtime_check=*/{}, /*wg_size=*/nullptr, split_k);
+      ABSL_QCHECK_OK(fc_op);
+
+      gpu_node.gpu_operation =
+          std::make_unique<ml_drift::FullyConnected>(std::move(*fc_op));
+      gpu_node.inputs = {src.id, weights.weights.id, weights.scale->id};
+      if (weights.zero_point) {
+        gpu_node.inputs.push_back(weights.zero_point->id);
+      }
+      gpu_node.outputs = {partial.id};
+      gpu_node.gpu_operation->flops_ =
+          GetConvolutionFlops(dst_shape, weights.shape) / weights.shape.h;
+
+      gpu_model_.nodes.push_back({});
+      auto& reduce_node = gpu_model_.nodes.back();
+      reduce_node.name = "fc1x1_split_k_reduce";
+      reduce_node.gpu_operation = CreateFullyConnectedSplitKReduce(
+          gpu_info_, partial.tensor_desc, dst.tensor_desc, bias_desc, split_k);
+      reduce_node.inputs = {partial.id};
+      if (biases) {
+        reduce_node.inputs.push_back(biases->id);
+      }
+      reduce_node.outputs = {dst.id};
+      reduce_node.gpu_operation->flops_ =
+          static_cast<uint64_t>(dst_shape.c) * (split_k - 1);
+      return dst;
+    }
     auto fc_op = CreateFullyConnectedExternalWeights(
         gpu_info_, conv_precision, src.tensor_desc, dst.tensor_desc,
         external_weights, bias_desc, &dst_shape);
@@ -1805,8 +1900,50 @@ GpuModelBuilder::FullyConnectedInt2ExternalWeights(const TensorHandle& src,
     gpu_node.name = "fc1x1_int2_weights";
 
     ExternalWeights external_weights = ToExternalWeights(weights);
+    const auto conv_precision = GetConvPrecision(src.tensor_desc.GetDataType());
+    const int split_k = GetRecommendedFullyConnectedSplitK(
+        gpu_info_, external_weights, dst_shape, src.tensor_desc);
+    if (split_k > 1) {
+      const BHWC partial_shape(1, 1, split_k, dst_shape.c);
+      GpuModelBuilder::TensorHandle partial =
+          AddTensor(partial_shape, DataType::kFloat32);
+      const CalculationsPrecision pass1_precision =
+          conv_precision == CalculationsPrecision::kF16
+              ? CalculationsPrecision::kF32F16
+              : conv_precision;
+
+      auto fc_op = CreateFullyConnectedExternalWeights(
+          gpu_info_, pass1_precision, src.tensor_desc, partial.tensor_desc,
+          external_weights, /*bias=*/nullptr, &dst_shape, /*src_exp=*/nullptr,
+          /*runtime_check=*/{}, /*wg_size=*/nullptr, split_k);
+      ABSL_QCHECK_OK(fc_op);
+
+      gpu_node.gpu_operation =
+          std::make_unique<ml_drift::FullyConnected>(std::move(*fc_op));
+      gpu_node.inputs = {src.id, weights.weights.id, weights.scale->id};
+      if (weights.zero_point) {
+        gpu_node.inputs.push_back(weights.zero_point->id);
+      }
+      gpu_node.outputs = {partial.id};
+      gpu_node.gpu_operation->flops_ =
+          GetConvolutionFlops(dst_shape, weights.shape) / weights.shape.h;
+
+      gpu_model_.nodes.push_back({});
+      auto& reduce_node = gpu_model_.nodes.back();
+      reduce_node.name = "fc1x1_split_k_reduce";
+      reduce_node.gpu_operation = CreateFullyConnectedSplitKReduce(
+          gpu_info_, partial.tensor_desc, dst.tensor_desc, bias_desc, split_k);
+      reduce_node.inputs = {partial.id};
+      if (biases) {
+        reduce_node.inputs.push_back(biases->id);
+      }
+      reduce_node.outputs = {dst.id};
+      reduce_node.gpu_operation->flops_ =
+          static_cast<uint64_t>(dst_shape.c) * (split_k - 1);
+      return dst;
+    }
     auto fc_op = CreateFullyConnectedExternalWeights(
-        gpu_info_, GetConvPrecision(src.tensor_desc.GetDataType()),
+        gpu_info_, conv_precision,
         src.tensor_desc, dst.tensor_desc, external_weights, bias_desc,
         &dst_shape);
     ABSL_QCHECK_OK(fc_op);

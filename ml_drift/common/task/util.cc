@@ -624,6 +624,30 @@ absl::Status PerformSubGroupReduceAddSelector(
   }
 }
 
+absl::Status PerformSubGroupReduceMaxSelector(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (!template_args.empty() || args.size() != 1) {
+    return absl::NotFoundError("SubGroupReduceMax must have 1 argument");
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    *result = "sub_group_reduce_max(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiMetal()) {
+    *result = "simd_max(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsGlsl()) {
+    *result = "subgroupMax(" + args[0] + ")";
+    return absl::OkStatus();
+  } else if (gpu_info.IsApiWebGpu()) {
+    *result = "subgroupMax(" + args[0] + ")";
+    return absl::OkStatus();
+  } else {
+    return absl::UnimplementedError(
+        "No support of SubGroupReduceMax in this API.");
+  }
+}
+
 absl::Status PerformSubGroupShuffleDownSelector(
     const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
     const std::vector<std::string>& args, std::string* result) {
@@ -782,39 +806,41 @@ absl::Status PerformU32x2ToU4x16AsVec4x4(
   $4 = ucl::Convert<$04>(ucl::Init<ushort4>($1.y, $1.y >> 4u, $1.y >> 8u, $1.y >> 12u) & ucl::Init<ushort4>(15u));
   $5 = ucl::Convert<$04>(ucl::Init<ushort4>($1.y >> 16u, $1.y >> 20u, $1.y >> 24u, $1.y >> 28u) & ucl::Init<ushort4>(15u));
 )";
-  } else if (/* DISABLES CODE */ (false) && type == DataType::kFloat16) {
-    // experimental
+  } else if (type == DataType::kFloat16 && gpu_info.SupportsFP16() &&
+             (gpu_info.IsApiWebGpu() || gpu_info.IsApiOpenCl() ||
+              gpu_info.IsApiMetal())) {
     *result = R"(
   {
     //w13w12w11w10w03w02w01w00
     //w13w03w11w01w12w02w10w00
-
-    uint t = ($1.x ^ ($1.x >> 12u)) & 0x0000F0F0u;
-    $1.x ^= t ^ (t << 12u);
+    uint2 packed = $1;
+    uint t = (packed.x ^ (packed.x >> 12u)) & 0x0000F0F0u;
+    packed.x ^= t ^ (t << 12u);
 
     uint base = 0x64006400u;
     uint mask = 0x000F000Fu;
+    half2 k1024 = ucl::Init<half2>(1024.0f);
 
-    uint w01w00 = base | ($1.x & mask);
-    uint w11w10 = base | (($1.x >> 4u)  & mask);
-    uint w03w02 = base | (($1.x >> 8u)  & mask);
-    uint w13w12 = base | (($1.x >> 12u) & mask);
-    $2.xy = ucl::Reinterpret<uint, half2>(w01w00) - ucl::Init<half2>(1024.0h);
-    $2.zw = ucl::Reinterpret<uint, half2>(w03w02) - ucl::Init<half2>(1024.0h);
-    $3.xy = ucl::Reinterpret<uint, half2>(w11w10) - ucl::Init<half2>(1024.0h);
-    $3.zw = ucl::Reinterpret<uint, half2>(w13w12) - ucl::Init<half2>(1024.0h);
+    uint w01w00 = base | (packed.x & mask);
+    uint w11w10 = base | ((packed.x >> 4u) & mask);
+    uint w03w02 = base | ((packed.x >> 8u) & mask);
+    uint w13w12 = base | ((packed.x >> 12u) & mask);
+    $2.xy = ucl::Reinterpret<uint, half2>(w01w00) - k1024;
+    $2.zw = ucl::Reinterpret<uint, half2>(w03w02) - k1024;
+    $3.xy = ucl::Reinterpret<uint, half2>(w11w10) - k1024;
+    $3.zw = ucl::Reinterpret<uint, half2>(w13w12) - k1024;
 
-    t = ($1.y ^ ($1.y >> 12u)) & 0x0000F0F0u;
-    $1.y ^= t ^ (t << 12u);
+    t = (packed.y ^ (packed.y >> 12u)) & 0x0000F0F0u;
+    packed.y ^= t ^ (t << 12u);
 
-    w01w00 = base | ($1.y & mask);
-    w11w10 = base | (($1.y >> 4u)  & mask);
-    w03w02 = base | (($1.y >> 8u)  & mask);
-    w13w12 = base | (($1.y >> 12u) & mask);
-    $4.xy = ucl::Reinterpret<uint, half2>(w01w00) - ucl::Init<half2>(1024.0h);
-    $4.zw = ucl::Reinterpret<uint, half2>(w03w02) - ucl::Init<half2>(1024.0h);
-    $5.xy = ucl::Reinterpret<uint, half2>(w11w10) - ucl::Init<half2>(1024.0h);
-    $5.zw = ucl::Reinterpret<uint, half2>(w13w12) - ucl::Init<half2>(1024.0h);
+    w01w00 = base | (packed.y & mask);
+    w11w10 = base | ((packed.y >> 4u) & mask);
+    w03w02 = base | ((packed.y >> 8u) & mask);
+    w13w12 = base | ((packed.y >> 12u) & mask);
+    $4.xy = ucl::Reinterpret<uint, half2>(w01w00) - k1024;
+    $4.zw = ucl::Reinterpret<uint, half2>(w03w02) - k1024;
+    $5.xy = ucl::Reinterpret<uint, half2>(w11w10) - k1024;
+    $5.zw = ucl::Reinterpret<uint, half2>(w13w12) - k1024;
   }
 )";
   } else {
@@ -1702,6 +1728,9 @@ absl::Status PerformSystemFunction(
                                             result);
   } else if (function_name == "SubGroupReduceAdd") {
     return PerformSubGroupReduceAddSelector(gpu_info, template_args, args,
+                                            result);
+  } else if (function_name == "SubGroupReduceMax") {
+    return PerformSubGroupReduceMaxSelector(gpu_info, template_args, args,
                                             result);
   } else if (function_name == "SubGroupShuffleDown") {
     return PerformSubGroupShuffleDownSelector(gpu_info, template_args, args,

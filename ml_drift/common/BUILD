@@ -469,6 +469,7 @@ cc_library(
         ":model",
         ":shape",
         ":util",
+        "//ml_drift/common/kernels:fully_connected",
         "//ml_drift/common/task:gpu_operation",
         "//ml_drift/common/task:gpu_tensor",
         "//ml_drift/common/task:tensor_desc",
@@ -476,6 +477,7 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -492,8 +494,11 @@ cc_test(
         ":operations",
         ":shape",
         ":tensor",
+        "//ml_drift/common/kernels:fully_connected",
         "//ml_drift/common/kernels:reduce",
         "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:weights_conversion",
+        "//ml_drift/common/task:weights_layout",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

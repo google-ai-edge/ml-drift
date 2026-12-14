@@ -96,6 +96,12 @@ absl::Status FullyConnectedInt4BigTest(TestExecutionEnvironment& env,
 absl::Status FullyConnectedInt4BlockwiseTest(TestExecutionEnvironment& env,
                                              CalculationsPrecision precision,
                                              TensorStorageType storage);
+absl::Status FullyConnectedInt4BlockwiseDeferredScalingOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+absl::Status FullyConnectedInt4BlockwiseDeferredScalingCancellationTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
 absl::Status FullyConnectedInt4WidthIs4BigTest(TestExecutionEnvironment& env,
                                                CalculationsPrecision precision,
                                                TensorStorageType storage);
@@ -109,6 +115,9 @@ absl::Status FullyConnectedRuntimeChWi4Test(TestExecutionEnvironment& env,
                                             CalculationsPrecision precision,
                                             TensorStorageType storage);
 absl::Status FullyConnectedInt4ExternalGroupedQuantizationBigTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+absl::Status FullyConnectedInt4BlockwiseZeroPointTest(
     TestExecutionEnvironment& env, CalculationsPrecision precision,
     TensorStorageType storage);
 absl::Status FullyConnectedSi8Wi4BigTest(TestExecutionEnvironment& env,
@@ -143,6 +152,34 @@ absl::Status FullyConnectedSi8Wi2BigTest(TestExecutionEnvironment& env,
 absl::Status FullyConnectedPackedGroupsTest(TestExecutionEnvironment& env,
                                             CalculationsPrecision precision,
                                             TensorStorageType storage);
+
+absl::Status FullyConnectedInt4SplitKTest(TestExecutionEnvironment& env,
+                                          CalculationsPrecision precision,
+                                          TensorStorageType storage);
+absl::Status FullyConnectedInt4SplitKCancellingPartialsOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+
+absl::Status FullyConnectedInt8SplitKTest(TestExecutionEnvironment& env,
+                                          CalculationsPrecision precision,
+                                          TensorStorageType storage);
+absl::Status FullyConnectedSplitKIntraSliceOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+
+absl::Status FullyConnectedInt4HorizontalFusionTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+absl::Status FullyConnectedInt4HorizontalFusionDeferredScalingOverflowTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+absl::Status FullyConnectedInt4HorizontalFusionDeferredScalingCancellationTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
+
+absl::Status FullyConnectedInt8HorizontalFusionTest(
+    TestExecutionEnvironment& env, CalculationsPrecision precision,
+    TensorStorageType storage);
 
 }  // namespace ml_drift
 

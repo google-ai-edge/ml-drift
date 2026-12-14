@@ -586,6 +586,7 @@ cc_binary(
         "//ml_drift/webgpu:environment",
         "//ml_drift/webgpu:inference_context",
         "//ml_drift/webgpu:spatial_tensor",
+        "//ml_drift/webgpu:webgpu_api_util",
         "//ml_drift/webgpu:webgpu_headers",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",

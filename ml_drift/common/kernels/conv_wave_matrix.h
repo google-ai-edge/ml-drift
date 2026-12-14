@@ -50,6 +50,9 @@ class ConvWaveMatrix : public GPUOperation {
     // How many K-slices each Y-wave loads per K-step. Normally 1 (each wave
     // loads one slice).
     int k_loads_per_wave = 1;
+    // How many wave_size-wide spatial tiles each workgroup processes along the
+    // linear spatial dimension. Normally 1 (M_wg = wave_size).
+    int spatial_steps = 1;
 
     int GetX4SlicesCount() const {
       if (linear_spatial) {

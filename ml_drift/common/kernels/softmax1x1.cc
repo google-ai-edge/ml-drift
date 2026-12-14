@@ -29,6 +29,39 @@
 
 namespace ml_drift {
 namespace {
+
+int GetFixedSubgroupSizeForReduce(const GpuInfo& gpu_info) {
+  auto is_pow2 = [](int v) { return v > 1 && (v & (v - 1)) == 0; };
+  if (gpu_info.IsApiWebGpu()) {
+    if (!gpu_info.webgpu_info.supports_subgroups) {
+      return 0;
+    }
+    if (gpu_info.webgpu_info.min_subgroup_size ==
+            gpu_info.webgpu_info.max_subgroup_size &&
+        is_pow2(static_cast<int>(gpu_info.webgpu_info.min_subgroup_size))) {
+      return static_cast<int>(gpu_info.webgpu_info.min_subgroup_size);
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiMetal()) {
+    if (gpu_info.metal_info.IsMslVersionEqualOrHigher(2) &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        is_pow2(gpu_info.supported_wave_sizes[0])) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    if (gpu_info.SupportsExtension("cl_khr_subgroups") &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        is_pow2(gpu_info.supported_wave_sizes[0])) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  return 0;
+}
+
 std::string GetReduceCode(int group_reduction_size) {
   std::vector<int> stages;
   if (group_reduction_size == 1024) {
@@ -148,7 +181,23 @@ std::string Softmax1x1::GetSoftmaxKernelCode(const OperationDef& op_def,
   AddSrcTensor("src_tensor", op_def.src_tensors[0]);
   AddDstTensor("dst_tensor", op_def.dst_tensors[0]);
 
+  const int subgroup_size = GetFixedSubgroupSizeForReduce(gpu_info);
+  const bool needs_subgroup_id =
+      subgroup_size > 1 && (work_group_size_.x / subgroup_size) > 1;
+  const bool use_subgroup_reduce =
+      subgroup_size > 1 && work_group_size_.x >= subgroup_size &&
+      work_group_size_.x % subgroup_size == 0 &&
+      (!needs_subgroup_id || !gpu_info.IsApiWebGpu() ||
+       gpu_info.webgpu_info.supports_subgroup_id);
+
   std::string c;
+  if (use_subgroup_reduce) {
+    if (gpu_info.IsApiWebGpu()) {
+      c += "enable subgroups;\n";
+    } else if (gpu_info.IsApiOpenCl()) {
+      c += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+    }
+  }
   c += "MAIN_FUNCTION($0) {\n";
   if (op_def.dst_tensors[0].HasAxis(Axis::kBatch)) {
     c += "  int linear_id = ucl::GetGroupId<1>();\n";
@@ -223,15 +272,57 @@ std::string Softmax1x1::GetSoftmaxKernelCode(const OperationDef& op_def,
   c += "    float4 exp_res = EXP_FUNC(src - ucl::Init<float4>(maximum));\n";
   c += "    sum += dot(mask_dot, exp_res);\n";
   c += "  }\n";
-  c += "  float2 value;\n";
-  c += "  value.x = sum;\n";
-  c += "  value.y = maximum;\n";
-  c += "  __local float2 loc_mem[GROUP_REDUCTION_SIZE];\n";
-  c += GetReduceCode(work_group_size_.x);
-  c += "  float inv_sum = 1.0f / value.x;\n";
-  c += "  maximum = value.y;\n";
+  if (use_subgroup_reduce) {
+    const int num_warps = work_group_size_.x / subgroup_size;
+    c += "  float warp_max = ucl::SubGroupReduceMax(maximum);\n";
+    c += "  float warp_sum = ucl::SubGroupReduceAdd(sum * EXP_FUNC(maximum - "
+         "warp_max));\n";
+    if (num_warps == 1) {
+      c += "  float inv_sum = 1.0f / warp_sum;\n";
+      c += "  maximum = warp_max;\n";
+      if (reduce_only_) {
+        c += "  if (tid != 0) return;\n";
+      }
+    } else {
+      c += "  __local float2 loc_mem[" + std::to_string(num_warps) + "];\n";
+      c += "  if (ucl::GetSubGroupLocalId() == 0) {\n";
+      c += "    float2 warp_val;\n";
+      c += "    warp_val.x = warp_sum;\n";
+      c += "    warp_val.y = warp_max;\n";
+      c += "    loc_mem[ucl::GetSubGroupId()] = warp_val;\n";
+      c += "  }\n";
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      if (reduce_only_) {
+        c += "  if (tid != 0) return;\n";
+      }
+      c += "  float final_max = loc_mem[0].y;\n";
+      for (int i = 1; i < num_warps; ++i) {
+        c += "  final_max = max(final_max, loc_mem[" + std::to_string(i) +
+             "].y);\n";
+      }
+      c += "  float final_sum = loc_mem[0].x * EXP_FUNC(loc_mem[0].y - "
+           "final_max);\n";
+      for (int i = 1; i < num_warps; ++i) {
+        c += "  final_sum += loc_mem[" + std::to_string(i) +
+             "].x * EXP_FUNC(loc_mem[" + std::to_string(i) +
+             "].y - final_max);\n";
+      }
+      c += "  float inv_sum = 1.0f / final_sum;\n";
+      c += "  maximum = final_max;\n";
+    }
+  } else {
+    c += "  float2 value;\n";
+    c += "  value.x = sum;\n";
+    c += "  value.y = maximum;\n";
+    c += "  __local float2 loc_mem[GROUP_REDUCTION_SIZE];\n";
+    c += GetReduceCode(work_group_size_.x);
+    c += "  float inv_sum = 1.0f / value.x;\n";
+    c += "  maximum = value.y;\n";
+    if (reduce_only_) {
+      c += "  if (tid != 0) return;\n";
+    }
+  }
   if (reduce_only_) {
-    c += "  if (tid != 0) return;\n";
     c += "  float4 result;\n";
     c += "  result.x = inv_sum;\n";
     c += "  result.y = maximum;\n";

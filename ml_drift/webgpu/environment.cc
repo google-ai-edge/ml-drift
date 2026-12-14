@@ -136,6 +136,21 @@ bool DeviceHasSubgroups(const wgpu::Device& device) {
 #endif  // __EMSCRIPTEN__
 }
 
+bool InstanceHasSubgroupId(const wgpu::Device& device) {
+#ifdef __EMSCRIPTEN__
+  const int res = EM_ASM_INT({
+    return typeof navigator !== 'undefined' && navigator.gpu &&
+           navigator.gpu.wgslLanguageFeatures &&
+           navigator.gpu.wgslLanguageFeatures.has('subgroup_id');
+  });
+  return static_cast<bool>(res);
+#else
+  wgpu::Instance inst = Instance::Get(device);
+  return inst &&
+         inst.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId);
+#endif  // __EMSCRIPTEN__
+}
+
 #ifdef __EMSCRIPTEN__
 // clang-format off
 EM_JS(int, JsGetDeviceMinSubgroupSize, (void* deviceId), {
@@ -335,6 +350,9 @@ absl::Status Environment::Initialize(const wgpu::Device& device,
 #endif  // !__EMSCRIPTEN__
     }
   }
+  gpu_info_.webgpu_info.supports_subgroup_id =
+      gpu_info_.webgpu_info.supports_subgroups &&
+      InstanceHasSubgroupId(device_);
 #ifdef __EMSCRIPTEN__
   struct {
     int subgroupMinSize;
@@ -485,6 +503,9 @@ absl::Status Environment::Initialize(const InitParams& params) {
 
   gpu_info_.webgpu_info.supports_subgroups =
       device_.HasFeature(wgpu::FeatureName::Subgroups);
+  gpu_info_.webgpu_info.supports_subgroup_id =
+      gpu_info_.webgpu_info.supports_subgroups &&
+      InstanceHasSubgroupId(device_);
   gpu_info_.webgpu_info.supports_fp16 =
       device_.HasFeature(wgpu::FeatureName::ShaderF16);
   gpu_info_.webgpu_info.supports_timestamp_query =

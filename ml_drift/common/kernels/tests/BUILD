@@ -1115,6 +1115,7 @@ cc_library(
         "//ml_drift/common:tensor",
         "//ml_drift/common:types",
         "//ml_drift/common:util",
+        "//ml_drift/common/kernels:elementwise",
         "//ml_drift/common/kernels:fully_connected",
         "//ml_drift/common/task:gpu_operation",
         "//ml_drift/common/task:quant_params_conversion",

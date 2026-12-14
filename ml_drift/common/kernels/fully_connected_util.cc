@@ -79,17 +79,19 @@ void AddRuntimeParam(const ConvRuntimeCheckDesc& runtime_check,
 
 std::string ReadScaleZeroPointBlock(const std::string& o_slice,
                                     const OHWI& scale_zp_shape,
-                                    bool has_zero_point,
-                                    DataType weights_type) {
+                                    bool has_zero_point, DataType weights_type,
+                                    const std::string& arg_suffix) {
   std::string c;
   const int range_shift = GetRangeShift(weights_type);
   std::string coords = o_slice + ", 0, src_group_id";
   if (scale_zp_shape.h != 1) {
     coords = o_slice + ", w_batch_id, src_group_id";
   }
-  c += "    w_scale = args.weights_scale.Read(" + coords + ");\n";
+  c += "    w_scale = args.weights_scale" + arg_suffix + ".Read(" + coords +
+       ");\n";
   if (has_zero_point) {
-    c += "    Type w_zp = args.weights_zero_point.Read(" + coords + ");\n";
+    c += "    Type w_zp = args.weights_zero_point" + arg_suffix + ".Read(" +
+         coords + ");\n";
     c += "    w_bias = -w_scale * (ucl::Init<Type>(" +
          std::to_string(range_shift) + ") + w_zp);\n";
   } else {
@@ -99,19 +101,46 @@ std::string ReadScaleZeroPointBlock(const std::string& o_slice,
   return c;
 }
 
+std::string ReadScaleOffsetBlock(const std::string& o_slice,
+                                 const OHWI& scale_zp_shape,
+                                 bool has_zero_point, DataType weights_type,
+                                 const std::string& arg_suffix) {
+  std::string c;
+  const int range_shift = GetRangeShift(weights_type);
+  std::string coords = o_slice + ", 0, src_group_id";
+  if (scale_zp_shape.h != 1) {
+    coords = o_slice + ", w_batch_id, src_group_id";
+  }
+  c += "    w_scale = args.weights_scale" + arg_suffix + ".Read(" + coords +
+       ");\n";
+  if (has_zero_point) {
+    c += "    Type w_zp = args.weights_zero_point" + arg_suffix + ".Read(" +
+         coords + ");\n";
+    c += "    AccType w_offset = ucl::Init<AccType>(" +
+         std::to_string(range_shift) +
+         ".0f) + ucl::Convert<AccType>(w_zp);\n";
+  } else {
+    c += "    AccType w_offset = ucl::Init<AccType>(" +
+         std::to_string(range_shift) + ".0f);\n";
+  }
+  return c;
+}
+
 std::string ReadScaleZeroPointLinear(const std::string& o_slice,
                                      const OHWI& scale_zp_shape,
-                                     bool has_zero_point,
-                                     DataType weights_type) {
+                                     bool has_zero_point, DataType weights_type,
+                                     const std::string& arg_suffix) {
   std::string c;
   const int range_shift = GetRangeShift(weights_type);
   std::string coords = o_slice;
   if (scale_zp_shape.h != 1) {
     coords += ", w_batch_id, 0";
   }
-  c += "  w_scale = args.weights_scale.Read(" + coords + ");\n";
+  c += "  w_scale = args.weights_scale" + arg_suffix + ".Read(" + coords +
+       ");\n";
   if (has_zero_point) {
-    c += "  Type w_zp = args.weights_zero_point.Read(" + coords + ");\n";
+    c += "  Type w_zp = args.weights_zero_point" + arg_suffix + ".Read(" +
+         coords + ");\n";
     c += "  w_bias = -w_scale * (ucl::Init<Type>(" +
          std::to_string(range_shift) + ") + w_zp);\n";
   } else {
@@ -179,7 +208,7 @@ std::string WeightsScaleAddBias(const std::string& w_scale,
 std::string AccumulateFloat(const std::string& r_name,
                             const std::string& src_name,
                             CalculationsPrecision precision, bool isI4O4,
-                            bool use_fma) {
+                            bool use_fma, bool widen_operands) {
   std::string c;
   if (precision != CalculationsPrecision::kF32F16) {
     if (isI4O4) {
@@ -200,6 +229,32 @@ std::string AccumulateFloat(const std::string& r_name,
       c += "    $0.z += dot($1, w2);\n";
       c += "    $0.w += dot($1, w3);\n";
     }
+  } else if (widen_operands) {
+    c += "    {\n";
+    c += "      AccType vc = ucl::Convert<AccType>($1);\n";
+    c += "      AccType wc0 = ucl::Convert<AccType>(w0);\n";
+    c += "      AccType wc1 = ucl::Convert<AccType>(w1);\n";
+    c += "      AccType wc2 = ucl::Convert<AccType>(w2);\n";
+    c += "      AccType wc3 = ucl::Convert<AccType>(w3);\n";
+    if (isI4O4) {
+      if (use_fma) {
+        c += "      $0 = fma(ucl::Init<AccType>(vc.x), wc0, $0);\n";
+        c += "      $0 = fma(ucl::Init<AccType>(vc.y), wc1, $0);\n";
+        c += "      $0 = fma(ucl::Init<AccType>(vc.z), wc2, $0);\n";
+        c += "      $0 = fma(ucl::Init<AccType>(vc.w), wc3, $0);\n";
+      } else {
+        c += "      $0 += vc.x * wc0;\n";
+        c += "      $0 += vc.y * wc1;\n";
+        c += "      $0 += vc.z * wc2;\n";
+        c += "      $0 += vc.w * wc3;\n";
+      }
+    } else {
+      c += "      $0.x += dot(vc, wc0);\n";
+      c += "      $0.y += dot(vc, wc1);\n";
+      c += "      $0.z += dot(vc, wc2);\n";
+      c += "      $0.w += dot(vc, wc3);\n";
+    }
+    c += "    }\n";
   } else {
     if (isI4O4) {
       c += "    $0 += ucl::Convert<AccType>($1.x * w0 + $1.y * w1 + $1.z * w2 "
@@ -212,6 +267,63 @@ std::string AccumulateFloat(const std::string& r_name,
     }
   }
   return absl::Substitute(c, r_name, src_name);
+}
+
+std::string AccumulateCenteredFloat(const std::string& r_name,
+                                    const std::string& src_name,
+                                    const std::string& offset_name,
+                                    CalculationsPrecision precision,
+                                    bool isI4O4, bool has_zero_point,
+                                    bool use_fma) {
+  std::string c = "    {\n";
+  const bool widen = precision == CalculationsPrecision::kF32F16;
+  std::string vc_name = src_name;
+  if (widen) {
+    c += "      AccType vc = ucl::Convert<AccType>(" + src_name + ");\n";
+    vc_name = "vc";
+  }
+  const std::string w_expr[4] = {
+      widen ? "ucl::Convert<AccType>(w0)" : "w0",
+      widen ? "ucl::Convert<AccType>(w1)" : "w1",
+      widen ? "ucl::Convert<AccType>(w2)" : "w2",
+      widen ? "ucl::Convert<AccType>(w3)" : "w3",
+  };
+  if (isI4O4 || !has_zero_point) {
+    for (int i = 0; i < 4; ++i) {
+      c += "      AccType wc" + std::to_string(i) + " = " + w_expr[i] + " - " +
+           offset_name + ";\n";
+    }
+  } else {
+    const char comps[4] = {'x', 'y', 'z', 'w'};
+    for (int i = 0; i < 4; ++i) {
+      c += "      AccType wc" + std::to_string(i) + " = " + w_expr[i] +
+           " - ucl::Init<AccType>(" + offset_name + "." + comps[i] + ");\n";
+    }
+  }
+  if (isI4O4) {
+    if (use_fma) {
+      c += "      " + r_name + " = fma(ucl::Init<AccType>(" + vc_name +
+           ".x), wc0, " + r_name + ");\n";
+      c += "      " + r_name + " = fma(ucl::Init<AccType>(" + vc_name +
+           ".y), wc1, " + r_name + ");\n";
+      c += "      " + r_name + " = fma(ucl::Init<AccType>(" + vc_name +
+           ".z), wc2, " + r_name + ");\n";
+      c += "      " + r_name + " = fma(ucl::Init<AccType>(" + vc_name +
+           ".w), wc3, " + r_name + ");\n";
+    } else {
+      c += "      " + r_name + " += " + vc_name + ".x * wc0;\n";
+      c += "      " + r_name + " += " + vc_name + ".y * wc1;\n";
+      c += "      " + r_name + " += " + vc_name + ".z * wc2;\n";
+      c += "      " + r_name + " += " + vc_name + ".w * wc3;\n";
+    }
+  } else {
+    c += "      " + r_name + ".x += dot(" + vc_name + ", wc0);\n";
+    c += "      " + r_name + ".y += dot(" + vc_name + ", wc1);\n";
+    c += "      " + r_name + ".z += dot(" + vc_name + ", wc2);\n";
+    c += "      " + r_name + ".w += dot(" + vc_name + ", wc3);\n";
+  }
+  c += "    }\n";
+  return c;
 }
 
 std::string AccumulateUint(const std::string& r_name,
@@ -321,13 +433,138 @@ int GetLocalBatchSize(const GpuInfo& gpu_info, CalculationsPrecision precision,
                                                                           : 4;
   const int wg_storage_size_per_flt4 =
       work_group_size.x * work_group_size.y * data_type_size * 4;
-  if (gpu_info.IsApiWebGpu()) {
-    if (wg_storage_size_per_flt4 * local_batch_size >
-        gpu_info.webgpu_info.max_compute_workgroup_storage_size) {
-      local_batch_size = 1;
-    }
+  const int max_wg_storage =
+      gpu_info.IsApiWebGpu()
+          ? gpu_info.webgpu_info.max_compute_workgroup_storage_size
+          : 16384;
+  while (local_batch_size > 1 &&
+         (wg_storage_size_per_flt4 * local_batch_size > max_wg_storage ||
+          block_spatial % local_batch_size != 0)) {
+    --local_batch_size;
   }
   return local_batch_size;
+}
+
+int GetFixedSubgroupSizeForShuffleDown(const GpuInfo& gpu_info) {
+  if (gpu_info.IsApiWebGpu()) {
+    if (!gpu_info.webgpu_info.supports_subgroups ||
+        !gpu_info.webgpu_info.supports_subgroup_id) {
+      return 0;
+    }
+    if (gpu_info.webgpu_info.min_subgroup_size ==
+            gpu_info.webgpu_info.max_subgroup_size &&
+        gpu_info.webgpu_info.min_subgroup_size > 1) {
+      return static_cast<int>(gpu_info.webgpu_info.min_subgroup_size);
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiMetal()) {
+    if (gpu_info.metal_info.IsMslVersionEqualOrHigher(2) &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        gpu_info.supported_wave_sizes[0] > 1) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  if (gpu_info.IsApiOpenCl()) {
+    if (gpu_info.SupportsExtension("cl_khr_subgroups") &&
+        gpu_info.SupportsExtension("cl_khr_subgroup_shuffle_relative") &&
+        gpu_info.supported_wave_sizes.size() == 1 &&
+        gpu_info.supported_wave_sizes[0] > 1) {
+      return gpu_info.supported_wave_sizes[0];
+    }
+    return 0;
+  }
+  return 0;
+}
+
+std::string GetSubgroupReductionCode(const GpuInfo& gpu_info,
+                                     CalculationsPrecision precision,
+                                     int block_spatial,
+                                     const int3& work_group_size,
+                                     int wave_size) {
+  std::string c;
+  // linear_tid = tid.y * WG_SIZE_X + tid.x, so lanes with the same tid.x inside
+  // a subgroup of size wave_size are separated by multiples of WG_SIZE_X.
+  const bool shuffle_vec4 =
+      gpu_info.IsApiMetal() || gpu_info.IsApiWebGpu() || gpu_info.IsGlsl() ||
+      (gpu_info.IsApiOpenCl() &&
+       gpu_info.SupportsExtension("cl_khr_subgroup_extended_types"));
+  for (int delta = wave_size / 2; delta >= work_group_size.x; delta /= 2) {
+    const std::string delta_str = std::to_string(delta) + "u";
+    for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
+      const std::string r_name = "r_sp" + std::to_string(sp_id);
+      if (shuffle_vec4) {
+        c += "  " + r_name + " += ucl::SubGroupShuffleDown(" + r_name + ", " +
+             delta_str + ");\n";
+      } else {
+        c += "  " + r_name + ".x += ucl::SubGroupShuffleDown(" + r_name +
+             ".x, " + delta_str + ");\n";
+        c += "  " + r_name + ".y += ucl::SubGroupShuffleDown(" + r_name +
+             ".y, " + delta_str + ");\n";
+        c += "  " + r_name + ".z += ucl::SubGroupShuffleDown(" + r_name +
+             ".z, " + delta_str + ");\n";
+        c += "  " + r_name + ".w += ucl::SubGroupShuffleDown(" + r_name +
+             ".w, " + delta_str + ");\n";
+      }
+    }
+  }
+  const int y_per_wave = wave_size / work_group_size.x;
+  const int num_waves = work_group_size.y / y_per_wave;
+  if (num_waves <= 1) {
+    return c;
+  }
+  const int3 reduced_wg_size(work_group_size.x, num_waves, 1);
+  const int local_batch_size =
+      GetLocalBatchSize(gpu_info, precision, block_spatial, reduced_wg_size);
+  c += "  __local AccType temp";
+  if (local_batch_size != 1) {
+    c += "[" + std::to_string(local_batch_size) + "]";
+  }
+  c += "[" + std::to_string(work_group_size.x * num_waves) + "];\n";
+  c += "  int wave_id = tid.y / " + std::to_string(y_per_wave) + ";\n";
+  const std::string is_wave_leader =
+      "(tid.y % " + std::to_string(y_per_wave) + ") == 0";
+  const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
+  for (int group = 0; group < upload_groups; ++group) {
+    const int first = group * local_batch_size;
+    const int last =
+        std::min(block_spatial - 1, first + local_batch_size - 1);
+    if (num_waves <= 16) {
+      // Single-barrier linear combine across waves with contiguous tid.x
+      // layout to avoid shared-memory bank conflicts.
+      c += "  if (" + is_wave_leader + ") {\n";
+      for (int sp_id = first; sp_id <= last; ++sp_id) {
+        const std::string local_mem =
+            local_batch_size == 1
+                ? "temp"
+                : "temp[" + std::to_string(sp_id - first) + "]";
+        c += "    " + local_mem + "[wave_id * WG_SIZE_X + tid.x] = r_sp" +
+             std::to_string(sp_id) + ";\n";
+      }
+      c += "  }\n";
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      c += "  if (tid.y == 0) {\n";
+      for (int w = 1; w < num_waves; ++w) {
+        for (int sp_id = first; sp_id <= last; ++sp_id) {
+          const std::string local_mem =
+              local_batch_size == 1
+                  ? "temp"
+                  : "temp[" + std::to_string(sp_id - first) + "]";
+          c += "    r_sp" + std::to_string(sp_id) + " += " + local_mem + "[" +
+               std::to_string(w) + " * WG_SIZE_X + tid.x];\n";
+        }
+      }
+      c += "  }\n";
+    } else {
+      c += GetReductionCode(first, last, local_batch_size, "tid.x", "wave_id",
+                            std::to_string(num_waves), "temp", is_wave_leader);
+    }
+    if (group != upload_groups - 1) {
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    }
+  }
+  return c;
 }
 
 std::string GetReductionCode(int first, int last, int local_batch_size,
@@ -353,7 +590,11 @@ std::string GetReductionCode(int first, int last, int local_batch_size,
   }
   c += "  for (int stride = R_SIZE / 2; stride > 0; stride /= 2) {\n";
   c += "    ucl::SyncThreads<WorkGroup, Local>();\n";
-  c += "    if (R_ID < stride) {\n";
+  if (!load_check.empty()) {
+    c += "    if ((" + load_check + ") && R_ID < stride) {\n";
+  } else {
+    c += "    if (R_ID < stride) {\n";
+  }
   for (int sp_id = first; sp_id <= last; ++sp_id) {
     const std::string local_mem =
         local_batch_size == 1
@@ -375,7 +616,8 @@ std::string GetReductionCode(int first, int last, int local_batch_size,
 std::string GenerateDstWrite(const BHWC& block_size,
                              const ConvRuntimeCheckDesc& runtime_check,
                              bool has_bias, bool batched_weights,
-                             int runtime_batch_ids, bool spatial_groups) {
+                             int runtime_batch_ids, bool spatial_groups,
+                             bool widen_bias_add) {
   std::string c;
   if (has_bias) {
     c += "  Type bias_value = args.biases.Read(dst_s);\n";
@@ -409,11 +651,17 @@ std::string GenerateDstWrite(const BHWC& block_size,
           "  if (" + std::to_string(-sp_id) + " < args.dst_tensor.Width()) {\n";
     }
     const std::string r_name = "r_sp" + std::to_string(sp_id);
-    c += "  args.dst_tensor::type res_value = "
-         "ucl::Convert<args.dst_tensor::type>(" +
-         r_name + ");\n";
-    if (has_bias) {
-      c += "  res_value += bias_value;\n";
+    if (has_bias && widen_bias_add) {
+      c += "  args.dst_tensor::type res_value = "
+           "ucl::Convert<args.dst_tensor::type>(" +
+           r_name + " + ucl::Convert<AccType>(bias_value));\n";
+    } else {
+      c += "  args.dst_tensor::type res_value = "
+           "ucl::Convert<args.dst_tensor::type>(" +
+           r_name + ");\n";
+      if (has_bias) {
+        c += "  res_value += bias_value;\n";
+      }
     }
     c += "  args.dst_tensor.Write(res_value, " + x_coord + ", " + y_coord +
          ", dst_s, " + b_coord + ");\n";

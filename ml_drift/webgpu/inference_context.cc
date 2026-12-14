@@ -422,13 +422,24 @@ absl::Status InferenceContext::Execute(const Environment& environment) {
 }
 
 absl::Status InferenceContext::AddToQueue(const Environment& environment) {
-  // At least Adreno 730 and some Intel GPUs fail sometimes with 512(or more)
-  // nodes per encoder.  Haven't observed perf drop with 64 nodes per encoder.
+  const GpuInfo& gpu_info = environment.GetInfo();
+  // Integrated/mobile GPUs benefit from chunked immediate submission (64 nodes)
+  // to overlap CPU command encoding with GPU execution and avoid DVFS drops
+  // (and Adreno 730 / some Intel GPUs can hang with >=512 nodes per encoder).
+  // Discrete non-Intel GPUs have low CPU encode cost and higher per-submit
+  // overhead, so encode all nodes into a single command buffer and submit once.
+  const bool use_chunked_submit =
+      gpu_info.webgpu_info.is_integrated_gpu || gpu_info.IsIntel();
+  const int num_nodes_per_encoder =
+      use_chunked_submit
+          ? 64
+          : std::max<int>(1, static_cast<int>(nodes_.size()));
   ABSL_ASSIGN_OR_RETURN(
       auto command_buffers,
-      CreateCommandBuffers(environment, /*num_nodes_per_encoder=*/64));
+      CreateCommandBuffers(environment, num_nodes_per_encoder,
+                           /*command_buffer_infos=*/nullptr,
+                           /*submit_command_buffers=*/use_chunked_submit));
   for (auto& cb : command_buffers) {
-    // Submit every buffer separately to avoid hangs, see CreateCommandBuffers.
     environment.queue().Submit(1, &cb);
   }
   return absl::OkStatus();
@@ -724,6 +735,10 @@ absl::Status InferenceContext::ProfilingEncodePerOpCommandBuffer(
 
 absl::Status InferenceContext::UpdateMutableObjectsBindings(
     const Environment& environment) {
+  if (updated_mutable_objects_.empty()) {
+    return absl::OkStatus();
+  }
+  absl::flat_hash_set<int> updated_nodes;
   for (const auto& id : updated_mutable_objects_) {
     auto& obj = mutable_objects_[id];
     SpatialTensor* tensor = memory_manager_.GetSpatialTensor(GetKey(id));
@@ -738,10 +753,11 @@ absl::Status InferenceContext::UpdateMutableObjectsBindings(
         ABSL_RETURN_IF_ERROR(
             node.webgpu_operation.SetDstTensor(dst_index, tensor));
       }
+      updated_nodes.insert(indexes.node_index);
     }
   }
   updated_mutable_objects_.clear();
-  for (auto node_index : mutable_node_indexes_) {
+  for (auto node_index : updated_nodes) {
     auto& node = nodes_[node_index];
     // optional nodes can be 'invalid' and disabled by user. User must guarantee
     // validness of usage in this scenario(bind all necessary objects before
@@ -754,11 +770,13 @@ absl::Status InferenceContext::UpdateMutableObjectsBindings(
         break;
       }
     }
-    for (auto id : node.outputs) {
-      SpatialTensor* tensor = memory_manager_.GetSpatialTensor(GetKey(id));
-      if (!tensor || !tensor->IsValidMemory()) {
-        is_node_valid = false;
-        break;
+    if (is_node_valid) {
+      for (auto id : node.outputs) {
+        SpatialTensor* tensor = memory_manager_.GetSpatialTensor(GetKey(id));
+        if (!tensor || !tensor->IsValidMemory()) {
+          is_node_valid = false;
+          break;
+        }
       }
     }
     if (is_node_valid) {

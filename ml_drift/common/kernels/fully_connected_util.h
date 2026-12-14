@@ -32,11 +32,16 @@ void AddRuntimeParam(const ConvRuntimeCheckDesc& runtime_check,
 
 std::string ReadScaleZeroPointBlock(const std::string& o_slice,
                                     const OHWI& scale_zp_shape,
-                                    bool has_zero_point, DataType weights_type);
+                                    bool has_zero_point, DataType weights_type,
+                                    const std::string& arg_suffix = "");
+std::string ReadScaleOffsetBlock(const std::string& o_slice,
+                                 const OHWI& scale_zp_shape,
+                                 bool has_zero_point, DataType weights_type,
+                                 const std::string& arg_suffix = "");
 std::string ReadScaleZeroPointLinear(const std::string& o_slice,
                                      const OHWI& scale_zp_shape,
-                                     bool has_zero_point,
-                                     DataType weights_type);
+                                     bool has_zero_point, DataType weights_type,
+                                     const std::string& arg_suffix = "");
 std::string ReadScaleZeroPointScalar(bool has_zero_point,
                                      DataType weights_type,
                                      bool has_scalar_scale = true,
@@ -49,7 +54,13 @@ std::string WeightsScaleAddBias(const std::string& w_scale,
 std::string AccumulateFloat(const std::string& r_name,
                             const std::string& src_name,
                             CalculationsPrecision precision, bool isI4O4,
-                            bool use_fma);
+                            bool use_fma, bool widen_operands = false);
+std::string AccumulateCenteredFloat(const std::string& r_name,
+                                    const std::string& src_name,
+                                    const std::string& offset_name,
+                                    CalculationsPrecision precision,
+                                    bool isI4O4, bool has_zero_point,
+                                    bool use_fma);
 
 std::string AccumulateUint(const std::string& r_name,
                            const std::string& src_name,
@@ -71,6 +82,16 @@ std::string GetWeightsBatchId(int runtime_batch_ids = 0);
 int GetLocalBatchSize(const GpuInfo& gpu_info, CalculationsPrecision precision,
                       int block_spatial, const int3& work_group_size);
 
+// Returns the fixed subgroup (wave) size if subgroup shuffle-down is supported
+// and the subgroup size is known at compile time; otherwise returns 0.
+int GetFixedSubgroupSizeForShuffleDown(const GpuInfo& gpu_info);
+
+std::string GetSubgroupReductionCode(const GpuInfo& gpu_info,
+                                     CalculationsPrecision precision,
+                                     int block_spatial,
+                                     const int3& work_group_size,
+                                     int wave_size);
+
 std::string GetReductionCode(int first, int last, int local_batch_size,
                              const std::string& thread_id,
                              const std::string& reduction_local_id,
@@ -82,7 +103,8 @@ std::string GenerateDstWrite(const BHWC& block_size,
                              const ConvRuntimeCheckDesc& runtime_check,
                              bool has_bias, bool batched_weights,
                              int runtime_batch_ids,
-                             bool spatial_groups = false);
+                             bool spatial_groups = false,
+                             bool widen_bias_add = false);
 
 bool IsQuantized(DataType weights_type);
 bool IsScalarQuantized(DataType weights_type, const OHWI& scale_zp_shape);

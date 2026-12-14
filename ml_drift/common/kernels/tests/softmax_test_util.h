@@ -81,6 +81,8 @@ absl::Status Softmax5DTest(TestExecutionEnvironment& env, DataType data_type,
 absl::Status Softmax1x15DTest(TestExecutionEnvironment& env, DataType data_type,
                               TensorStorageType storage);
 
+void Softmax1x1SubgroupCodegenUsesSubgroupIdsTest();
+
 }  // namespace ml_drift
 
 #endif  // ML_DRIFT_COMMON_KERNELS_TESTS_SOFTMAX_TEST_UTIL_H_

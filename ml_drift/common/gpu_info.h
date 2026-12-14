@@ -889,6 +889,9 @@ struct WebGpuInfo {
   // Subgroups with f16 operands are supported when both subgroups and
   // fp16 are supported.
   bool supports_subgroups = false;
+  // Whether or not the WebGPU instance supports the WGSL subgroup_id language
+  // feature (required for @builtin(subgroup_id)).
+  bool supports_subgroup_id = false;
   uint32_t min_subgroup_size = 4;
   uint32_t max_subgroup_size = 128;
   // Whether or not the device supports fp16 math.

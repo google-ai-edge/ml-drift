@@ -24,8 +24,10 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/str_cat.h"
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/gpu_model.h"
+#include "ml_drift/common/kernels/fully_connected.h"
 #include "ml_drift/common/model.h"
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/gpu_operation.h"
@@ -387,6 +389,10 @@ absl::Status LinkNodes(const GpuInfo& gpu_info, GpuModel* gpu_model) {
     for (const auto& out_id : node.outputs) {
       ready_tensors.insert(out_id);
     }
+    if (node.outputs.size() != 1) {
+      new_nodes.push_back(std::move(node));
+      continue;
+    }
     const int out_index = 0;
     std::vector<int> next_nodes;
     int link_index = 0;
@@ -416,6 +422,182 @@ absl::Status LinkNodes(const GpuInfo& gpu_info, GpuModel* gpu_model) {
     nodes[next_nodes[0]].gpu_operation = nullptr;
     i -= 1;
   }
+  gpu_model->nodes = std::move(new_nodes);
+  return absl::OkStatus();
+}
+
+absl::Status MergeSiblingFullyConnectedNodes(const GpuInfo& gpu_info,
+                                             GpuModel* gpu_model) {
+  auto& nodes = gpu_model->nodes;
+  if (nodes.size() < 2) {
+    return absl::OkStatus();
+  }
+  const int max_buffers = gpu_info.IsApiMetal()
+                              ? gpu_info.GetMaxBufferArguments() - 2
+                              : gpu_info.GetMaxBufferArguments();
+  if (max_buffers < 2) {
+    return absl::OkStatus();
+  }
+
+  std::vector<bool> merged(nodes.size(), false);
+  std::vector<GpuNode> new_nodes;
+  new_nodes.reserve(nodes.size());
+
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (merged[i]) {
+      continue;
+    }
+    auto& node0 = nodes[i];
+    if (!node0.gpu_operation || !node0.subgraph_id.empty() ||
+        node0.outputs.size() != 1 || node0.inputs.empty() ||
+        !node0.gpu_operation->IsFullyConnected()) {
+      new_nodes.push_back(std::move(node0));
+      continue;
+    }
+    const auto* fc0 =
+        static_cast<const FullyConnected*>(node0.gpu_operation.get());
+    if (!fc0->CanFuseHorizontally()) {
+      new_nodes.push_back(std::move(node0));
+      continue;
+    }
+
+    const int max_textures = gpu_info.GetMaxTextureArguments();
+    const int max_images = gpu_info.GetMaxImageArguments();
+    auto count_tensor_bindings = [&](const TensorDescriptor& td, bool is_dst,
+                                     int& buffers, int& textures, int& images) {
+      if (td.GetStorageType() == TensorStorageType::kBuffer ||
+          td.GetStorageType() == TensorStorageType::kImageBuffer) {
+        ++buffers;
+      } else if (is_dst) {
+        ++images;
+      } else {
+        ++textures;
+        if (gpu_info.IsApiWebGpu()) {
+          // On WebGPU, non-buffer tensors may also bind as storage textures.
+          ++images;
+        }
+      }
+    };
+
+    auto count_fc_bindings = [&](const FullyConnected* fc, int& buffers,
+                                 int& textures, int& images) -> bool {
+      for (const std::string& name : fc->GetSrcTensorsNames()) {
+        if (name == "src_tensor") continue;
+        TensorDescriptor td;
+        if (!fc->GetTensorDescriptor(name, &td).ok()) {
+          return false;
+        }
+        count_tensor_bindings(td, /*is_dst=*/false, buffers, textures, images);
+      }
+      TensorDescriptor dst_td;
+      if (!fc->GetTensorDescriptor("dst_tensor", &dst_td).ok()) {
+        return false;
+      }
+      count_tensor_bindings(dst_td, /*is_dst=*/true, buffers, textures, images);
+      return true;
+    };
+
+    int used_buffers = 0;
+    int used_textures = 0;
+    int used_images = 0;
+    TensorDescriptor src_td;
+    if (!fc0->GetTensorDescriptor("src_tensor", &src_td).ok()) {
+      new_nodes.push_back(std::move(node0));
+      continue;
+    }
+    count_tensor_bindings(src_td, /*is_dst=*/false, used_buffers, used_textures,
+                          used_images);
+    if (!count_fc_bindings(fc0, used_buffers, used_textures, used_images) ||
+        used_buffers > max_buffers || used_textures > max_textures ||
+        used_images > max_images) {
+      new_nodes.push_back(std::move(node0));
+      continue;
+    }
+
+    std::vector<size_t> group = {i};
+    absl::flat_hash_set<ValueId> produced_since_i;
+    for (ValueId out_id : node0.outputs) {
+      produced_since_i.insert(out_id);
+    }
+
+    for (size_t j = i + 1; j < nodes.size(); ++j) {
+      if (merged[j]) {
+        continue;
+      }
+      const auto& node_j = nodes[j];
+      bool has_dep_after_i = false;
+      for (ValueId in_id : node_j.inputs) {
+        if (produced_since_i.contains(in_id)) {
+          has_dep_after_i = true;
+          break;
+        }
+      }
+      if (!has_dep_after_i && node_j.gpu_operation &&
+          node_j.subgraph_id.empty() && node_j.outputs.size() == 1 &&
+          !produced_since_i.contains(node_j.outputs[0]) &&
+          !node_j.inputs.empty() && node_j.inputs[0] == node0.inputs[0] &&
+          node_j.optional_tag == node0.optional_tag &&
+          node_j.gpu_operation->IsFullyConnected()) {
+        const auto* fc_j =
+            static_cast<const FullyConnected*>(node_j.gpu_operation.get());
+        if (fc_j->CanFuseHorizontally() &&
+            fc0->IsHorizontallyCompatibleWith(*fc_j)) {
+          int cand_buffers = 0;
+          int cand_textures = 0;
+          int cand_images = 0;
+          if (count_fc_bindings(fc_j, cand_buffers, cand_textures,
+                                cand_images) &&
+              used_buffers + cand_buffers <= max_buffers &&
+              used_textures + cand_textures <= max_textures &&
+              used_images + cand_images <= max_images) {
+            used_buffers += cand_buffers;
+            used_textures += cand_textures;
+            used_images += cand_images;
+            group.push_back(j);
+            for (ValueId out_id : node_j.outputs) {
+              produced_since_i.insert(out_id);
+            }
+            continue;
+          }
+        }
+      }
+      for (ValueId out_id : node_j.outputs) {
+        produced_since_i.insert(out_id);
+      }
+    }
+
+    if (group.size() < 2) {
+      new_nodes.push_back(std::move(node0));
+      continue;
+    }
+
+    std::vector<const FullyConnected*> siblings;
+    siblings.reserve(group.size());
+    for (size_t idx : group) {
+      siblings.push_back(
+          static_cast<const FullyConnected*>(nodes[idx].gpu_operation.get()));
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        FullyConnected fused_op,
+        CreateFusedSiblingFullyConnected(gpu_info, siblings));
+
+    GpuNode fused_node;
+    fused_node.name = absl::StrCat(node0.name, "_fused_", group.size());
+    fused_node.op_name = node0.op_name;
+    fused_node.optional_tag = node0.optional_tag;
+    fused_node.inputs.push_back(node0.inputs[0]);
+    for (size_t idx : group) {
+      for (size_t in_idx = 1; in_idx < nodes[idx].inputs.size(); ++in_idx) {
+        fused_node.inputs.push_back(nodes[idx].inputs[in_idx]);
+      }
+      fused_node.outputs.push_back(nodes[idx].outputs[0]);
+      merged[idx] = true;
+    }
+    fused_node.gpu_operation =
+        std::make_unique<FullyConnected>(std::move(fused_op));
+    new_nodes.push_back(std::move(fused_node));
+  }
+
   gpu_model->nodes = std::move(new_nodes);
   return absl::OkStatus();
 }
@@ -683,6 +865,7 @@ absl::Status MergeNodes(const GpuInfo& gpu_info, GpuModel* gpu_model) {
   ABSL_RETURN_IF_ERROR(MergeReorderNodes(gpu_info, gpu_model));
   ABSL_RETURN_IF_ERROR(MergeElementwiseNodes(gpu_info, gpu_model));
   ABSL_RETURN_IF_ERROR(LinkNodes(gpu_info, gpu_model));
+  ABSL_RETURN_IF_ERROR(MergeSiblingFullyConnectedNodes(gpu_info, gpu_model));
   return absl::OkStatus();
 }
 
