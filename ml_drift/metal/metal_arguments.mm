@@ -403,11 +403,22 @@ absl::Status MetalArguments::SetObjectRef(const std::string& name,
 
 void MetalArguments::Encode(id<MTLComputeCommandEncoder> encoder,
                             int buffer_offset, int texture_offset) const {
-  for (auto& b : buffers_) {
-    [encoder setBuffer:b.second.handle
-                offset:b.second.offset
-               atIndex:buffer_offset];
-    buffer_offset++;
+  if (!buffers_.empty()) {
+    if (flat_buffers_dirty_) {
+      flat_buffers_.clear();
+      flat_offsets_.clear();
+      flat_buffers_.reserve(buffers_.size());
+      flat_offsets_.reserve(buffers_.size());
+      for (const auto& b : buffers_) {
+        flat_buffers_.push_back(b.second.handle);
+        flat_offsets_.push_back(b.second.offset);
+      }
+      flat_buffers_dirty_ = false;
+    }
+    [encoder setBuffers:flat_buffers_.data()
+                offsets:flat_offsets_.data()
+              withRange:NSMakeRange(buffer_offset, flat_buffers_.size())];
+    buffer_offset += static_cast<int>(flat_buffers_.size());
   }
   for (auto& image : images2d_) {
     [encoder setTexture:image.second.handle atIndex:texture_offset];
@@ -614,6 +625,7 @@ absl::Status MetalArguments::SetGPUResources(
 void MetalArguments::AddBuffer(const std::string& name,
                                const GPUBufferDescriptor& desc) {
   buffers_[name].desc = desc;
+  flat_buffers_dirty_ = true;
 }
 
 void MetalArguments::AddImage2D(const std::string& name,
@@ -664,6 +676,7 @@ absl::Status MetalArguments::SetBuffer(const std::string& name,
   }
   it->second.handle = handle;
   it->second.offset = offset;
+  flat_buffers_dirty_ = true;
   return absl::OkStatus();
 }
 

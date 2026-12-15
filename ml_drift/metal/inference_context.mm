@@ -14,6 +14,7 @@
 
 #include "ml_drift/metal/inference_context.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -588,15 +589,24 @@ void InferenceContext::EncodeWithCommandBuffer(
 
 void InferenceContext::EncodeWithCommandQueue(id<MTLCommandQueue> command_queue,
                                               int flush_period) {
-  const int cb_count = DivideRoundUp(nodes_.size(), flush_period);
+  const int total_nodes = static_cast<int>(nodes_.size());
+  const int base_period = std::max(flush_period, 1);
   int node_index = 0;
-  for (int i = 0; i < cb_count; ++i) {
+  int cb_index = 0;
+  while (node_index < total_nodes) {
     @autoreleasepool {
       id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
       id<MTLComputeCommandEncoder> encoder =
           [command_buffer computeCommandEncoder];
       int num_tasks = 0;
-      while (num_tasks < flush_period && node_index < nodes_.size()) {
+      // Flush the first two command buffers early (8 tasks, then 16 tasks) so
+      // the GPU command processor begins executing initial layers immediately
+      // while the CPU encodes the remaining tasks in flush_period batches.
+      const int target_tasks =
+          (cb_index == 0)   ? std::min(base_period, 8)
+          : (cb_index == 1) ? std::min(base_period, 16)
+                            : base_period;
+      while (num_tasks < target_tasks && node_index < total_nodes) {
         auto& node = nodes_[node_index++];
         if (absl::c_any_of(node.optional_tag,
                            [&](int t) { return !enabled_tags_.contains(t); })) {
@@ -607,8 +617,11 @@ void InferenceContext::EncodeWithCommandQueue(id<MTLCommandQueue> command_queue,
         num_tasks++;
       }
       [encoder endEncoding];
-      [command_buffer commit];
+      if (num_tasks > 0) {
+        [command_buffer commit];
+      }
     }
+    ++cb_index;
   }
 }
 
