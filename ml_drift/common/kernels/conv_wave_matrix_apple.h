@@ -39,7 +39,11 @@ namespace ml_drift {
 class ConvWaveMatrixApple : public GPUOperation {
  public:
   struct ConvParams {
-    WeightsDescription weights_desc;         // only used for ExternalWeights
+    WeightsDescription weights_desc = {
+        .type = DataType::kUnknown,
+        .layout = WeightsLayout::kUnknown,
+        .output_group_size = 0,
+    };                                       // only used for ExternalWeights
     OHWI scale_zp_shape = OHWI(1, 1, 1, 1);  // only used for ExternalWeights
     bool has_zero_point = false;             // only used for ExternalWeights
     bool has_scalar_scale = false;           // only used for ExternalWeights
@@ -114,9 +118,11 @@ class ConvWaveMatrixApple : public GPUOperation {
     if (conv_params_.HasBuiltInWeightsConversion()) {
       return conv_params_.weights_desc;
     }
-    WeightsDescription weights_desc;
-    weights_desc.type = conv_params_.weights_data_type;
-    weights_desc.layout = WeightsLayout::kCustomGroups;
+    WeightsDescription weights_desc = {
+        .type = conv_params_.weights_data_type,
+        .layout = WeightsLayout::kCustomGroups,
+        .output_group_size = 0,
+    };
     if (conv_params_.weights_data_type == DataType::kInt8) {
       weights_desc.group_sizes = {
           {Axis::kInputChannels, 4},
