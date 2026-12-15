@@ -347,6 +347,71 @@ cc_test(
 )
 
 cc_test(
+    name = "mbconv_local_memory_fuser_matcher_test",
+    srcs = ["mbconv_local_memory_fuser_matcher_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common:types",
+        "//ml_drift/common/kernels/special:mbconv_local_memory_fuser",
+        "//ml_drift/common/task:compiler_options",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+mld_kernel_test(
+    name = "mbconv_local_memory_fuser_test",
+    srcs = ["mbconv_local_memory_fuser_test.cc"],
+    platforms = [
+        "opencl",
+        "ios",
+        "mac",
+    ],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:ir_model",
+        "//ml_drift/common:ir_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:model_hints",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels/special:mbconv_local_memory_fuser",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/common/task:testing_ref_ops",
+        "//ml_drift/common/task:testing_util",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
     name = "resize_commuted_mbconv_fuser_matcher_test",
     srcs = ["resize_commuted_mbconv_fuser_matcher_test.cc"],
     deps = [

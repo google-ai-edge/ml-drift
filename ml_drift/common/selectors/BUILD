@@ -182,6 +182,7 @@ cc_library(
         "//ml_drift/common/kernels/special:concat_conv",
         "//ml_drift/common/kernels/special:conv_pointwise",
         "//ml_drift/common/kernels/special:dw7x7_conv2to6_concat_conv8to8",
+        "//ml_drift/common/kernels/special:mbconv_local_memory_fuser",
         "//ml_drift/common/kernels/special:resize_commuted_mbconv_fuser",
         "//ml_drift/common/kernels/special:thin_local_memory_fuser",
         "//ml_drift/common/kernels/special:thin_pointwise_fuser",

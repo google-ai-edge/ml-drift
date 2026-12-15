@@ -338,8 +338,10 @@ void AddPaddedBiasTensor(const GpuInfo& gpu_info, absl::string_view name,
   Tensor<Linear, DataType::kFloat32> padded;
   padded.shape = Linear(AlignByN(num_channels, 4));
   padded.data.assign(padded.shape.v, 0.0f);
-  for (int i = 0; i < std::min(num_channels, bias.shape.v); ++i) {
-    padded.data[i] = bias.data[i];
+  const float* bias_data = bias.Data();
+  const int bias_n = static_cast<int>(bias.size());
+  for (int i = 0; i < std::min(num_channels, bias_n); ++i) {
+    padded.data[i] = bias_data[i];
   }
   TensorDescriptor td =
       CreateConstantLinearTensorDescriptor(gpu_info, data_type, padded);
@@ -349,6 +351,7 @@ void AddPaddedBiasTensor(const GpuInfo& gpu_info, absl::string_view name,
 
 void PackWaveMatrixBlock8x16(const Tensor<OHWI, DataType::kFloat32>& w,
                              int base_i, int base_o, std::vector<float>* out) {
+  const float* w_data = w.Data();
   for (int i_blk = 0; i_blk < 2; ++i_blk) {
     const int start_i = base_i + i_blk * 4;
     for (int i1 = 0; i1 < 2; ++i1) {
@@ -359,7 +362,7 @@ void PackWaveMatrixBlock8x16(const Tensor<OHWI, DataType::kFloat32>& w,
             const int o_ch = base_o + o1 * 2 + o0;
             const float val =
                 (o_ch < w.shape.o && i_ch < w.shape.i)
-                    ? w.data[w.shape.LinearIndex({o_ch, 0, 0, i_ch})]
+                    ? w_data[w.shape.LinearIndex({o_ch, 0, 0, i_ch})]
                     : 0.0f;
             out->push_back(val);
           }
@@ -372,9 +375,10 @@ void PackWaveMatrixBlock8x16(const Tensor<OHWI, DataType::kFloat32>& w,
 void Pack4x4WeightBlock(const Tensor<OHWI, DataType::kFloat32>& w, int c_in,
                         int c_out, int s, int d, float scale,
                         bool use_img_matmul, float* out16) {
+  const float* w_data = w.Data();
   auto get_w = [&](int o_ch, int i_ch) -> float {
     if (o_ch < c_out && i_ch < c_in) {
-      return w.data[w.shape.LinearIndex({o_ch, 0, 0, i_ch})] * scale;
+      return w_data[w.shape.LinearIndex({o_ch, 0, 0, i_ch})] * scale;
     }
     return 0.0f;
   };
@@ -448,17 +452,24 @@ std::vector<float> PackCompactMBConvWeights(
   const auto& c1_w = GetFloatWeights(c1_attr);
   const auto& dw_w = GetFloatWeights(dw_attr);
   const auto& c2_w = GetFloatWeights(c2_attr);
+  const float* c1_w_data = c1_w.Data();
+  const float* dw_w_data = dw_w.Data();
+  const float* c2_w_data = c2_w.Data();
+  const float* c1_b = c1_attr.bias.Data();
+  const int c1_b_n = static_cast<int>(c1_attr.bias.size());
+  const float* dw_b = dw_attr.bias.Data();
+  const int dw_b_n = static_cast<int>(dw_attr.bias.size());
 
   std::vector<float> packed(mid_slices * layout.slice_stride * 4, 0.0f);
   for (int ms = 0; ms < mid_slices; ++ms) {
     const int base = ms * layout.slice_stride;
     for (int l = 0; l < 4; ++l) {
       int ch = ms * 4 + l;
-      if (ch < c1_attr.bias.shape.v) {
-        packed[(base + 0) * 4 + l] = c1_attr.bias.data[ch] * c1_scale;
+      if (ch < c1_b_n) {
+        packed[(base + 0) * 4 + l] = c1_b[ch] * c1_scale;
       }
-      if (ch < dw_attr.bias.shape.v) {
-        packed[(base + 1) * 4 + l] = dw_attr.bias.data[ch];
+      if (ch < dw_b_n) {
+        packed[(base + 1) * 4 + l] = dw_b[ch];
       }
     }
     int off = base + layout.c1_off;
@@ -469,7 +480,7 @@ std::vector<float> PackCompactMBConvWeights(
           int mid_ch = ms * 4 + l;
           if (in_ch < c_in && mid_ch < c_mid) {
             packed[off * 4 + l] =
-                c1_w.data[c1_s.LinearIndex({mid_ch, 0, 0, in_ch})] * c1_scale;
+                c1_w_data[c1_s.LinearIndex({mid_ch, 0, 0, in_ch})] * c1_scale;
           }
         }
         off += 1;
@@ -482,7 +493,7 @@ std::vector<float> PackCompactMBConvWeights(
           int mid_ch = ms * 4 + l;
           if (mid_ch < c_mid) {
             packed[off * 4 + l] =
-                dw_w.data[dw_s.LinearIndex({0, ky, kx, mid_ch})];
+                dw_w_data[dw_s.LinearIndex({0, ky, kx, mid_ch})];
           }
         }
         off += 1;
@@ -496,11 +507,209 @@ std::vector<float> PackCompactMBConvWeights(
           int out_ch = d * 4 + l;
           if (mid_ch < c_mid && out_ch < c_out) {
             packed[off * 4 + l] =
-                c2_w.data[c2_s.LinearIndex({out_ch, 0, 0, mid_ch})];
+                c2_w_data[c2_s.LinearIndex({out_ch, 0, 0, mid_ch})];
           }
         }
         off += 1;
       }
+    }
+  }
+  return packed;
+}
+
+SequentialMBConvLayout ComputeSequentialMBConvLayout(
+    int src_slices, int mid_slices, int kw, int kh, int dst_slices,
+    bool align_header_and_c1, bool align_dw_rows, bool pad_dw_kx1_gap) {
+  SequentialMBConvLayout l;
+  l.header_vec4 = align_header_and_c1 ? AlignByN(dst_slices, 2) : dst_slices;
+  l.c1_w_off = align_header_and_c1 ? 2 : 1;
+  l.dw_rel_off = l.c1_w_off + 4 * src_slices;
+  l.dw_w_off = align_dw_rows ? (l.dw_rel_off + 2) : (l.dw_rel_off + 1);
+  l.dw_row_stride = align_dw_rows ? AlignByN(kw, 2) : kw;
+  l.c2_rel_off = l.dw_w_off + kh * l.dw_row_stride;
+  l.slice_stride = l.c2_rel_off + 4 * dst_slices;
+  l.total_vec4 = l.header_vec4 + mid_slices * l.slice_stride;
+  l.pad_dw_kx1_gap = pad_dw_kx1_gap;
+  return l;
+}
+
+std::vector<float> PackSequentialMBConvWeights(
+    const Convolution2DAttributes& c1_attr,
+    const DepthwiseConvolution2DAttributes& dw_attr,
+    const Convolution2DAttributes* c2_attr, const SequentialMBConvLayout& l) {
+  std::vector<float> packed(l.total_vec4 * 4, 0.0f);
+  float* dst = packed.data();
+  const OHWI& c1_s = c1_attr.GetWeightsShape();
+  const OHWI& dw_s = dw_attr.GetWeightsShape();
+  const int c_in = c1_s.i;
+  const int c_mid = c1_s.o;
+  const int src_slices = DivideRoundUp(c_in, 4);
+  const int mid_slices = DivideRoundUp(c_mid, 4);
+  const int c_out = c2_attr != nullptr ? c2_attr->GetWeightsShape().o : 0;
+  const int dst_slices = DivideRoundUp(c_out, 4);
+
+  if (c2_attr != nullptr) {
+    const float* c2_b = c2_attr->bias.Data();
+    const int c2_b_n = static_cast<int>(c2_attr->bias.size());
+    for (int o = 0; o < c_out; ++o) {
+      if (o < c2_b_n) {
+        dst[o] = c2_b[o];
+      }
+    }
+  }
+  const auto& c1_w = GetFloatWeights(c1_attr);
+  const auto& dw_w = GetFloatWeights(dw_attr);
+  const auto* c2_w = c2_attr != nullptr ? &GetFloatWeights(*c2_attr) : nullptr;
+  const float* c1_w_data = c1_w.Data();
+  const float* dw_w_data = dw_w.Data();
+  const float* c2_w_data = c2_w != nullptr ? c2_w->Data() : nullptr;
+  const float* c1_b = c1_attr.bias.Data();
+  const int c1_b_n = static_cast<int>(c1_attr.bias.size());
+  const float* dw_b = dw_attr.bias.Data();
+  const int dw_b_n = static_cast<int>(dw_attr.bias.size());
+  const OHWI c2_s =
+      c2_attr != nullptr ? c2_attr->GetWeightsShape() : OHWI(0, 0, 0, 0);
+
+  for (int ms = 0; ms < mid_slices; ++ms) {
+    const int sb = l.header_vec4 + ms * l.slice_stride;
+    for (int lane = 0; lane < 4; ++lane) {
+      const int ch = ms * 4 + lane;
+      if (ch < c1_b_n) {
+        dst[sb * 4 + lane] = c1_b[ch];
+      }
+    }
+    int vec_off = sb + l.c1_w_off;
+    for (int s = 0; s < src_slices; ++s) {
+      for (int ch_i = 0; ch_i < 4; ++ch_i) {
+        const int in_ch = s * 4 + ch_i;
+        for (int lane = 0; lane < 4; ++lane) {
+          const int mid_ch = ms * 4 + lane;
+          if (in_ch < c_in && mid_ch < c_mid) {
+            dst[vec_off * 4 + lane] =
+                c1_w_data[c1_s.LinearIndex({mid_ch, 0, 0, in_ch})];
+          }
+        }
+        ++vec_off;
+      }
+    }
+    for (int lane = 0; lane < 4; ++lane) {
+      const int ch = ms * 4 + lane;
+      if (ch < dw_b_n) {
+        dst[(sb + l.dw_rel_off) * 4 + lane] = dw_b[ch];
+      }
+    }
+    for (int ky = 0; ky < dw_s.h; ++ky) {
+      vec_off = sb + l.dw_w_off + ky * l.dw_row_stride;
+      for (int kx = 0; kx < dw_s.w; ++kx) {
+        const int kx_slot = (l.pad_dw_kx1_gap && kx >= 1) ? (kx + 1) : kx;
+        for (int lane = 0; lane < 4; ++lane) {
+          const int mid_ch = ms * 4 + lane;
+          if (mid_ch < c_mid) {
+            dst[(vec_off + kx_slot) * 4 + lane] =
+                dw_w_data[dw_s.LinearIndex({0, ky, kx, mid_ch})];
+          }
+        }
+      }
+    }
+    if (c2_w_data != nullptr) {
+      vec_off = sb + l.c2_rel_off;
+      for (int d = 0; d < dst_slices; ++d) {
+        for (int ch_m = 0; ch_m < 4; ++ch_m) {
+          const int mid_ch = ms * 4 + ch_m;
+          for (int lane = 0; lane < 4; ++lane) {
+            const int out_ch = d * 4 + lane;
+            if (mid_ch < c_mid && out_ch < c_out) {
+              dst[vec_off * 4 + lane] =
+                  c2_w_data[c2_s.LinearIndex({out_ch, 0, 0, mid_ch})];
+            }
+          }
+          ++vec_off;
+        }
+      }
+    }
+  }
+  return packed;
+}
+
+PowerVRCxtMBConvLayout ComputePowerVRCxtMBConvLayout(int src_slices,
+                                                     int mid_slices,
+                                                     int dst_slices) {
+  PowerVRCxtMBConvLayout l;
+  l.header_vec4 = AlignByN(dst_slices, 2);
+  l.c1_w_off = 2;
+  l.dw_rel_off = l.c1_w_off + 4 * src_slices;
+  l.dw_w_off = l.dw_rel_off + 1;
+  l.c2_rel_off = AlignByN(l.dw_w_off + 9, 2);
+  l.slice_stride = AlignByN(l.c2_rel_off + 4 * dst_slices, 2);
+  l.total_vec4 = l.header_vec4 + mid_slices * l.slice_stride;
+  return l;
+}
+
+std::vector<float> PackPowerVRCxtMBConvWeights(
+    const Convolution2DAttributes& c1_attr,
+    const DepthwiseConvolution2DAttributes& dw_attr,
+    const Convolution2DAttributes& c2_attr, bool use_img_matmul,
+    const PowerVRCxtMBConvLayout& l) {
+  std::vector<float> packed(l.total_vec4 * 4, 0.0f);
+  float* dst = packed.data();
+  const OHWI& c1_s = c1_attr.GetWeightsShape();
+  const OHWI& dw_s = dw_attr.GetWeightsShape();
+  const OHWI& c2_s = c2_attr.GetWeightsShape();
+  const int c_in = c1_s.i;
+  const int c_mid = c1_s.o;
+  const int c_out = c2_s.o;
+  const int src_slices = DivideRoundUp(c_in, 4);
+  const int mid_slices = DivideRoundUp(c_mid, 4);
+  const int dst_slices = DivideRoundUp(c_out, 4);
+
+  const float* c2_b = c2_attr.bias.Data();
+  const int c2_b_n = static_cast<int>(c2_attr.bias.size());
+  for (int o = 0; o < c_out; ++o) {
+    if (o < c2_b_n) {
+      dst[o] = c2_b[o];
+    }
+  }
+  const auto& c1_w = GetFloatWeights(c1_attr);
+  const auto& dw_w = GetFloatWeights(dw_attr);
+  const auto& c2_w = GetFloatWeights(c2_attr);
+  const float* dw_w_data = dw_w.Data();
+  const float* c1_b = c1_attr.bias.Data();
+  const int c1_b_n = static_cast<int>(c1_attr.bias.size());
+  const float* dw_b = dw_attr.bias.Data();
+  const int dw_b_n = static_cast<int>(dw_attr.bias.size());
+  for (int ms = 0; ms < mid_slices; ++ms) {
+    const int base = l.header_vec4 + ms * l.slice_stride;
+    for (int lane = 0; lane < 4; ++lane) {
+      const int ch = ms * 4 + lane;
+      if (ch < c1_b_n) {
+        dst[base * 4 + lane] = c1_b[ch];
+      }
+    }
+    for (int s = 0; s < src_slices; ++s) {
+      Pack4x4WeightBlock(c1_w, c_in, c_mid, s, ms, 1.0f, use_img_matmul,
+                         &dst[(base + l.c1_w_off + s * 4) * 4]);
+    }
+    for (int lane = 0; lane < 4; ++lane) {
+      const int ch = ms * 4 + lane;
+      if (ch < dw_b_n) {
+        dst[(base + l.dw_rel_off) * 4 + lane] = dw_b[ch];
+      }
+    }
+    for (int ky = 0; ky < 3; ++ky) {
+      for (int kx = 0; kx < 3; ++kx) {
+        const int off = base + l.dw_w_off + ky * 3 + kx;
+        for (int lane = 0; lane < 4; ++lane) {
+          const int mid_ch = ms * 4 + lane;
+          if (mid_ch < c_mid) {
+            dst[off * 4 + lane] =
+                dw_w_data[dw_s.LinearIndex({0, ky, kx, mid_ch})];
+          }
+        }
+      }
+    }
+    for (int d = 0; d < dst_slices; ++d) {
+      Pack4x4WeightBlock(c2_w, c_mid, c_out, ms, d, 1.0f, use_img_matmul,
+                         &dst[(base + l.c2_rel_off + d * 4) * 4]);
     }
   }
   return packed;

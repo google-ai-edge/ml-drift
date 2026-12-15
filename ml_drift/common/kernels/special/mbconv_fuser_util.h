@@ -241,6 +241,54 @@ std::vector<float> PackCompactMBConvWeights(
     const Convolution2DAttributes& c2_attr, float c1_scale,
     const CompactMBConvWeightsLayout& layout);
 
+// Sequential per-mid-slice MBConv layout:
+//   [c2_bias(header_vec4), mid_slices x (c1_bias, c1_w, dw_bias, dw_w, c2_w)].
+struct SequentialMBConvLayout {
+  int header_vec4 = 0;
+  int c1_w_off = 1;
+  int dw_rel_off = 0;
+  int dw_w_off = 0;
+  int dw_row_stride = 0;
+  int c2_rel_off = 0;
+  int slice_stride = 0;
+  int total_vec4 = 0;
+  bool pad_dw_kx1_gap = false;
+};
+
+SequentialMBConvLayout ComputeSequentialMBConvLayout(
+    int src_slices, int mid_slices, int kw, int kh, int dst_slices,
+    bool align_header_and_c1, bool align_dw_rows, bool pad_dw_kx1_gap = false);
+
+// Packs weights into the sequential MBConv layout. `c2_attr` may be nullptr
+// when only Conv1 + DW are fused (dst_slices == 0).
+std::vector<float> PackSequentialMBConvWeights(
+    const Convolution2DAttributes& c1_attr,
+    const DepthwiseConvolution2DAttributes& dw_attr,
+    const Convolution2DAttributes* c2_attr,
+    const SequentialMBConvLayout& layout);
+
+// PowerVR CXT per-mid-slice MBConv layout with 16-byte alignment and optional
+// img_matmul 4x4 weight reordering.
+struct PowerVRCxtMBConvLayout {
+  int header_vec4 = 0;
+  int c1_w_off = 2;
+  int dw_rel_off = 0;
+  int dw_w_off = 0;
+  int c2_rel_off = 0;
+  int slice_stride = 0;
+  int total_vec4 = 0;
+};
+
+PowerVRCxtMBConvLayout ComputePowerVRCxtMBConvLayout(int src_slices,
+                                                     int mid_slices,
+                                                     int dst_slices);
+
+std::vector<float> PackPowerVRCxtMBConvWeights(
+    const Convolution2DAttributes& c1_attr,
+    const DepthwiseConvolution2DAttributes& dw_attr,
+    const Convolution2DAttributes& c2_attr, bool use_img_matmul,
+    const PowerVRCxtMBConvLayout& layout);
+
 // Appends `count` floats from a linear tensor (zero-padding beyond data.size).
 void AppendLinearFloats(const Tensor<Linear, DataType::kFloat32>& t, int count,
                         std::vector<float>* out);
