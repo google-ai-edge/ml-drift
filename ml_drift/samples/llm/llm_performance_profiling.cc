@@ -393,7 +393,7 @@ LlmDispatchClassification ClassifyDispatch(
     }
     return {"Attention Core (QK^T, Softmax, SV)", "Attention Score*V (Local)"};
   }
-  if (absl::StartsWith(label, "gelu_tanh_mul") ||
+  if (absl::StartsWith(label, "ClampedGeluTanhMul") ||
       absl::StartsWith(label, "silu_mul")) {
     return {"MLP / FeedForward", "MLP Gated Activation"};
   }
