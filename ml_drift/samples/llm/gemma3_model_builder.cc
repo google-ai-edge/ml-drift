@@ -238,34 +238,6 @@ int GetLocalCacheSize(const LlmConfig& config, int sequence_size) {
   return std::min(config.cache_size, (local_cache_size + 3) / 4 * 4);
 }
 
-// Caps floating-point values to avoid infinity/NaN issues in FP16 mode.
-TensorHandle CapInfinity(BuildContext& ctx, const TensorHandle& src) {
-  if (src.tensor_desc.GetDataType() == DataType::kFloat16) {
-    TensorHandle dst = ctx.AddTensor(src.tensor_desc);
-    ElementwiseDescriptor op_desc;
-    op_desc.args.AddHalf("min_val", static_cast<half>(-kMaxHalf));
-    op_desc.args.AddHalf("max_val", static_cast<half>(kMaxHalf));
-    op_desc.code = R"(
-        out_value.x = clamp(in_value.x, args.min_val, args.max_val);
-        out_value.y = clamp(in_value.y, args.min_val, args.max_val);
-        out_value.z = clamp(in_value.z, args.min_val, args.max_val);
-        out_value.w = clamp(in_value.w, args.min_val, args.max_val);
-    )";
-    OperationDef definition;
-    definition.src_tensors.push_back(src.tensor_desc);
-    definition.dst_tensors.push_back(dst.tensor_desc);
-    auto cap_infinity_op = std::make_unique<GPUOperation>(CreateGpuOperation(
-        definition, std::move(op_desc), dst.tensor_desc.GetBHWCShape(),
-        dst.tensor_desc.GetBHWCShape()));
-    cap_infinity_op->flops_ =
-        dst.tensor_desc.GetBHWCShape().DimensionsProduct() * 2;
-    ctx.AddGpuOperation({src}, {dst}, std::move(cap_infinity_op),
-                        "cap_infinity");
-    return dst;
-  }
-  return src;
-}
-
 // Generates token position IDs based on current runtime token offsets.
 
 // Applies attention masking by setting masked positions to -30000.0f.
@@ -850,8 +822,8 @@ TensorHandle Linear(BuildContext& ctx, const TensorHandle& src,
 //   3. Fused GELU-Tanh activation with gating elementwise multiplication
 //   4. Down projection (.mlp.down_proj) with infinity capping
 //   5. Output RMSNorm (.post_feedforward_layernorm)
-TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
-                     const std::string& name) {
+absl::StatusOr<TensorHandle> FFLayer(BuildContext& ctx, const TensorHandle& src,
+                                     const std::string& name) {
   TensorHandle x =
       RMSNorm(ctx, src, absl::StrCat(name, ".pre_feedforward_layernorm"));
 
@@ -865,7 +837,9 @@ TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
   TensorHandle ff_out =
       Linear(ctx, ff_hidden, absl::StrCat(name, ".mlp.down_proj"),
              ctx.config.model_dimension);
-  ff_out = CapInfinity(ctx, ff_out);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> cap_inf,
+                        ctx.builder.AppendOp("CapInfinity", {ff_out}));
+  ff_out = cap_inf[0];
 
   return RMSNorm(ctx, ff_out,
                  absl::StrCat(name, ".post_feedforward_layernorm"));
@@ -1028,10 +1002,12 @@ absl::StatusOr<TensorHandle> TransformerLayer(
 
   // 2. Feed-Forward / MLP Block
   residual = x;
-  TensorHandle mlp_output = FFLayer(ctx, x, name);
+  ABSL_ASSIGN_OR_RETURN(TensorHandle mlp_output, FFLayer(ctx, x, name));
   x = ctx.Add(mlp_output, residual);
 
-  return CapInfinity(ctx, x);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> cap_inf,
+                        ctx.builder.AppendOp("CapInfinity", {x}));
+  return cap_inf[0];
 }
 
 // SECTION 4: TOP-LEVEL MODEL ASSEMBLY
