@@ -18,8 +18,11 @@
 #import <Metal/Metal.h>
 
 #include <Availability.h>
+#include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -271,10 +274,62 @@ MTLLanguageVersion GetMaxSupportedMTLLanguageVersion(id<MTLDevice> device) {
   return max_supported_version;
 }
 
+namespace {
+std::string MakePipelineCacheKey(
+    id<MTLDevice> device, const std::string& code,
+    const std::string& function_name,
+    const std::map<std::string, std::string>& macros, bool arg_buffer) {
+  std::string key;
+  key.reserve(code.size() + function_name.size() + 64);
+  uintptr_t dev_addr = reinterpret_cast<uintptr_t>((__bridge void*)device);
+  key.append(reinterpret_cast<const char*>(&dev_addr), sizeof(dev_addr));
+  key.push_back(arg_buffer ? 'A' : 'N');
+  key.push_back('\0');
+  key.append(function_name);
+  key.push_back('\0');
+  for (const auto& kv : macros) {
+    key.append(kv.first);
+    key.push_back('=');
+    key.append(kv.second);
+    key.push_back('\0');
+  }
+  key.append(code);
+  return key;
+}
+
+struct CachedPipelineEntry {
+  id<MTLComputePipelineState> pipeline = nil;
+  id<MTLFunction> function = nil;
+};
+
+std::mutex& PipelineCacheMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+std::unordered_map<std::string, CachedPipelineEntry>& PipelineCacheMap() {
+  static auto* cache =
+      new std::unordered_map<std::string, CachedPipelineEntry>();
+  return *cache;
+}
+}  // namespace
+
 absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                   const std::string& function_name,
                                   const std::map<std::string, std::string>& macros,
                                   id<MTLComputePipelineState>* program) {
+  std::string key;
+  {
+    key = MakePipelineCacheKey(device, code, function_name, macros,
+                               /*arg_buffer=*/false);
+    std::lock_guard<std::mutex> lock(PipelineCacheMutex());
+    auto it = PipelineCacheMap().find(key);
+    if (it != PipelineCacheMap().end()) {
+      *program = it->second.pipeline;
+      return absl::OkStatus();
+    }
+  }
+
   id<MTLFunction> function;
   ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
 
@@ -286,6 +341,10 @@ absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    [error localizedDescription]];
     return absl::InternalError([errorString UTF8String]);
   }
+  {
+    std::lock_guard<std::mutex> lock(PipelineCacheMutex());
+    PipelineCacheMap()[key] = CachedPipelineEntry{*program, nil};
+  }
   return absl::OkStatus();
 }
 
@@ -294,6 +353,22 @@ absl::Status CreateComputeProgramWithArgumentBuffer(
     const std::map<std::string, std::string>& macros, id<MTLComputePipelineState>* program,
     id<MTLArgumentEncoder>* arguments_encoder) {
   if (@available(macOS 10.13, iOS 11.0, tvOS 11.0, *)) {
+    std::string key;
+    {
+      key = MakePipelineCacheKey(device, code, "ComputeFunction", macros,
+                                 /*arg_buffer=*/true);
+      std::lock_guard<std::mutex> lock(PipelineCacheMutex());
+      auto it = PipelineCacheMap().find(key);
+      if (it != PipelineCacheMap().end() && it->second.function != nil) {
+        *program = it->second.pipeline;
+        *arguments_encoder =
+            [it->second.function newArgumentEncoderWithBufferIndex:0];
+        if (*arguments_encoder) {
+          return absl::OkStatus();
+        }
+      }
+    }
+
     id<MTLFunction> function;
     ABSL_RETURN_IF_ERROR(CreateFunction(device, code, "ComputeFunction", macros, &function));
     *arguments_encoder = [function newArgumentEncoderWithBufferIndex:0];
@@ -312,6 +387,10 @@ absl::Status CreateComputeProgramWithArgumentBuffer(
           [NSString stringWithFormat:@"newComputePipelineStateWithDescriptor: %@",
                                      [error localizedDescription]];
       return absl::InternalError([error_string UTF8String]);
+    }
+    {
+      std::lock_guard<std::mutex> lock(PipelineCacheMutex());
+      PipelineCacheMap()[key] = CachedPipelineEntry{*program, function};
     }
     return absl::OkStatus();
   } else {
