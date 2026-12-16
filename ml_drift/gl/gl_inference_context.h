@@ -91,6 +91,8 @@ class GlInferenceContext {
   const std::vector<ValueId>& GetOutputIds() const { return output_ids_; }
 
  private:
+  friend class GlInferenceContextTestPeer;
+
   absl::Status Encode(
       flatbuffers::Offset<ml_drift::data::GpuModel> gpu_model_fb,
       flatbuffers::FlatBufferBuilder* builder,
@@ -106,15 +108,19 @@ class GlInferenceContext {
 
   void InitBarriers();
 
-  // performance hacks
-  bool need_flush_ = false;
+  struct ExecutionHints {
+    bool need_flush = false;
 
-  bool flush_periodically_ = false;
-  int flush_period_ = 1;
+    bool flush_periodically = false;
+    int flush_period = 1;
 
-  // add GL_TEXTURE_FETCH_BARRIER_BIT for TensorStorageType::BUFFER
-  // bug on some mali devices(?), see for more details
-  bool add_texture_fetch_barrier_for_buffer_ = false;
+    // add GL_TEXTURE_FETCH_BARRIER_BIT for TensorStorageType::BUFFER
+    // bug on some mali devices(?), see for more details
+    bool add_texture_fetch_barrier_for_buffer = false;
+
+    void Init(const GpuInfo& gpu_info);
+  };
+  ExecutionHints execution_hints_;
 
   // Directly mapped nodes from graph, but some of them "inactive" due
   //  to fusion (inactive = fused).

@@ -53,6 +53,45 @@
 namespace ml_drift {
 namespace gl {
 
+void GlInferenceContext::ExecutionHints::Init(const GpuInfo& gpu_info) {
+  if (gpu_info.IsMali()) {
+    need_flush = true;
+    flush_periodically = true;
+    flush_period = 24;
+  }
+  if (gpu_info.IsPowerVR()) {
+    need_flush = true;
+  }
+  if (gpu_info.IsAdreno() &&
+      gpu_info.adreno_info.generation <= AdrenoInfo::Generation::kGen6) {
+    // Adreno620 or lower devices have smaller GPU buffer.
+    // (Adreno506 could crash with OOM in streaming use cases without periodic
+    // flush.)
+    need_flush = true;
+    flush_periodically = true;
+    if (gpu_info.adreno_info.generation <= AdrenoInfo::Generation::kGen5) {
+      // Fails without `flush_period = 1` on Adreno 506, Compiler E031.37.12.06
+      // (Others, like Adreno 505, 509, 512, could be affected too.)
+      flush_period = 1;
+    } else {
+      flush_period = 16;
+    }
+  }
+
+  if (gpu_info.IsMali() &&
+      (gpu_info.mali_info.IsMidgard() || gpu_info.mali_info.IsBifrost())) {
+    // maybe clarify driver versions,
+    // definitely fails on this:
+    //   1) Mali-G72
+    //   v1.r38p1-01bet0-mbs2v41_0.49c562ebe5faf1a47d2b8e7043cf01b0
+    //   2) Mali-G76
+    //   v1.r32p1-01bet2-mbs2v39_0.131801e953429f661ecce1d5e1d2b3ef
+    //   3) Mali-G52
+    //   v1.r32p1-01eac0.fc49d6bd800ecb1492a1f77284a4d178
+    add_texture_fetch_barrier_for_buffer = true;
+  }
+}
+
 void GlInferenceContext::CopyFromGpuModel(GpuModel* gpu_model) {
   for (const auto& input : gpu_model->input_ids_and_refs) {
     input_ids_.push_back(input.first);
@@ -97,42 +136,7 @@ absl::Status GlInferenceContext::InitFromGpuModel(
     ABSL_RETURN_IF_ERROR(node.gl_operation.InitArgs(gpu_info));
   }
 
-  if (gpu_info.IsMali()) {
-    need_flush_ = true;
-    flush_periodically_ = true;
-    flush_period_ = 24;
-  }
-  if (gpu_info.IsPowerVR()) {
-    need_flush_ = true;
-  }
-  if (gpu_info.IsAdreno() &&
-      gpu_info.adreno_info.generation <= AdrenoInfo::Generation::kGen6) {
-    // Adreno620 or lower devices have smaller GPU buffer.
-    // (Adreno506 could crash with OOM in streaming use cases without periodic
-    // flush.)
-    need_flush_ = true;
-    flush_periodically_ = true;
-    if (gpu_info.adreno_info.generation <= AdrenoInfo::Generation::kGen5) {
-      // Fails without `flush_period_ = 1` on Adreno 506, Compiler E031.37.12.06
-      // (Others, like Adreno 505, 509, 512, could be affected too.)
-      flush_period_ = 1;
-    } else {
-      flush_period_ = 16;
-    }
-  }
-
-  if (gpu_info.IsMali() &&
-      (gpu_info.mali_info.IsMidgard() || gpu_info.mali_info.IsBifrost())) {
-    // maybe clarify driver versions,
-    // definitely fails on this:
-    //   1) Mali-G72
-    //   v1.r38p1-01bet0-mbs2v41_0.49c562ebe5faf1a47d2b8e7043cf01b0
-    //   2) Mali-G76
-    //   v1.r32p1-01bet2-mbs2v39_0.131801e953429f661ecce1d5e1d2b3ef
-    //   3) Mali-G52
-    //   v1.r32p1-01eac0.fc49d6bd800ecb1492a1f77284a4d178
-    add_texture_fetch_barrier_for_buffer_ = true;
-  }
+  execution_hints_.Init(gpu_info);
 
   ABSL_RETURN_IF_ERROR(BindMemoryToOperations());
   ABSL_RETURN_IF_ERROR(Compile(gpu_info));
@@ -165,14 +169,7 @@ absl::Status GlInferenceContext::RestoreDeserialized(
   auto decoded_fb = data::GetInferenceContext(serialized_model.data());
   ABSL_RETURN_IF_ERROR(Decode(gpu_info, decoded_fb));
 
-  if (gpu_info.IsMali()) {
-    need_flush_ = true;
-    flush_periodically_ = true;
-    flush_period_ = 24;
-  }
-  if (gpu_info.IsPowerVR()) {
-    need_flush_ = true;
-  }
+  execution_hints_.Init(gpu_info);
 
   ABSL_RETURN_IF_ERROR(BindMemoryToOperations());
 
@@ -301,7 +298,7 @@ void GlInferenceContext::InitBarriers() {
     const auto storage_type = GetTensor(id)->GetDescriptor().GetStorageType();
     if (storage_type == TensorStorageType::kBuffer) {
       in_barrier_ = in_barrier_ | GL_SHADER_STORAGE_BARRIER_BIT;
-      if (add_texture_fetch_barrier_for_buffer_) {
+      if (execution_hints_.add_texture_fetch_barrier_for_buffer) {
         in_barrier_ = in_barrier_ | GL_TEXTURE_FETCH_BARRIER_BIT;
       }
     } else if (storage_type == TensorStorageType::kTexture2D ||
@@ -323,7 +320,7 @@ void GlInferenceContext::InitBarriers() {
       const auto storage_type = GetTensor(id)->GetDescriptor().GetStorageType();
       if (storage_type == TensorStorageType::kBuffer) {
         barriers_[i] = barriers_[i] | GL_SHADER_STORAGE_BARRIER_BIT;
-        if (add_texture_fetch_barrier_for_buffer_) {
+        if (execution_hints_.add_texture_fetch_barrier_for_buffer) {
           barriers_[i] = barriers_[i] | GL_TEXTURE_FETCH_BARRIER_BIT;
         }
       } else if (storage_type == TensorStorageType::kTexture2D ||
@@ -347,11 +344,12 @@ absl::Status GlInferenceContext::AddToQueue() {
     auto& node = nodes_[i];
     ABSL_RETURN_IF_ERROR(node.gl_operation.AddToQueue());
     glMemoryBarrier(barriers_[i]);
-    if (flush_periodically_ && i % flush_period_ == 0) {
+    if (execution_hints_.flush_periodically &&
+        i % execution_hints_.flush_period == 0) {
       glFlush();
     }
   }
-  if (need_flush_) {
+  if (execution_hints_.need_flush) {
     glFlush();
   }
 

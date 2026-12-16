@@ -193,6 +193,27 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "gl_inference_context_test",
+    srcs = ["gl_inference_context_test.cc"],
+    tags = mld_gpu_full_tests_tags(),
+    deps = [
+        ":gl_inference_context",
+        ":portable",
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_util",
+        "//ml_drift/common:model",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/task:tensor_desc",
+        "//ml_drift/gl/testing:gl_test",
+    ] + GL_TEST_DEPS,
+)
+
 flatbuffer_cc_library(
     name = "gl_inference_context_cc_fbs",
     srcs = ["gl_inference_context.fbs"],
