@@ -673,7 +673,7 @@ class GpuModelBuilder {
       const TensorHandle* biases);
 
   TensorHandle ConcatInternal(const std::vector<TensorHandle>& srcs, Axis axis);
-  BHWC GetOutputShapeConcat(const std::vector<TensorHandle>& srcs, Axis axis);
+  BHWDC GetOutputShapeConcat(const std::vector<TensorHandle>& srcs, Axis axis);
 
   void Split(const TensorHandle& src, Axis axis,
              std::vector<TensorHandle>* dsts);
