@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -261,6 +262,214 @@ TEST(ParseSystemFunction, TestSubGroupShuffleDown) {
   ABSL_ASSERT_OK(PerformSystemFunction(gpu_info, "SubGroupShuffleDown", {"a", "4u"},
                                   {}, &result));
   EXPECT_EQ(result, "subgroupShuffleDown(a, 4u)");
+}
+
+namespace {
+
+GpuInfo MakeGpu(GpuApi api, GpuVendor vendor, bool webgpu_fp16 = false) {
+  GpuInfo info;
+  info.gpu_api = api;
+  info.vendor = vendor;
+  info.webgpu_info.supports_fp16 = webgpu_fp16;
+  return info;
+}
+
+// Expands all nested `ucl::Func<...>(...)` calls innermost-first to verify
+// every emitted snippet lowers cleanly on the target API.
+absl::Status ExpandAllUcl(const GpuInfo& gpu_info, std::string* code) {
+  while (true) {
+    const size_t pos = code->rfind("ucl::");
+    if (pos == std::string::npos) return absl::OkStatus();
+    const size_t name_start = pos + 5;
+    size_t cur = name_start;
+    while (cur < code->size() && (*code)[cur] != '<' && (*code)[cur] != '(') {
+      ++cur;
+    }
+    const std::string name = code->substr(name_start, cur - name_start);
+    std::vector<std::string> targs;
+    if (cur < code->size() && (*code)[cur] == '<') {
+      size_t close_t = 0;
+      absl::Status st = ParseArguments(*code, cur, &close_t, &targs);
+      if (!st.ok()) return st;
+      cur = close_t + 1;
+    }
+    std::vector<std::string> args;
+    size_t close_a = 0;
+    absl::Status st = ParseArguments(*code, cur, &close_a, &args);
+    if (!st.ok()) return st;
+    std::string replacement;
+    st = PerformSystemFunction(gpu_info, name, args, targs, &replacement);
+    if (!st.ok()) return st;
+    code->replace(pos, close_a - pos + 1, replacement);
+  }
+}
+
+}  // namespace
+
+TEST(ParseSystemFunction, TestU32x4ToS8x16AsVec4x4) {
+  using ::testing::HasSubstr;
+  std::string result;
+  const std::vector<std::string> args = {"w", "r0", "r1", "r2", "r3"};
+  EXPECT_EQ(
+      PerformSystemFunction(GpuInfo(), "U32x4ToS8x16AsVec4x4", {}, {}, &result),
+      absl::NotFoundError("U32x4ToS8x16AsVec4x4 must have 1 template argument "
+                          "and 5 arguments"));
+  EXPECT_FALSE(PerformSystemFunction(GpuInfo(), "U32x4ToS8x16AsVec4x4", args,
+                                     {"invalid_type"}, &result)
+                   .ok());
+
+  // Adreno OpenCL FP16 uses 0x6400 exponent placement with -1152.0f bias.
+  ABSL_ASSERT_OK(
+      PerformSystemFunction(MakeGpu(GpuApi::kOpenCl, GpuVendor::kQualcomm),
+                            "U32x4ToS8x16AsVec4x4", args, {"half"}, &result));
+  EXPECT_THAT(result, HasSubstr("0x64006400u"));
+  EXPECT_THAT(result, HasSubstr("1152.0f"));
+
+  // Other OpenCL/Metal targets (and Adreno FP32) flip the sign bit via char4.
+  for (const auto& [gpu, scalar] : std::vector<std::pair<GpuInfo, std::string>>{
+           {MakeGpu(GpuApi::kMetal, GpuVendor::kApple), "half"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kMali), "half"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kPowerVR), "half"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kQualcomm), "float"},
+       }) {
+    ABSL_ASSERT_OK(PerformSystemFunction(gpu, "U32x4ToS8x16AsVec4x4", args, {scalar},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("0x80808080u"));
+    EXPECT_THAT(result, HasSubstr("char4"));
+  }
+
+  // Vulkan, OpenGL ES, and WebGPU use the portable shift/mask path.
+  for (GpuApi api : {GpuApi::kVulkan, GpuApi::kOpenGl, GpuApi::kWebGpu}) {
+    ABSL_ASSERT_OK(PerformSystemFunction(MakeGpu(api, GpuVendor::kQualcomm),
+                                    "U32x4ToS8x16AsVec4x4", args, {"half"},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("& 255u) - ucl::Init<half>(128.0f)"));
+  }
+}
+
+TEST(ParseSystemFunction, TestU32x2ToS4x16AsVec4x4) {
+  using ::testing::HasSubstr;
+  std::string result;
+  const std::vector<std::string> args = {"w", "r0", "r1", "r2", "r3"};
+  EXPECT_EQ(
+      PerformSystemFunction(GpuInfo(), "U32x2ToS4x16AsVec4x4", {}, {}, &result),
+      absl::NotFoundError("U32x2ToS4x16AsVec4x4 must have 1 template argument "
+                          "and 5 arguments"));
+  EXPECT_FALSE(PerformSystemFunction(GpuInfo(), "U32x2ToS4x16AsVec4x4", args,
+                                     {"invalid_type"}, &result)
+                   .ok());
+
+  // Apple Metal/OpenCL FP16 uses uchar4 byte-packing + fma.
+  for (GpuApi api : {GpuApi::kMetal, GpuApi::kOpenCl}) {
+    ABSL_ASSERT_OK(PerformSystemFunction(MakeGpu(api, GpuVendor::kApple),
+                                    "U32x2ToS4x16AsVec4x4", args, {"half"},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("0xFF0FFF0Fu"));
+    EXPECT_THAT(result, HasSubstr("1032.0f"));
+    EXPECT_THAT(result, HasSubstr("-72.0f"));
+  }
+
+  // Adreno/Mali/PowerVR OpenCL FP16 uses 0x6400 (-1032) and 0x5400 (-72).
+  for (GpuVendor vendor :
+       {GpuVendor::kQualcomm, GpuVendor::kMali, GpuVendor::kPowerVR}) {
+    ABSL_ASSERT_OK(PerformSystemFunction(MakeGpu(GpuApi::kOpenCl, vendor),
+                                    "U32x2ToS4x16AsVec4x4", args, {"half"},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("0x64006400u"));
+    EXPECT_THAT(result, HasSubstr("0x54005400u"));
+    EXPECT_THAT(result, HasSubstr("72.0f"));
+  }
+
+  // FP32 and non-Metal/OpenCL APIs fall back to portable shift/mask.
+  for (const auto& [gpu, scalar] : std::vector<std::pair<GpuInfo, std::string>>{
+           {MakeGpu(GpuApi::kMetal, GpuVendor::kApple), "float"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kQualcomm), "float"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kNvidia), "half"},
+           {MakeGpu(GpuApi::kVulkan, GpuVendor::kMali), "half"},
+           {MakeGpu(GpuApi::kOpenGl, GpuVendor::kQualcomm), "half"},
+           {MakeGpu(GpuApi::kWebGpu, GpuVendor::kApple), "half"},
+       }) {
+    ABSL_ASSERT_OK(PerformSystemFunction(gpu, "U32x2ToS4x16AsVec4x4", args, {scalar},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("& 15u) - ucl::Init<" + scalar + ">(8.0f)"));
+  }
+}
+
+TEST(ParseSystemFunction, TestU32x1ToS2x16AsVec4x4) {
+  using ::testing::HasSubstr;
+  std::string result;
+  const std::vector<std::string> args = {"w", "r0", "r1", "r2", "r3"};
+  EXPECT_EQ(
+      PerformSystemFunction(GpuInfo(), "U32x1ToS2x16AsVec4x4", {}, {}, &result),
+      absl::NotFoundError("U32x1ToS2x16AsVec4x4 must have 1 template argument "
+                          "and 5 arguments"));
+  EXPECT_FALSE(PerformSystemFunction(GpuInfo(), "U32x1ToS2x16AsVec4x4", args,
+                                     {"invalid_type"}, &result)
+                   .ok());
+
+  // Apple Metal/OpenCL and Mali OpenCL FP16 use 0x5C006400u + half4 fma.
+  for (const GpuInfo& gpu : {
+           MakeGpu(GpuApi::kMetal, GpuVendor::kApple),
+           MakeGpu(GpuApi::kOpenCl, GpuVendor::kApple),
+           MakeGpu(GpuApi::kOpenCl, GpuVendor::kMali),
+       }) {
+    ABSL_ASSERT_OK(PerformSystemFunction(gpu, "U32x1ToS2x16AsVec4x4", args, {"half"},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("0x5C006400u"));
+    EXPECT_THAT(result, HasSubstr("-1026.0f, -258.0f, -66.0f, -18.0f"));
+  }
+
+  // Adreno/PowerVR OpenCL FP16 uses 4 exponent bands (0x6400..0x4C00).
+  for (GpuVendor vendor : {GpuVendor::kQualcomm, GpuVendor::kPowerVR}) {
+    ABSL_ASSERT_OK(PerformSystemFunction(MakeGpu(GpuApi::kOpenCl, vendor),
+                                    "U32x1ToS2x16AsVec4x4", args, {"half"},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("0x64006400u"));
+    EXPECT_THAT(result, HasSubstr("0x5C005C00u"));
+    EXPECT_THAT(result, HasSubstr("0x54005400u"));
+    EXPECT_THAT(result, HasSubstr("0x4C004C00u"));
+  }
+
+  // FP32 and non-Metal/OpenCL APIs fall back to portable shift/mask.
+  for (const auto& [gpu, scalar] : std::vector<std::pair<GpuInfo, std::string>>{
+           {MakeGpu(GpuApi::kMetal, GpuVendor::kApple), "float"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kMali), "float"},
+           {MakeGpu(GpuApi::kOpenCl, GpuVendor::kNvidia), "half"},
+           {MakeGpu(GpuApi::kVulkan, GpuVendor::kQualcomm), "half"},
+           {MakeGpu(GpuApi::kOpenGl, GpuVendor::kMali), "half"},
+           {MakeGpu(GpuApi::kWebGpu, GpuVendor::kApple), "half"},
+       }) {
+    ABSL_ASSERT_OK(PerformSystemFunction(gpu, "U32x1ToS2x16AsVec4x4", args, {scalar},
+                                    &result));
+    EXPECT_THAT(result, HasSubstr("& 3u) - ucl::Init<" + scalar + ">(2.0f)"));
+  }
+}
+
+TEST(ParseSystemFunction, TestSignedUnpackNestedUclLowersOnAllApis) {
+  const std::vector<GpuInfo> gpus = {
+      MakeGpu(GpuApi::kOpenCl, GpuVendor::kQualcomm),
+      MakeGpu(GpuApi::kOpenCl, GpuVendor::kMali),
+      MakeGpu(GpuApi::kOpenCl, GpuVendor::kPowerVR),
+      MakeGpu(GpuApi::kOpenCl, GpuVendor::kApple),
+      MakeGpu(GpuApi::kOpenCl, GpuVendor::kNvidia),
+      MakeGpu(GpuApi::kMetal, GpuVendor::kApple),
+      MakeGpu(GpuApi::kVulkan, GpuVendor::kQualcomm),
+      MakeGpu(GpuApi::kOpenGl, GpuVendor::kQualcomm),
+      MakeGpu(GpuApi::kWebGpu, GpuVendor::kApple, /*webgpu_fp16=*/false),
+      MakeGpu(GpuApi::kWebGpu, GpuVendor::kApple, /*webgpu_fp16=*/true),
+  };
+  const std::vector<std::string> args = {"w", "r0", "r1", "r2", "r3"};
+  for (const char* fn : {"U32x4ToS8x16AsVec4x4", "U32x2ToS4x16AsVec4x4",
+                         "U32x1ToS2x16AsVec4x4"}) {
+    for (const char* scalar : {"half", "float"}) {
+      for (const GpuInfo& gpu : gpus) {
+        std::string code;
+        ABSL_ASSERT_OK(PerformSystemFunction(gpu, fn, args, {scalar}, &code));
+        ABSL_ASSERT_OK(ExpandAllUcl(gpu, &code)) << fn << "<" << scalar << ">";
+        EXPECT_EQ(code.find("ucl::"), std::string::npos) << code;
+      }
+    }
+  }
 }
 
 }  // namespace ml_drift

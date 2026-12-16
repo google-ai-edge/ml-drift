@@ -648,6 +648,247 @@ absl::Status PerformSubGroupShuffleDownSelector(
   }
 }
 
+// Unpacks 16 bias-shifted uint8 values ([0, 255] -> [-128, 127]) into four
+// vec4<$0> outputs. Adreno OpenCL FP16 inserts bytes into 0x6400 (1024.0h,
+// ULP=1) and subtracts 1152.0h; other OpenCL/Metal targets flip the sign bit.
+absl::Status PerformU32x4ToS8x16AsVec4x4(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (template_args.size() != 1 || args.size() != 5) {
+    return absl::NotFoundError(
+        "U32x4ToS8x16AsVec4x4 must have 1 template argument and 5 "
+        "arguments");
+  }
+  int type_size = 0;
+  DataType type;
+  ABSL_RETURN_IF_ERROR(
+      DataTypeFromTemplateArg(template_args[0], &type, &type_size));
+  if (type == DataType::kFloat16 && gpu_info.IsApiOpenCl() &&
+      gpu_info.IsAdreno()) {
+    *result = R"(
+  {
+    half2 _ucl_b = ucl::Init<half2>(1152.0f);
+    uint _ucl_u = $1.x;
+    half2 _ucl_ev = ucl::Reinterpret<uint, half2>((_ucl_u & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    half2 _ucl_od = ucl::Reinterpret<uint, half2>(((_ucl_u >> 8u) & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    $2 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_u = $1.y;
+    _ucl_ev = ucl::Reinterpret<uint, half2>((_ucl_u & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    _ucl_od = ucl::Reinterpret<uint, half2>(((_ucl_u >> 8u) & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    $3 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_u = $1.z;
+    _ucl_ev = ucl::Reinterpret<uint, half2>((_ucl_u & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    _ucl_od = ucl::Reinterpret<uint, half2>(((_ucl_u >> 8u) & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    $4 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_u = $1.w;
+    _ucl_ev = ucl::Reinterpret<uint, half2>((_ucl_u & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    _ucl_od = ucl::Reinterpret<uint, half2>(((_ucl_u >> 8u) & 0x00FF00FFu) | 0x64006400u) - _ucl_b;
+    $5 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+  }
+)";
+  } else if (gpu_info.IsApiMetal() || gpu_info.IsApiOpenCl()) {
+    *result = R"(
+  $2 = ucl::Convert<$04>(ucl::Reinterpret<uint, char4>($1.x ^ 0x80808080u));
+  $3 = ucl::Convert<$04>(ucl::Reinterpret<uint, char4>($1.y ^ 0x80808080u));
+  $4 = ucl::Convert<$04>(ucl::Reinterpret<uint, char4>($1.z ^ 0x80808080u));
+  $5 = ucl::Convert<$04>(ucl::Reinterpret<uint, char4>($1.w ^ 0x80808080u));
+)";
+  } else {
+    *result = R"(
+  $2.x = ucl::Convert<$0>(($1.x) & 255u) - ucl::Init<$0>(128.0f);
+  $2.y = ucl::Convert<$0>(($1.x >>  8u) & 255u) - ucl::Init<$0>(128.0f);
+  $2.z = ucl::Convert<$0>(($1.x >> 16u) & 255u) - ucl::Init<$0>(128.0f);
+  $2.w = ucl::Convert<$0>(($1.x >> 24u) & 255u) - ucl::Init<$0>(128.0f);
+  $3.x = ucl::Convert<$0>(($1.y) & 255u) - ucl::Init<$0>(128.0f);
+  $3.y = ucl::Convert<$0>(($1.y >>  8u) & 255u) - ucl::Init<$0>(128.0f);
+  $3.z = ucl::Convert<$0>(($1.y >> 16u) & 255u) - ucl::Init<$0>(128.0f);
+  $3.w = ucl::Convert<$0>(($1.y >> 24u) & 255u) - ucl::Init<$0>(128.0f);
+  $4.x = ucl::Convert<$0>(($1.z) & 255u) - ucl::Init<$0>(128.0f);
+  $4.y = ucl::Convert<$0>(($1.z >>  8u) & 255u) - ucl::Init<$0>(128.0f);
+  $4.z = ucl::Convert<$0>(($1.z >> 16u) & 255u) - ucl::Init<$0>(128.0f);
+  $4.w = ucl::Convert<$0>(($1.z >> 24u) & 255u) - ucl::Init<$0>(128.0f);
+  $5.x = ucl::Convert<$0>(($1.w) & 255u) - ucl::Init<$0>(128.0f);
+  $5.y = ucl::Convert<$0>(($1.w >>  8u) & 255u) - ucl::Init<$0>(128.0f);
+  $5.z = ucl::Convert<$0>(($1.w >> 16u) & 255u) - ucl::Init<$0>(128.0f);
+  $5.w = ucl::Convert<$0>(($1.w >> 24u) & 255u) - ucl::Init<$0>(128.0f);
+)";
+  }
+  *result = absl::Substitute(*result, template_args[0], args[0], args[1],
+                             args[2], args[3], args[4]);
+  return absl::OkStatus();
+}
+
+// Unpacks 16 bias-shifted uint4 values ([0, 15] -> [-8, 7]) into four vec4<$0>
+// outputs using exact IEEE-754 FP16 exponent placement (0x6400=1024,
+// 0x5400=64) on supported Metal/OpenCL GPUs.
+absl::Status PerformU32x2ToS4x16AsVec4x4(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (template_args.size() != 1 || args.size() != 5) {
+    return absl::NotFoundError(
+        "U32x2ToS4x16AsVec4x4 must have 1 template argument and 5 "
+        "arguments");
+  }
+  int type_size = 0;
+  DataType type;
+  ABSL_RETURN_IF_ERROR(
+      DataTypeFromTemplateArg(template_args[0], &type, &type_size));
+  if (type == DataType::kFloat16 && gpu_info.IsApple() &&
+      (gpu_info.IsApiMetal() || gpu_info.IsApiOpenCl())) {
+    *result = R"(
+  {
+    uchar4 _ucl_bx = ucl::Reinterpret<uint, uchar4>($1.x);
+    uchar4 _ucl_by = ucl::Reinterpret<uint, uchar4>($1.y);
+    uchar4 _ucl_e = ucl::Reinterpret<uint, uchar4>(0x64006400u);
+    half2 _ucl_b0 = ucl::Init<half2>(1032.0f);
+    half2 _ucl_sc = ucl::Init<half2>(0.0625f);
+    half2 _ucl_b1 = ucl::Init<half2>(-72.0f);
+    uint _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_bx.x, _ucl_e.y, _ucl_bx.y, _ucl_e.y));
+    half2 _ucl_ev = ucl::Reinterpret<uint, half2>(_ucl_t & 0xFF0FFF0Fu) - _ucl_b0;
+    half2 _ucl_od = fma(ucl::Reinterpret<uint, half2>(_ucl_t & 0xFFF0FFF0u), _ucl_sc, _ucl_b1);
+    $2 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_bx.z, _ucl_e.y, _ucl_bx.w, _ucl_e.y));
+    _ucl_ev = ucl::Reinterpret<uint, half2>(_ucl_t & 0xFF0FFF0Fu) - _ucl_b0;
+    _ucl_od = fma(ucl::Reinterpret<uint, half2>(_ucl_t & 0xFFF0FFF0u), _ucl_sc, _ucl_b1);
+    $3 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_by.x, _ucl_e.y, _ucl_by.y, _ucl_e.y));
+    _ucl_ev = ucl::Reinterpret<uint, half2>(_ucl_t & 0xFF0FFF0Fu) - _ucl_b0;
+    _ucl_od = fma(ucl::Reinterpret<uint, half2>(_ucl_t & 0xFFF0FFF0u), _ucl_sc, _ucl_b1);
+    $4 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_by.z, _ucl_e.y, _ucl_by.w, _ucl_e.y));
+    _ucl_ev = ucl::Reinterpret<uint, half2>(_ucl_t & 0xFF0FFF0Fu) - _ucl_b0;
+    _ucl_od = fma(ucl::Reinterpret<uint, half2>(_ucl_t & 0xFFF0FFF0u), _ucl_sc, _ucl_b1);
+    $5 = ucl::Init<half4>(_ucl_ev.x, _ucl_od.x, _ucl_ev.y, _ucl_od.y);
+  }
+)";
+  } else if (type == DataType::kFloat16 && gpu_info.IsApiOpenCl() &&
+             (gpu_info.IsAdreno() || gpu_info.IsMali() ||
+              gpu_info.IsPowerVR())) {
+    *result = R"(
+  {
+    uint _ucl_w = $1.x;
+    uint _ucl_wh = _ucl_w >> 8u;
+    half2 _ucl_a0 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x000F000Fu) | 0x64006400u) - ucl::Init<half2>(1032.0f);
+    half2 _ucl_a1 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x00F000F0u) | 0x54005400u) - ucl::Init<half2>(72.0f);
+    half2 _ucl_a2 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x000F000Fu) | 0x64006400u) - ucl::Init<half2>(1032.0f);
+    half2 _ucl_a3 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x00F000F0u) | 0x54005400u) - ucl::Init<half2>(72.0f);
+    $2 = ucl::Init<half4>(_ucl_a0.x, _ucl_a1.x, _ucl_a2.x, _ucl_a3.x);
+    $3 = ucl::Init<half4>(_ucl_a0.y, _ucl_a1.y, _ucl_a2.y, _ucl_a3.y);
+    _ucl_w = $1.y;
+    _ucl_wh = _ucl_w >> 8u;
+    _ucl_a0 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x000F000Fu) | 0x64006400u) - ucl::Init<half2>(1032.0f);
+    _ucl_a1 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x00F000F0u) | 0x54005400u) - ucl::Init<half2>(72.0f);
+    _ucl_a2 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x000F000Fu) | 0x64006400u) - ucl::Init<half2>(1032.0f);
+    _ucl_a3 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x00F000F0u) | 0x54005400u) - ucl::Init<half2>(72.0f);
+    $4 = ucl::Init<half4>(_ucl_a0.x, _ucl_a1.x, _ucl_a2.x, _ucl_a3.x);
+    $5 = ucl::Init<half4>(_ucl_a0.y, _ucl_a1.y, _ucl_a2.y, _ucl_a3.y);
+  }
+)";
+  } else {
+    *result = R"(
+  $2.x = ucl::Convert<$0>(($1.x) & 15u) - ucl::Init<$0>(8.0f);
+  $2.y = ucl::Convert<$0>(($1.x >>  4u) & 15u) - ucl::Init<$0>(8.0f);
+  $2.z = ucl::Convert<$0>(($1.x >>  8u) & 15u) - ucl::Init<$0>(8.0f);
+  $2.w = ucl::Convert<$0>(($1.x >> 12u) & 15u) - ucl::Init<$0>(8.0f);
+  $3.x = ucl::Convert<$0>(($1.x >> 16u) & 15u) - ucl::Init<$0>(8.0f);
+  $3.y = ucl::Convert<$0>(($1.x >> 20u) & 15u) - ucl::Init<$0>(8.0f);
+  $3.z = ucl::Convert<$0>(($1.x >> 24u) & 15u) - ucl::Init<$0>(8.0f);
+  $3.w = ucl::Convert<$0>(($1.x >> 28u) & 15u) - ucl::Init<$0>(8.0f);
+  $4.x = ucl::Convert<$0>(($1.y) & 15u) - ucl::Init<$0>(8.0f);
+  $4.y = ucl::Convert<$0>(($1.y >>  4u) & 15u) - ucl::Init<$0>(8.0f);
+  $4.z = ucl::Convert<$0>(($1.y >>  8u) & 15u) - ucl::Init<$0>(8.0f);
+  $4.w = ucl::Convert<$0>(($1.y >> 12u) & 15u) - ucl::Init<$0>(8.0f);
+  $5.x = ucl::Convert<$0>(($1.y >> 16u) & 15u) - ucl::Init<$0>(8.0f);
+  $5.y = ucl::Convert<$0>(($1.y >> 20u) & 15u) - ucl::Init<$0>(8.0f);
+  $5.z = ucl::Convert<$0>(($1.y >> 24u) & 15u) - ucl::Init<$0>(8.0f);
+  $5.w = ucl::Convert<$0>(($1.y >> 28u) & 15u) - ucl::Init<$0>(8.0f);
+)";
+  }
+  *result = absl::Substitute(*result, template_args[0], args[0], args[1],
+                             args[2], args[3], args[4]);
+  return absl::OkStatus();
+}
+
+// Unpacks 16 bias-shifted uint2 values ([0, 3] -> [-2, 1]) into four vec4<$0>
+// outputs using exact IEEE-754 FP16 exponent placement (0x6400=1024,
+// 0x5C00=256, 0x5400=64, 0x4C00=16) on supported Metal/OpenCL GPUs.
+absl::Status PerformU32x1ToS2x16AsVec4x4(
+    const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
+    const std::vector<std::string>& args, std::string* result) {
+  if (template_args.size() != 1 || args.size() != 5) {
+    return absl::NotFoundError(
+        "U32x1ToS2x16AsVec4x4 must have 1 template argument and 5 "
+        "arguments");
+  }
+  int type_size = 0;
+  DataType type;
+  ABSL_RETURN_IF_ERROR(
+      DataTypeFromTemplateArg(template_args[0], &type, &type_size));
+  if (type == DataType::kFloat16 &&
+      ((gpu_info.IsApple() &&
+        (gpu_info.IsApiMetal() || gpu_info.IsApiOpenCl())) ||
+       (gpu_info.IsApiOpenCl() && gpu_info.IsMali()))) {
+    *result = R"(
+  {
+    uchar4 _ucl_b = ucl::Reinterpret<uint, uchar4>($1);
+    uchar4 _ucl_e = ucl::Reinterpret<uint, uchar4>(0x5C006400u);
+    half4 _ucl_sc = ucl::Init<half4>(1.0f, 1.0f, 0.0625f, 0.0625f);
+    half4 _ucl_bi = ucl::Init<half4>(-1026.0f, -258.0f, -66.0f, -18.0f);
+    uint _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_b.x, _ucl_e.y, _ucl_b.x, _ucl_e.w));
+    $2 = fma(ucl::Reinterpret<uint2, half4>(ucl::Init<uint2>(_ucl_t & 0xFF0CFF03u, _ucl_t & 0xFFC0FF30u)), _ucl_sc, _ucl_bi);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_b.y, _ucl_e.y, _ucl_b.y, _ucl_e.w));
+    $3 = fma(ucl::Reinterpret<uint2, half4>(ucl::Init<uint2>(_ucl_t & 0xFF0CFF03u, _ucl_t & 0xFFC0FF30u)), _ucl_sc, _ucl_bi);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_b.z, _ucl_e.y, _ucl_b.z, _ucl_e.w));
+    $4 = fma(ucl::Reinterpret<uint2, half4>(ucl::Init<uint2>(_ucl_t & 0xFF0CFF03u, _ucl_t & 0xFFC0FF30u)), _ucl_sc, _ucl_bi);
+    _ucl_t = ucl::Reinterpret<uchar4, uint>(ucl::Init<uchar4>(_ucl_b.w, _ucl_e.y, _ucl_b.w, _ucl_e.w));
+    $5 = fma(ucl::Reinterpret<uint2, half4>(ucl::Init<uint2>(_ucl_t & 0xFF0CFF03u, _ucl_t & 0xFFC0FF30u)), _ucl_sc, _ucl_bi);
+  }
+)";
+  } else if (type == DataType::kFloat16 && gpu_info.IsApiOpenCl() &&
+             (gpu_info.IsAdreno() || gpu_info.IsPowerVR())) {
+    *result = R"(
+  {
+    uint _ucl_w = $1;
+    uint _ucl_wh = _ucl_w >> 8u;
+    half2 _ucl_a0 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x00030003u) | 0x64006400u) - ucl::Init<half2>(1026.0f);
+    half2 _ucl_a1 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x000C000Cu) | 0x5C005C00u) - ucl::Init<half2>(258.0f);
+    half2 _ucl_a2 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x00300030u) | 0x54005400u) - ucl::Init<half2>(66.0f);
+    half2 _ucl_a3 = ucl::Reinterpret<uint, half2>((_ucl_w & 0x00C000C0u) | 0x4C004C00u) - ucl::Init<half2>(18.0f);
+    $2 = ucl::Init<half4>(_ucl_a0.x, _ucl_a1.x, _ucl_a2.x, _ucl_a3.x);
+    $4 = ucl::Init<half4>(_ucl_a0.y, _ucl_a1.y, _ucl_a2.y, _ucl_a3.y);
+    _ucl_a0 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x00030003u) | 0x64006400u) - ucl::Init<half2>(1026.0f);
+    _ucl_a1 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x000C000Cu) | 0x5C005C00u) - ucl::Init<half2>(258.0f);
+    _ucl_a2 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x00300030u) | 0x54005400u) - ucl::Init<half2>(66.0f);
+    _ucl_a3 = ucl::Reinterpret<uint, half2>((_ucl_wh & 0x00C000C0u) | 0x4C004C00u) - ucl::Init<half2>(18.0f);
+    $3 = ucl::Init<half4>(_ucl_a0.x, _ucl_a1.x, _ucl_a2.x, _ucl_a3.x);
+    $5 = ucl::Init<half4>(_ucl_a0.y, _ucl_a1.y, _ucl_a2.y, _ucl_a3.y);
+  }
+)";
+  } else {
+    *result = R"(
+  $2.x = ucl::Convert<$0>(($1) & 3u) - ucl::Init<$0>(2.0f);
+  $2.y = ucl::Convert<$0>(($1 >>  2u) & 3u) - ucl::Init<$0>(2.0f);
+  $2.z = ucl::Convert<$0>(($1 >>  4u) & 3u) - ucl::Init<$0>(2.0f);
+  $2.w = ucl::Convert<$0>(($1 >>  6u) & 3u) - ucl::Init<$0>(2.0f);
+  $3.x = ucl::Convert<$0>(($1 >>  8u) & 3u) - ucl::Init<$0>(2.0f);
+  $3.y = ucl::Convert<$0>(($1 >> 10u) & 3u) - ucl::Init<$0>(2.0f);
+  $3.z = ucl::Convert<$0>(($1 >> 12u) & 3u) - ucl::Init<$0>(2.0f);
+  $3.w = ucl::Convert<$0>(($1 >> 14u) & 3u) - ucl::Init<$0>(2.0f);
+  $4.x = ucl::Convert<$0>(($1 >> 16u) & 3u) - ucl::Init<$0>(2.0f);
+  $4.y = ucl::Convert<$0>(($1 >> 18u) & 3u) - ucl::Init<$0>(2.0f);
+  $4.z = ucl::Convert<$0>(($1 >> 20u) & 3u) - ucl::Init<$0>(2.0f);
+  $4.w = ucl::Convert<$0>(($1 >> 22u) & 3u) - ucl::Init<$0>(2.0f);
+  $5.x = ucl::Convert<$0>(($1 >> 24u) & 3u) - ucl::Init<$0>(2.0f);
+  $5.y = ucl::Convert<$0>(($1 >> 26u) & 3u) - ucl::Init<$0>(2.0f);
+  $5.z = ucl::Convert<$0>(($1 >> 28u) & 3u) - ucl::Init<$0>(2.0f);
+  $5.w = ucl::Convert<$0>(($1 >> 30u) & 3u) - ucl::Init<$0>(2.0f);
+)";
+  }
+  *result = absl::Substitute(*result, template_args[0], args[0], args[1],
+                             args[2], args[3], args[4]);
+  return absl::OkStatus();
+}
+
 absl::Status PerformU32x4ToU8x16AsVec4x4(
     const GpuInfo& gpu_info, const std::vector<std::string>& template_args,
     const std::vector<std::string>& args, std::string* result) {
@@ -1708,12 +1949,18 @@ absl::Status PerformSystemFunction(
                                               result);
   } else if (function_name == "U32x4ToU8x16AsVec4x4") {
     return PerformU32x4ToU8x16AsVec4x4(gpu_info, template_args, args, result);
+  } else if (function_name == "U32x4ToS8x16AsVec4x4") {
+    return PerformU32x4ToS8x16AsVec4x4(gpu_info, template_args, args, result);
   } else if (function_name == "Int32x4ToInt8x16AsVec4x4") {
     return PerformInt32x4ToInt8x16AsVec4x4(template_args, args, result);
   } else if (function_name == "U32x2ToU4x16AsVec4x4") {
     return PerformU32x2ToU4x16AsVec4x4(gpu_info, template_args, args, result);
+  } else if (function_name == "U32x2ToS4x16AsVec4x4") {
+    return PerformU32x2ToS4x16AsVec4x4(gpu_info, template_args, args, result);
   } else if (function_name == "U32x1ToU2x16AsVec4x4") {
     return PerformU32x1ToU2x16AsVec4x4(gpu_info, template_args, args, result);
+  } else if (function_name == "U32x1ToS2x16AsVec4x4") {
+    return PerformU32x1ToS2x16AsVec4x4(gpu_info, template_args, args, result);
   } else if (function_name == "U16x4ToU4x16AsVec4x4") {
     return PerformU16x4ToU4x16AsVec4x4(gpu_info, template_args, args, result);
   } else if (function_name == "U8x4ToU2x16AsVec4x4") {
