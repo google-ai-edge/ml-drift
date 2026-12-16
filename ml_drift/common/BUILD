@@ -479,6 +479,21 @@ cc_library(
 )
 
 cc_test(
+    name = "gpu_model_builder_concat_test",
+    srcs = ["gpu_model_builder_concat_test.cc"],
+    linkstatic = 1,
+    deps = [
+        ":data_type",
+        ":gpu_info",
+        ":gpu_model",
+        ":gpu_model_builder",
+        ":shape",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "merge_nodes_test",
     srcs = ["merge_nodes_test.cc"],
     linkstatic = 1,

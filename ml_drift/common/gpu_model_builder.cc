@@ -3051,12 +3051,14 @@ GpuModelBuilder::TensorHandle GpuModelBuilder::ConcatInternal(
   return dst;
 }
 
-BHWC GpuModelBuilder::GetOutputShapeConcat(
+BHWDC GpuModelBuilder::GetOutputShapeConcat(
     const std::vector<GpuModelBuilder::TensorHandle>& srcs, Axis axis) {
-  BHWC dst_shape = srcs[0].tensor_desc.GetBHWCShape();
+  // Use BHWDC so that the Depth axis of rank-5 tensors is preserved. For
+  // tensors without Depth (d == 1) this is equivalent to the BHWC shape.
+  BHWDC dst_shape = srcs[0].tensor_desc.GetBHWDCShape();
   for (int i = 1; i < srcs.size(); ++i) {
     dst_shape.set(axis, dst_shape.get(axis) +
-                            srcs[i].tensor_desc.GetBHWCShape().get(axis));
+                            srcs[i].tensor_desc.GetBHWDCShape().get(axis));
   }
   return dst_shape;
 }
