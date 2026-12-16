@@ -41,10 +41,10 @@ enum class WeightsLayout {
 };
 
 struct WeightsDescription {
-  DataType type;
-  WeightsLayout layout;
+  DataType type = DataType::kUnknown;
+  WeightsLayout layout = WeightsLayout::kUnknown;
   // applicable with layouts that have OGroup.
-  int output_group_size;  // OGroup size
+  int output_group_size = 0;  // OGroup size
   std::vector<int> spatial_remap;  // optional, applicable with CustomGroups.
   // applicable with CustomGroups layout.
   std::vector<std::pair<Axis, int>> group_sizes;

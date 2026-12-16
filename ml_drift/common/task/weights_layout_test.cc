@@ -41,6 +41,16 @@ WeightsDescription CreateWeightsDescription(bool is_i4o4,
   return desc;
 }
 
+TEST(WeightsLayoutTest, DefaultInitialized) {
+  WeightsDescription desc;
+  EXPECT_EQ(desc.type, DataType::kUnknown);
+  EXPECT_EQ(desc.layout, WeightsLayout::kUnknown);
+  EXPECT_EQ(desc.output_group_size, 0);
+  EXPECT_EQ(desc.GetOutputGroupSize(), 1);
+  EXPECT_FALSE(desc.IsI4O4());
+  EXPECT_FALSE(desc.IsO4I4());
+}
+
 TEST(WeightsLayoutTest, IsOIOI4O4) {
   WeightsDescription desc;
   desc.layout = WeightsLayout::kCustomGroups;
