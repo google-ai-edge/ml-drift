@@ -37,7 +37,7 @@ class SpatialTensor : public GpuObject, public GpuSpatialTensor {
     wgpu::Buffer buffer;
     wgpu::Texture texture;
     wgpu::TextureView texture_view;
-    bool memory_owner;
+    bool memory_owner = false;
     size_t offset = 0;
   };
   SpatialTensor() = default;
@@ -104,7 +104,7 @@ class SpatialTensor : public GpuObject, public GpuSpatialTensor {
   wgpu::Buffer buffer_ = nullptr;
   wgpu::Texture texture_ = nullptr;
   wgpu::TextureView texture_view_ = nullptr;
-  bool memory_owner_;
+  bool memory_owner_ = false;
   TensorDescriptor descriptor_;
   size_t offset_ = 0;
 };
