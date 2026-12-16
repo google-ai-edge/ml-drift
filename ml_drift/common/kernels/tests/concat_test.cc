@@ -179,6 +179,23 @@ TEST_P(ConcatFloatTest, ConcatDepthBatchedBig) {
   ABSL_ASSERT_OK(ConcatDepthBatchedBigTest(*exec_env, data_type(), storage()));
 }
 
+TEST_P(ConcatFloatTest, ConcatDepthMixedLayout) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(ConcatDepthMixedLayoutTest(*exec_env, data_type(), storage()));
+}
+
+TEST_P(ConcatFloatTest, ConcatDepthBatchedMixedLayout) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      ConcatDepthBatchedMixedLayoutTest(*exec_env, data_type(), storage()));
+}
+
 TEST_P(ConcatFloatTest, ConcatChannelsBig) {
   if (!exec_env->IsStorageSupported(storage(), data_type())) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())

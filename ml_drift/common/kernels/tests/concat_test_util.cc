@@ -490,6 +490,57 @@ absl::Status ConcatDepthBatchedBigTest(TestExecutionEnvironment& env,
   return ConcatTest(env, attr, src_tensors, op_def);
 }
 
+absl::Status ConcatDepthMixedLayoutTest(TestExecutionEnvironment& env,
+                                        DataType data_type,
+                                        TensorStorageType storage) {
+  const int width = 4;
+  const int height = 5;
+  const int channels = 9;
+  ConcatAttributes attr;
+  attr.axis = Axis::kDepth;
+
+  for (const std::vector<int>& depths :
+       {std::vector<int>{1, 2, 1}, std::vector<int>{2, 1, 3}}) {
+    std::vector<Tensor5DFloat32> src_tensors(depths.size());
+    OperationDef op_def;
+    for (int i = 0; i < depths.size(); ++i) {
+      src_tensors[i] =
+          MakeSyntheticTensor(BHWDC(1, height, width, depths[i], channels));
+      const Layout layout = depths[i] > 1 ? Layout::kHWDC : Layout::kHWC;
+      op_def.src_tensors.push_back({data_type, storage, layout});
+    }
+    op_def.dst_tensors.push_back({data_type, storage, Layout::kHWDC});
+    ABSL_RETURN_IF_ERROR(ConcatTest(env, attr, src_tensors, op_def));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ConcatDepthBatchedMixedLayoutTest(TestExecutionEnvironment& env,
+                                               DataType data_type,
+                                               TensorStorageType storage) {
+  const int batch_size = 2;
+  const int width = 4;
+  const int height = 5;
+  const int channels = 9;
+  ConcatAttributes attr;
+  attr.axis = Axis::kDepth;
+
+  for (const std::vector<int>& depths :
+       {std::vector<int>{1, 2, 1}, std::vector<int>{2, 1, 3}}) {
+    std::vector<Tensor5DFloat32> src_tensors(depths.size());
+    OperationDef op_def;
+    for (int i = 0; i < depths.size(); ++i) {
+      src_tensors[i] = MakeSyntheticTensor(
+          BHWDC(batch_size, height, width, depths[i], channels));
+      const Layout layout = depths[i] > 1 ? Layout::kBHWDC : Layout::kBHWC;
+      op_def.src_tensors.push_back({data_type, storage, layout});
+    }
+    op_def.dst_tensors.push_back({data_type, storage, Layout::kBHWDC});
+    ABSL_RETURN_IF_ERROR(ConcatTest(env, attr, src_tensors, op_def));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ConcatChannelsBigTest(TestExecutionEnvironment& env,
                                    DataType data_type,
                                    TensorStorageType storage) {

@@ -54,6 +54,12 @@ absl::Status ConcatDepthBigTest(TestExecutionEnvironment& env,
 absl::Status ConcatDepthBatchedBigTest(TestExecutionEnvironment& env,
                                        DataType data_type,
                                        TensorStorageType storage);
+absl::Status ConcatDepthMixedLayoutTest(TestExecutionEnvironment& env,
+                                        DataType data_type,
+                                        TensorStorageType storage);
+absl::Status ConcatDepthBatchedMixedLayoutTest(TestExecutionEnvironment& env,
+                                               DataType data_type,
+                                               TensorStorageType storage);
 absl::Status ConcatChannelsBigTest(TestExecutionEnvironment& env,
                                    DataType data_type,
                                    TensorStorageType storage);

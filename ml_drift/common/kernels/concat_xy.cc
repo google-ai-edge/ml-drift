@@ -41,24 +41,12 @@ std::string GetConcatKernelCode(const OperationDef& op_def,
       {Axis::kChannels, "S"}, {Axis::kBatch, "B"},
   };
 
-  std::vector<std::string> src_coords;
   std::vector<std::string> dst_coords;
   for (auto axis : {Axis::kWidth, Axis::kHeight, Axis::kDepth, Axis::kChannels,
                     Axis::kBatch}) {
-    if (op_def.src_tensors[0].HasAxis(axis) && axis != Axis::kBatch) {
-      if (axis == attr.axis) {
-        src_coords.push_back("coord");
-      } else {
-        src_coords.push_back(axis_to_coord[axis]);
-      }
-    }
     if (op_def.dst_tensors[0].HasAxis(axis)) {
       dst_coords.push_back(axis_to_coord[axis]);
     }
-  }
-  std::string src_coord = src_coords[0];
-  for (int i = 1; i < src_coords.size(); ++i) {
-    src_coord += ", " + src_coords[i];
   }
   std::string dst_coord = dst_coords[0];
   for (int i = 1; i < dst_coords.size(); ++i) {
@@ -89,6 +77,17 @@ std::string GetConcatKernelCode(const OperationDef& op_def,
   c += "  args.src_tensor_0::type result = args.src_tensor_0::zero_value;\n";
   c += "  int coord = " + axis_to_coord[attr.axis] + ";\n";
   for (int i = 0; i < op_def.src_tensors.size(); ++i) {
+    std::vector<std::string> src_coords;
+    for (auto axis :
+         {Axis::kWidth, Axis::kHeight, Axis::kDepth, Axis::kChannels}) {
+      if (op_def.src_tensors[i].HasAxis(axis)) {
+        src_coords.push_back(axis == attr.axis ? "coord" : axis_to_coord[axis]);
+      }
+    }
+    std::string src_coord = src_coords[0];
+    for (int j = 1; j < src_coords.size(); ++j) {
+      src_coord += ", " + src_coords[j];
+    }
     const std::string field =
         "args." + tensor_names[i] + "." + axis_to_selector[attr.axis] + "()";
     c += "  if (coord >= 0 && coord < " + field + ") { \n";
