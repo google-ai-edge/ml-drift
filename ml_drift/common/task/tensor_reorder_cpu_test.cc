@@ -270,9 +270,10 @@ TEST_F(TensorReorderCpuTest, EmptyTensorIsNoOp) {
 TEST_F(TensorReorderCpuTest, RejectsInvalidPerm) {
   const uint32_t src[16] = {};
   uint32_t dst[16];
-  EXPECT_DEATH(TransposeCpu(src, dst, 4, {8, 2}, {0, 0}), "Duplicate dim");
-  EXPECT_DEATH(TransposeCpu(src, dst, 4, {8, 2}, {0, 2}), "");
-  EXPECT_DEATH(TransposeCpu(src, dst, 4, {8, 2}, {0}), "");
+  EXPECT_DEATH_IF_SUPPORTED(TransposeCpu(src, dst, 4, {8, 2}, {0, 0}),
+                            "Duplicate dim");
+  EXPECT_DEATH_IF_SUPPORTED(TransposeCpu(src, dst, 4, {8, 2}, {0, 2}), "");
+  EXPECT_DEATH_IF_SUPPORTED(TransposeCpu(src, dst, 4, {8, 2}, {0}), "");
 }
 
 TEST_F(TensorReorderCpuTest, Pad4DPostOnly) {
@@ -348,6 +349,22 @@ TEST_F(TensorReorderCpuTest, ConvertF32ToF16Nan) {
   half out;
   ConvertF32ToF16Cpu(&nan, &out, 1);
   EXPECT_TRUE(std::isnan(static_cast<float>(out)));
+}
+
+TEST_F(TensorReorderCpuTest, ConvertF32ToF16SmallLengths) {
+  for (size_t len = 0; len <= 17; ++len) {
+    std::vector<float> src(len);
+    for (size_t i = 0; i < len; ++i) {
+      src[i] = static_cast<float>(static_cast<int>(i) - 8) * 0.375f;
+    }
+    std::vector<half> actual(len);
+    ConvertF32ToF16Cpu(src.data(), actual.data(), len);
+    for (size_t i = 0; i < len; ++i) {
+      uint16_t a;
+      std::memcpy(&a, &actual[i], sizeof(a));
+      EXPECT_EQ(a, ReferenceF32ToF16(src[i])) << "len=" << len << " i=" << i;
+    }
+  }
 }
 
 }  // namespace

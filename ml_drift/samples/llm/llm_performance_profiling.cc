@@ -47,6 +47,7 @@
 #include "ml_drift/common/task/gpu_operation.h"
 #include "ml_drift/common/task/gpu_tensor.h"
 #include "ml_drift/common/task/profiling_info.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/task/weights_layout.h"
@@ -392,7 +393,7 @@ LlmDispatchClassification ClassifyDispatch(
     }
     return {"Attention Core (QK^T, Softmax, SV)", "Attention Score*V (Local)"};
   }
-  if (absl::StartsWith(label, "gelu_tanh_mul") ||
+  if (absl::StartsWith(label, "ClampedGeluTanhMul") ||
       absl::StartsWith(label, "silu_mul")) {
     return {"MLP / FeedForward", "MLP Gated Activation"};
   }

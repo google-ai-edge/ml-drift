@@ -172,6 +172,7 @@ target_link_libraries(mld_common_kernels_embedding_lookup
     mld_common_shape
     mld_common_task_buffer_desc
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_weights_conversion
     mld_common_task_weights_layout

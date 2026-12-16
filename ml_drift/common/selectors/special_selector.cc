@@ -27,6 +27,8 @@
 #include "ml_drift/common/kernels/special/concat_conv.h"
 #include "ml_drift/common/kernels/special/conv_pointwise.h"
 #include "ml_drift/common/kernels/special/dw7x7_conv2to6_concat_conv8to8.h"
+#include "ml_drift/common/kernels/special/mbconv_local_memory_fuser.h"
+#include "ml_drift/common/kernels/special/resize_commuted_mbconv_fuser.h"
 #include "ml_drift/common/kernels/special/thin_local_memory_fuser.h"
 #include "ml_drift/common/kernels/special/thin_pointwise_fuser.h"
 #include "ml_drift/common/model.h"
@@ -41,6 +43,19 @@ absl::Status GPUSubgraphFromGraph(
       TryDW7x7Conv2To6ConcatConv8to8(gpu_info, graph, first_node_id,
                                      consumed_nodes, new_consumed_nodes,
                                      model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (hints.Check(ModelHints::kAllowSpecialKernels) &&
+      TryResizeCommutedMBConvFuser(gpu_info, graph, first_node_id,
+                                   consumed_nodes, new_consumed_nodes,
+                                   model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (hints.Check(ModelHints::kAllowSpecialKernels) &&
+      TryMBConvLocalMemoryFuser(gpu_info, graph, first_node_id, consumed_nodes,
+                                new_consumed_nodes, model_builder)
           .ok()) {
     return absl::OkStatus();
   }
@@ -95,6 +110,19 @@ absl::Status GPUSubgraphFromIrModel(
       TryDW7x7Conv2To6ConcatConv8to8(gpu_info, ir_model, first_op_id,
                                      consumed_ops, new_consumed_ops,
                                      model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (hints.Check(ModelHints::kAllowSpecialKernels) &&
+      TryResizeCommutedMBConvFuser(gpu_info, ir_model, first_op_id,
+                                   consumed_ops, new_consumed_ops,
+                                   model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (hints.Check(ModelHints::kAllowSpecialKernels) &&
+      TryMBConvLocalMemoryFuser(gpu_info, ir_model, first_op_id, consumed_ops,
+                                new_consumed_ops, model_builder)
           .ok()) {
     return absl::OkStatus();
   }

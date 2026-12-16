@@ -12,6 +12,7 @@ cc_library(
         "//ml_drift/common:op_api",
         "//ml_drift/common:shape",
         "//ml_drift/common:tensor_handle",
+        "//ml_drift/common:types",
         "//ml_drift/common/task:tensor_desc",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",

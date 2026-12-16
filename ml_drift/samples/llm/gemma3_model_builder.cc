@@ -238,34 +238,6 @@ int GetLocalCacheSize(const LlmConfig& config, int sequence_size) {
   return std::min(config.cache_size, (local_cache_size + 3) / 4 * 4);
 }
 
-// Caps floating-point values to avoid infinity/NaN issues in FP16 mode.
-TensorHandle CapInfinity(BuildContext& ctx, const TensorHandle& src) {
-  if (src.tensor_desc.GetDataType() == DataType::kFloat16) {
-    TensorHandle dst = ctx.AddTensor(src.tensor_desc);
-    ElementwiseDescriptor op_desc;
-    op_desc.args.AddHalf("min_val", static_cast<half>(-kMaxHalf));
-    op_desc.args.AddHalf("max_val", static_cast<half>(kMaxHalf));
-    op_desc.code = R"(
-        out_value.x = clamp(in_value.x, args.min_val, args.max_val);
-        out_value.y = clamp(in_value.y, args.min_val, args.max_val);
-        out_value.z = clamp(in_value.z, args.min_val, args.max_val);
-        out_value.w = clamp(in_value.w, args.min_val, args.max_val);
-    )";
-    OperationDef definition;
-    definition.src_tensors.push_back(src.tensor_desc);
-    definition.dst_tensors.push_back(dst.tensor_desc);
-    auto cap_infinity_op = std::make_unique<GPUOperation>(CreateGpuOperation(
-        definition, std::move(op_desc), dst.tensor_desc.GetBHWCShape(),
-        dst.tensor_desc.GetBHWCShape()));
-    cap_infinity_op->flops_ =
-        dst.tensor_desc.GetBHWCShape().DimensionsProduct() * 2;
-    ctx.AddGpuOperation({src}, {dst}, std::move(cap_infinity_op),
-                        "cap_infinity");
-    return dst;
-  }
-  return src;
-}
-
 // Generates token position IDs based on current runtime token offsets.
 
 // Applies attention masking by setting masked positions to -30000.0f.
@@ -765,47 +737,6 @@ void TransformQKVRmsNormRoPE(BuildContext& ctx, const TensorHandle& position,
   *q = q_dst;
 }
 
-// Fused GPU Kernel: Computes GELU-Tanh activation and multiplies by the Up
-// projection in the Feed-Forward (MLP) block.
-GPUOperation CreateGeluTanhMulOp(const TensorDescriptor& gate_desc,
-                                 const TensorDescriptor& up_desc,
-                                 const TensorDescriptor& dst_desc) {
-  ElementwiseDescriptor op_desc;
-  op_desc.code = absl::Substitute(
-      R"(
-      float4 gate_f32 = ucl::Convert<float4>(in_value);
-      float4 up_f32 = ucl::Convert<float4>(in2_value);
-      float4 gate_sq = gate_f32 * gate_f32;
-      float4 tanh_in = gate_f32 * (0.7978845608f + 0.03567740813f * gate_sq);
-      float4 clamped_in = clamp(tanh_in, ucl::Init<float4>(-10.0f), ucl::Init<float4>(10.0f));
-      float4 tanh_val = tanh(clamped_in);
-      float4 gate_up_half = 0.5f * gate_f32 * up_f32;
-      float4 res_f32 = clamp(gate_up_half * (1.0f + tanh_val), ucl::Init<float4>(-65504.0f), ucl::Init<float4>(65504.0f));
-      out_value = ucl::Convert<$0>(res_f32);
-  )",
-      ToUclDataType(dst_desc.GetDataType(), 4));
-  OperationDef definition;
-  definition.src_tensors.push_back(gate_desc);
-  definition.src_tensors.push_back(up_desc);
-  definition.dst_tensors.push_back(dst_desc);
-  GPUOperation op =
-      CreateGpuOperation(definition, std::move(op_desc),
-                         dst_desc.GetBHWCShape(), dst_desc.GetBHWCShape());
-  // GELU tanh approx (8) + gate*up mul (1) = 9 FLOPs per element.
-  op.flops_ = dst_desc.GetBHWCShape().DimensionsProduct() * 9;
-  return op;
-}
-
-TensorHandle GeluTanhMul(BuildContext& ctx, const TensorHandle& gate,
-                         const TensorHandle& up) {
-  TensorHandle dst = ctx.AddTensor(gate.tensor_desc);
-  auto gelu_tanh_mul_op = std::make_unique<GPUOperation>(
-      CreateGeluTanhMulOp(gate.tensor_desc, up.tensor_desc, dst.tensor_desc));
-  ctx.AddGpuOperation({gate, up}, {dst}, std::move(gelu_tanh_mul_op),
-                      "gelu_tanh_mul");
-  return dst;
-}
-
 // SECTION 3: TRANSFORMER LAYERS & NEURAL NETWORK BLOCKS
 
 // Root Mean Square Normalization (RMSNorm).
@@ -850,8 +781,8 @@ TensorHandle Linear(BuildContext& ctx, const TensorHandle& src,
 //   3. Fused GELU-Tanh activation with gating elementwise multiplication
 //   4. Down projection (.mlp.down_proj) with infinity capping
 //   5. Output RMSNorm (.post_feedforward_layernorm)
-TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
-                     const std::string& name) {
+absl::StatusOr<TensorHandle> FFLayer(BuildContext& ctx, const TensorHandle& src,
+                                     const std::string& name) {
   TensorHandle x =
       RMSNorm(ctx, src, absl::StrCat(name, ".pre_feedforward_layernorm"));
 
@@ -860,12 +791,15 @@ TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
   TensorHandle gate = Linear(ctx, x, absl::StrCat(name, ".mlp.gate_proj"),
                              ctx.config.hidden_dimension);
 
-  TensorHandle ff_hidden = GeluTanhMul(ctx, gate, up);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> ff_hidden,
+                        ctx.builder.AppendOp("ClampedGeluTanhMul", {gate, up}));
 
   TensorHandle ff_out =
-      Linear(ctx, ff_hidden, absl::StrCat(name, ".mlp.down_proj"),
+      Linear(ctx, ff_hidden[0], absl::StrCat(name, ".mlp.down_proj"),
              ctx.config.model_dimension);
-  ff_out = CapInfinity(ctx, ff_out);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> cap_inf,
+                        ctx.builder.AppendOp("CapInfinity", {ff_out}));
+  ff_out = cap_inf[0];
 
   return RMSNorm(ctx, ff_out,
                  absl::StrCat(name, ".post_feedforward_layernorm"));
@@ -1028,10 +962,12 @@ absl::StatusOr<TensorHandle> TransformerLayer(
 
   // 2. Feed-Forward / MLP Block
   residual = x;
-  TensorHandle mlp_output = FFLayer(ctx, x, name);
+  ABSL_ASSIGN_OR_RETURN(TensorHandle mlp_output, FFLayer(ctx, x, name));
   x = ctx.Add(mlp_output, residual);
 
-  return CapInfinity(ctx, x);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> cap_inf,
+                        ctx.builder.AppendOp("CapInfinity", {x}));
+  return cap_inf[0];
 }
 
 // SECTION 4: TOP-LEVEL MODEL ASSEMBLY

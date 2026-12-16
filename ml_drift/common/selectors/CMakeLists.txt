@@ -71,6 +71,8 @@ target_link_libraries(mld_common_selectors_special_selector
     mld_common_kernels_special_concat_conv
     mld_common_kernels_special_conv_pointwise
     mld_common_kernels_special_dw7x7_conv2to6_concat_conv8to8
+    mld_common_kernels_special_mbconv_local_memory_fuser
+    mld_common_kernels_special_resize_commuted_mbconv_fuser
     mld_common_kernels_special_thin_local_memory_fuser
     mld_common_kernels_special_thin_pointwise_fuser
     mld_common_model

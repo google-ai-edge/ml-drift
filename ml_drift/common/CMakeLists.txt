@@ -236,6 +236,7 @@ target_link_libraries(mld_common_gpu_model_builder
     mld_common_selectors_dw_convolution_selector
     mld_common_selectors_simple_selectors
     mld_common_task_buffer_desc
+    mld_common_task_quant_params_conversion
     mld_common_task_weights_conversion
     mld_common_types
     mld_common_util
@@ -396,6 +397,7 @@ add_library(mld_common_op_base INTERFACE op_base.h)
 target_include_directories(mld_common_op_base INTERFACE $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 target_link_libraries(mld_common_op_base
   INTERFACE
+    absl::check
     absl::status
     absl::strings
     mld_common_demangle

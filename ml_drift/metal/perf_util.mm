@@ -54,6 +54,7 @@
 #include "ml_drift/common/kernels/winograd.h"
 #include "ml_drift/common/model_hints.h"
 #include "ml_drift/common/task/profiling_info.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/testing_ref_ops.h"
 #include "ml_drift/common/task/testing_util.h"

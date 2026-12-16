@@ -304,11 +304,11 @@ prints:
 
 1.  **Summary by Low-Level Op Prefix**: Raw ML Drift kernel prefixes
     (e.g., `fc1x1_int4_weights`, `convolution`, `extract_local_cache`,
-    `QKVRmsNormRoPE`, `rms_normalization`, `gelu_tanh_mul`, `softmax`) ranked by
-    GPU time.
+    `QKVRmsNormRoPE`, `rms_normalization`, `ClampedGeluTanhMul`, `softmax`)
+    ranked by GPU time.
 2.  **Table 1 — High-Level LLM Component Summary**:
     *   **`MLP / FeedForward`**: `gate_proj`, `up_proj`, `down_proj`, and gated
-        activation (`gelu_tanh_mul` / `silu_mul`).
+        activation (`ClampedGeluTanhMul` / `silu_mul`).
     *   **`Attention Projections (QKV/O)`**: `q_proj`, `k_proj`, `v_proj`, and
         `o_proj` linear projections, separated into `(Local)` and `(Global)` in
         Table 2.

@@ -546,6 +546,56 @@ std::vector<int3> GetWorkGroupsXMultipleOf(int multiplier,
   return work_groups;
 }
 
+std::vector<int3> GetCompactWorkGroupsXMultipleOf(
+    int multiplier, const GpuInfo& gpu_info, const KernelInfo& kernel_info,
+    const int3& grid, int min_total_size, int max_total_size,
+    const int3& max_wg_size) {
+  if (multiplier <= 0) {
+    return GetWorkGroupsXMultipleOf(multiplier, gpu_info, kernel_info, grid);
+  }
+  const int gpu_max_total = gpu_info.GetMaxWorkGroupTotalSize();
+  const int hw_max_total =
+      kernel_info.max_work_group_size > 0
+          ? (gpu_max_total > 0
+                 ? std::min(kernel_info.max_work_group_size, gpu_max_total)
+                 : kernel_info.max_work_group_size)
+          : gpu_max_total;
+  const int cap_total = hw_max_total > 0
+                            ? std::min(max_total_size, hw_max_total)
+                            : max_total_size;
+  const int min_total = std::min(min_total_size, cap_total);
+  const auto clamp_axis = [cap_total](int limit, int gpu_limit) {
+    int bound = gpu_limit > 0 ? std::min(limit, gpu_limit) : limit;
+    return std::min(bound, cap_total);
+  };
+  const int max_x =
+      clamp_axis(max_wg_size.x, gpu_info.GetMaxWorkGroupSizeForX());
+  const int max_y =
+      clamp_axis(max_wg_size.y, gpu_info.GetMaxWorkGroupSizeForY());
+  const int max_z =
+      clamp_axis(max_wg_size.z, gpu_info.GetMaxWorkGroupSizeForZ());
+
+  constexpr int kCompactFactors[] = {1, 2, 3, 4, 6, 8, 16, 32, 64, 128, 256};
+  std::vector<int3> work_groups;
+  for (int xm : kCompactFactors) {
+    const int x = xm * multiplier;
+    if (x > max_x || (xm > 1 && x >= grid.x * 2)) break;
+    for (int y : kCompactFactors) {
+      if (y > max_y || x * y > cap_total || (y > 1 && y >= grid.y * 2)) break;
+      for (int z = 1; z <= max_z && x * y * z <= cap_total; z *= 2) {
+        if (z > 1 && z >= grid.z * 2) break;
+        if (x * y * z >= min_total) {
+          work_groups.push_back({x, y, z});
+        }
+      }
+    }
+  }
+  if (!work_groups.empty()) {
+    return work_groups;
+  }
+  return GetWorkGroupsXMultipleOf(multiplier, gpu_info, kernel_info, grid);
+}
+
 std::vector<int3> GetPossibleWorkGroups(TuningType tuning_type,
                                         const GpuInfo& gpu_info,
                                         const KernelInfo& kernel_info,

@@ -165,6 +165,40 @@ cc_library(
     ],
 )
 
+# Temporary forwarding shim: quant_params_conversion.cc is compiled in
+# :tensor_desc so unmigrated callers keep compiling and linking against
+# :tensor_desc during the cross-repo migration.
+# TODO: Move quant_params_conversion.cc into srcs here once all
+# callers migrate to :quant_params_conversion.
+cc_library(
+    name = "quant_params_conversion",
+    hdrs = ["quant_params_conversion.h"],
+    deps = [
+        ":tensor_desc",
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+    ],
+)
+
+cc_test(
+    name = "quant_params_conversion_test",
+    srcs = ["quant_params_conversion_test.cc"],
+    deps = [
+        ":quant_params_conversion",
+        ":tensor_desc",
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common:util",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "serialization_base",
     srcs = ["serialization_base.cc"],
@@ -196,7 +230,12 @@ flatbuffer_cc_library(
 
 cc_library(
     name = "tensor_desc",
-    srcs = ["tensor_desc.cc"],
+    srcs = [
+        # TODO: Move to :quant_params_conversion once all callers
+        # migrate.
+        "quant_params_conversion.cc",
+        "tensor_desc.cc",
+    ],
     hdrs = ["tensor_desc.h"],
     deps = [
         ":gpu_object_desc",

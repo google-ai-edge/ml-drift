@@ -84,6 +84,7 @@
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/gpu_operation.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/task/weights_layout.h"
@@ -206,10 +207,10 @@ std::optional<bool> UseFusedSoftmaxWithBatchedMatMulExperimental(
     return std::nullopt;
   }
 
-  // TODO: Search for the following parameters.
-  //  - softmax_input_shape.c
-  //  - precision
-  return std::nullopt;
+  if (precision == CalculationsPrecision::kF16) {
+    return softmax_input_shape.c >= 8192;
+  }
+  return true;
 }
 
 }  // namespace
