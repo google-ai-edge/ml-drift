@@ -1789,7 +1789,7 @@ class ConvCodeGenerator {
     }
     const bool use_weights_cache = NeedsLocalMemory() || NeedsWaveMemory();
     std::string c;
-    const bool use_fma = gpu_info_.IsApiOpenCl() && gpu_info_.IsAMD();
+    const bool use_fma = fc::UseFMA(gpu_info_);
     const std::string channels[] = {"x", "y", "z", "w"};
     const BHWDC& block_size = kernel_params_.block_size;
     const DataType summable_data_type = GetSummableType();
@@ -1822,8 +1822,9 @@ class ConvCodeGenerator {
                 }
                 if (kernel_params_.weights_desc.IsI4O4()) {
                   if (use_fma) {
-                    c += "    " + R + " = fma(" + w_val + ", " + S + "." +
-                         channels[ch] + ", " + R + ");\n";
+                    c += "    " + R + " = fma(" + w_val +
+                         ", ucl::Init<AccType>(" + S + "." + channels[ch] +
+                         "), " + R + ");\n";
                   } else {
                     c += "    " + R + " += " + w_val + " * " + S + "." +
                          channels[ch] + ";\n";

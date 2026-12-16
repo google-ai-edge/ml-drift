@@ -50,6 +50,7 @@ target_link_libraries(mld_cl_testing_perf_util
     mld_common_precision
     mld_common_selectors_convolution_selector
     mld_common_shape
+    mld_common_task_quant_params_conversion
     mld_common_task_serialization_base_cc_fbs
     mld_common_task_weights_conversion
     mld_common_task_weights_layout

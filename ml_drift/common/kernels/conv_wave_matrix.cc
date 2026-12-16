@@ -563,6 +563,16 @@ std::string GenerateConvolution(
   const int wm_m = kernel_params.wave_matrix_m;
   const int wm_n = kernel_params.wave_matrix_n;
   const int wm_k = kernel_params.wave_matrix_k;
+  // In a packed-group convolution the last tile of a group can start fewer than
+  // wave_size spatial elements before the group's end. Its WM_M spatial blocks
+  // that start past the end are never written, so their loads and MACs are
+  // skipped. The condition is the same for every thread of the work group, so
+  // the wave matrix operations stay uniform.
+  const bool skip_spatial_past_group_end =
+      conv_params.runtime_check.packed_groups.has_value() &&
+      !src_def.HasAxis(Axis::kBatch) && !kernel_params.linear_spatial &&
+      kernel_params.work_group_size.x == kernel_params.wave_size &&
+      kernel_params.work_group_size.y == 1 && wm_m < kernel_params.wave_size;
   const int wm_n_slices = wm_n / 4;
   const int wm_k_slices = wm_k / 4;
   std::string c;
@@ -591,6 +601,9 @@ std::string GenerateConvolution(
     c += "  int wg_first_w = " +
          GetWorkGroupBaseDstX(kernel_params.work_group_launch_order) + ";\n";
     c += "  if (wg_first_w >= w_group_size) return;\n";
+    if (skip_spatial_past_group_end) {
+      c += "  int spatial_left = w_group_size - wg_first_w;\n";
+    }
     c += "  DST_X = w_group_offset + DST_X;\n";
   } else {
     c += "  int w_batch_id = DST_Y;\n";
@@ -930,6 +943,10 @@ std::string GenerateConvolution(
       if (conv_params.Is8Bit()) {
         UpdateOffsetAndStrideForInt8(gpu_info, offset, stride);
       }
+      const bool skip_check = skip_spatial_past_group_end && sp > 0;
+      if (skip_check) {
+        c += "    if (spatial_left > " + std::to_string(sp) + ") {\n";
+      }
       c += "    ucl::WaveMatrixLoad(mat_src, " + std::string(src_cache_name) +
            ", " + offset + ", " + stride + ");  // loading sp[" + sp_range +
            "] src_ch[" + src_s_range + "]\n";
@@ -940,6 +957,9 @@ std::string GenerateConvolution(
         const std::string w_name = "w_o" + dst_s_range + "_i" + src_s_range;
         c += "    ucl::WaveMatrixMAC(" + dst_name + ", mat_src, " + w_name +
              ");\n";
+      }
+      if (skip_check) {
+        c += "    }\n";
       }
     }
   }
@@ -1202,7 +1222,10 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     } else {
       kernel_params.work_group_size = int3(
           optimal_2d_group_size.x, optimal_2d_group_size.y, src_slices_per_wg);
-      kernel_params.work_group_launch_order = int3(0, 1, 2);
+      // On Intel, launch dst slices first so that work-groups reading the same
+      // source tile run together and reuse it from cache, as oneDNN does.
+      kernel_params.work_group_launch_order =
+          gpu_info.IsIntel() ? int3(2, 0, 1) : int3(0, 1, 2);
       kernel_params.linear_spatial = false;
     }
   }

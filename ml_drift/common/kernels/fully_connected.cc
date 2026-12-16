@@ -189,6 +189,17 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     int wg_total_size = cu_count >= 16 ? 256 : 128;
     y_size = std::min(y_size, wg_total_size);
     x_size = wg_total_size / y_size;
+    if (dst_slices < 1024 * 16) {
+      // Raise y_size when per-thread reduction is deep and CU occupancy is not
+      // yet saturated, keeping contiguous X loads at least 64 bytes wide.
+      const int min_x_size = is_quantized ? 8 : 2;
+      while (x_size / 2 >= min_x_size && y_size * 2 <= max_y_size &&
+             DivideRoundUp(src_slices, y_size) > 24 &&
+             total_task_size < 4 * cu_count * x_size) {
+        x_size /= 2;
+        y_size *= 2;
+      }
+    }
     return RebalanceWorkGroupSize(x_size, y_size, wg_total_size, max_y_size,
                                   dst_slices, total_task_size, cu_count);
   }

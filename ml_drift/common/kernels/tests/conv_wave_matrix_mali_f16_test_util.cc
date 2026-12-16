@@ -186,8 +186,28 @@ absl::Status ConvWaveMatrixMaliF16BigTest(TestExecutionEnvironment& env,
 
   TensorDescriptor src_desc = {DataType::kFloat16, storage, Layout::kHWC};
   TensorDescriptor dst_desc = {DataType::kFloat16, storage, Layout::kHWC};
-  return ConvWaveMatrixMaliF16Test(env, attr, weights, src_tensor, src_desc,
-                                   dst_desc);
+  ABSL_RETURN_IF_ERROR(ConvWaveMatrixMaliF16Test(env, attr, weights, src_tensor,
+                                                 src_desc, dst_desc));
+
+  // Odd src_slices (3) with dst_slices > 4 * s_block_size (12 > 8) exercises
+  // non-zero subgroup_dst_s_base weights_offset alignment.
+  {
+    const int odd_src_ch = 11;
+    const int wide_dst_ch = 45;
+    auto wide_weights =
+        MakeSyntheticTensor(OHWI(wide_dst_ch, 3, 3, odd_src_ch));
+    Convolution2DAttributes wide_attr;
+    wide_attr.padding.prepended = HW(1, 1);
+    wide_attr.padding.appended = HW(1, 1);
+    wide_attr.strides = HW(1, 1);
+    wide_attr.dilations = HW(1, 1);
+    wide_attr.weights = wide_weights;
+    wide_attr.bias = MakeSyntheticTensor(Linear(wide_dst_ch));
+    TensorFloat32 wide_src = MakeSyntheticTensor(BHWC(1, 9, 17, odd_src_ch));
+    ABSL_RETURN_IF_ERROR(ConvWaveMatrixMaliF16Test(
+        env, wide_attr, wide_weights, wide_src, src_desc, dst_desc));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status ConvWaveMatrixMaliF16BatchTest(TestExecutionEnvironment& env,

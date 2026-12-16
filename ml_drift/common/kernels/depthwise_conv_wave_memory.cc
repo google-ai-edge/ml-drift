@@ -115,7 +115,6 @@ std::string GenerateDepthwiseConvCode(const GpuInfo& gpu_info,
         manual_clamp
             ? "(x" + std::to_string(x) + "_in && y" + std::to_string(y) + "_in)"
             : std::string("");
-    const std::string channels[] = {"x", "y", "z"};
     const std::string xc = "gidx" + std::to_string(x);
     const std::string yc = "gidy" + std::to_string(y);
     if (is_src_image_buffer) {

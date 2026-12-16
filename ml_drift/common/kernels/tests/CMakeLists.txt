@@ -337,6 +337,7 @@ target_link_libraries(mld_common_kernels_tests_conv_generic_test_util
     mld_common_precision
     mld_common_shape
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_testing_ref_ops
     mld_common_task_testing_util
@@ -602,6 +603,7 @@ target_link_libraries(mld_common_kernels_tests_conv_wave_matrix_test_util
     mld_common_precision
     mld_common_shape
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_testing_ref_ops
     mld_common_task_testing_util
@@ -1056,6 +1058,7 @@ target_link_libraries(mld_common_kernels_tests_fully_connected_oi_test_util
     mld_common_precision
     mld_common_shape
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_testing_ref_ops
     mld_common_task_testing_util
@@ -1110,6 +1113,7 @@ target_link_libraries(mld_common_kernels_tests_fully_connected_test_util
     mld_common_precision
     mld_common_shape
     mld_common_task_gpu_operation
+    mld_common_task_quant_params_conversion
     mld_common_task_tensor_desc
     mld_common_task_testing_ref_ops
     mld_common_task_testing_util

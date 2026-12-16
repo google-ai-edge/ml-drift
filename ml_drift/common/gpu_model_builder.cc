@@ -84,6 +84,7 @@
 #include "ml_drift/common/shape.h"
 #include "ml_drift/common/task/buffer_desc.h"
 #include "ml_drift/common/task/gpu_operation.h"
+#include "ml_drift/common/task/quant_params_conversion.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/task/weights_conversion.h"
 #include "ml_drift/common/task/weights_layout.h"
@@ -177,6 +178,39 @@ absl::Status CheckBufferSizeLimits(const GpuInfo& gpu_info,
     return absl::OkStatus();
   }
   return status;
+}
+
+// Returns whether to fuse the softmax into the second BatchedMatMul for the
+// searched devices and workloads, or std::nullopt to fall back to the default
+// heuristic (UseFusedSoftmaxWithBatchedMatMul).
+std::optional<bool> UseFusedSoftmaxWithBatchedMatMulExperimental(
+    const GpuInfo& gpu_info, CalculationsPrecision precision,
+    const BHWC& softmax_input_shape, int c_weights_output_channels,
+    DataType c_weights_data_type, WeightsLayout c_weights_layout) {
+
+  const bool searched_devices =
+      /* Mac Studio (Apple M5 Max) - Metal */
+      (gpu_info.IsApiMetal() && gpu_info.IsApple() &&
+      gpu_info.apple_info.gpu_type == AppleGpu::kM5Max);
+
+  const bool searched_workloads =
+      /* Gemma 4 12B global attention: */
+      (softmax_input_shape.b == 1 && softmax_input_shape.h == 1 &&
+      softmax_input_shape.w == 16 && c_weights_output_channels == 512 &&
+      c_weights_data_type == DeduceDataTypeFromPrecision(precision) &&
+      c_weights_layout == WeightsLayout::kOSpatialIOGroupI4O4) ||
+      // TODO: Add searched workloads for other Attention types.
+      /* Gemma 4 12B local attention: */
+      false;
+
+  if (!searched_devices || !searched_workloads) {
+    return std::nullopt;
+  }
+
+  if (precision == CalculationsPrecision::kF16) {
+    return softmax_input_shape.c >= 8192;
+  }
+  return true;
 }
 
 }  // namespace
@@ -3895,7 +3929,11 @@ GpuModelBuilder::BatchedMatMulSoftmaxBatchedMatMul(
     second_fc_src =
         Softmax(interm, softmax_runtime_check, runtime_check_tensor);
     second_fc_src = Multiplication(second_fc_src, *options.interm_scale);
-  } else if (UseFusedSoftmaxWithBatchedMatMul(interm)) {
+  } else if (UseFusedSoftmaxWithBatchedMatMulExperimental(
+                 gpu_info_, GetConvPrecision(interm.tensor_desc.GetDataType()),
+                 interm.tensor_desc.GetBHWCShape(), fc1_weights.shape.o,
+                 fc1_weights.desc.type, fc1_weights.desc.layout)
+                 .value_or(UseFusedSoftmaxWithBatchedMatMul(interm))) {
     interm_exp =
         SoftmaxReduce(interm, softmax_runtime_check, runtime_check_tensor);
     second_fc_src_exp = &interm_exp;
