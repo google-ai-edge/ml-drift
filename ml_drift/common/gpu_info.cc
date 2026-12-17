@@ -60,7 +60,16 @@ GpuVendor GetGpuVendor(const std::string& gpu_description) {
 }
 
 AdrenoInfo GetAdrenoInfo(const std::string& gpu_description) {
-  const std::map<std::string, AdrenoInfo> kMapping = {
+  // Order must be preserved so explicit X-series prefixes match before bare
+  // 3-digit model numbers that may also appear in hex IDs or driver versions.
+  const std::vector<std::pair<std::string, AdrenoInfo>> kMapping = {
+      // Adreno X series
+      {"x2-", AdrenoInfo{/*adreno_gpu=*/AdrenoGpu::kAdrenoX2,
+                         /*generation=*/AdrenoInfo::Generation::kGen8,
+                         /*compute_units=*/12}},
+      {"x1-", AdrenoInfo{/*adreno_gpu=*/AdrenoGpu::kAdrenoX1,
+                         /*generation=*/AdrenoInfo::Generation::kGen7,
+                         /*compute_units=*/6}},
       // Adreno 8xx series
       {"850", AdrenoInfo{/*adreno_gpu=*/AdrenoGpu::kAdreno850,
                          /*generation=*/AdrenoInfo::Generation::kGen8,

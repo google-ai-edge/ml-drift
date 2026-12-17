@@ -277,9 +277,17 @@ GpuInfo GpuInfoFromDeviceID(cl_device_id id, cl_platform_id platform_id) {
       GetDeviceInfo<std::string>(id, CL_DEVICE_OPENCL_C_VERSION);
   info.opencl_info.driver_version =
       GetDeviceInfo<std::string>(id, CL_DRIVER_VERSION);
-  const std::string gpu_description = absl::StrCat(
-      info.opencl_info.device_name, " ", info.opencl_info.vendor_name, " ",
-      info.opencl_info.opencl_c_version);
+  std::string gpu_description = absl::StrCat(info.opencl_info.device_name, " ",
+                                             info.opencl_info.vendor_name);
+  if (!info.opencl_info.IsCLVK()) {
+    // CL_DEVICE_OPENCL_C_VERSION is a language/version string rather than a GPU
+    // identifier, and CLVK embeds Vulkan API and driver version numbers in it
+    // that can spuriously match numeric GPU models. Keep appending it for
+    // non-CLVK drivers for now, as some native drivers (e.g., older Qualcomm
+    // OpenCL drivers) omit the GPU model from CL_DEVICE_NAME and expose it only
+    // in CL_DEVICE_OPENCL_C_VERSION.
+    absl::StrAppend(&gpu_description, " ", info.opencl_info.opencl_c_version);
+  }
   GetGpuInfoFromDeviceDescription(gpu_description, GpuApi::kOpenCl, &info);
   if (info.IsAdreno()) {
     info.adreno_info.cl_compiler_version =

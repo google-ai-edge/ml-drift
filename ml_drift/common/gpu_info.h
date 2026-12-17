@@ -54,6 +54,9 @@ enum class GpuApi {
 };
 
 enum class AdrenoGpu {
+  // Adreno X series
+  kAdrenoX2,
+  kAdrenoX1,
   // Adreno 8xx series
   kAdreno850,
   kAdreno840,
