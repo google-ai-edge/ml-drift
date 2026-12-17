@@ -456,7 +456,6 @@ std::vector<int> ConvolutionTransposed3x3::GetSpatialWeightsRemap() const {
   const int padding_x_rem = abs(padding_.x) % 2;
   const int padding_y_rem = abs(padding_.y) % 2;
 
-  std::vector<int> remap;
   if (padding_x_rem == 1 && padding_y_rem == 1) {
     return std::vector<int>{4, 5, 3, 7, 1, 8, 6, 2, 0};
   } else if (padding_x_rem == 0 && padding_y_rem == 1) {

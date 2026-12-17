@@ -116,7 +116,6 @@ flatbuffers::Offset<data::WebGpuProgram> EncodeProgram(
     const WebGpuNode& node, flatbuffers::FlatBufferBuilder& builder) {
   auto code_fb = builder.CreateString(node.webgpu_operation.GetCode());
 
-  std::vector<uint8_t> const_args;
   data::WebGpuProgramBuilder program_builder(builder);
   program_builder.add_code(code_fb);
   program_builder.add_fingerprint(node.webgpu_operation.GetKernelFingerprint());
@@ -201,7 +200,7 @@ absl::Status InferenceContext::RestoreDeserialized(
   const auto& create_info_copy =
       create_info != nullptr ? *create_info : CreateGpuModelInfo();
   ABSL_ASSIGN_OR_RETURN(
-      auto external_mutable_tensors_allocated_temporarily,
+      [[maybe_unused]] auto external_mutable_tensors_allocated_temporarily,
       UpdateMutableObjects(env, create_info_copy, &gpu_model));
 
   absl::flat_hash_map<std::string, std::vector<WebGpuNode>> subgraphs;
@@ -277,8 +276,9 @@ absl::Status InferenceContext::InitFromGpuModel(
   for (auto& [id, subgraph] : gpu_model->subgraphs) {
     ABSL_ASSIGN_OR_RETURN(subgraphs[id], CopyNodes(env, subgraph.nodes));
   }
-  ABSL_ASSIGN_OR_RETURN(auto external_mutable_tensors_allocated_temporarily,
-                        UpdateMutableObjects(env, create_info, gpu_model));
+  ABSL_ASSIGN_OR_RETURN(
+      [[maybe_unused]] auto external_mutable_tensors_allocated_temporarily,
+      UpdateMutableObjects(env, create_info, gpu_model));
 
   TuningType tuning_type = TuningType::kExhaustive;
   if (create_info.hints.Check(ModelHints::kFastTuning)) {
