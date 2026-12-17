@@ -35,9 +35,16 @@
 namespace ml_drift {
 namespace webgpu {
 
-// ReadDataFromBuffer/ReadDataFromTexture/WaitUntilCompleted will not work
-// by default with emscripten.
+// MapBufferAndWait/ReadDataFromBuffer/ReadDataFromTexture/WaitUntilCompleted
+// will not work by default with emscripten.
 // To make it work in emscripten ASYNCIFY must be used.
+
+// Maps `buffer[offset, offset + size)` with `mode` and waits up to `timeout`.
+// On wait failure, unmaps a newly pending map and drains the aborted event.
+absl::Status MapBufferAndWait(const wgpu::Device& device,
+                              const wgpu::Buffer& buffer, wgpu::MapMode mode,
+                              uint64_t offset, uint64_t size,
+                              absl::Duration timeout);
 
 // buffer usage must include MapRead or CopySrc
 absl::Status ReadDataFromBuffer(const wgpu::Device& device,

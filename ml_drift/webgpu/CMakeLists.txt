@@ -40,6 +40,7 @@ target_link_libraries(mld_webgpu_instance
     absl::flat_hash_map
     absl::leak_check
     absl::status
+    absl::statusor
     absl::strings
     absl::synchronization
     absl::time
@@ -530,12 +531,28 @@ if(NOT CMAKE_CROSSCOMPILING)
       mld_webgpu_webgpu_headers
   )
 
+  add_executable(webgpu_api_util_test webgpu_api_util_test.cc)
+  target_include_directories(webgpu_api_util_test PUBLIC $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+  target_link_libraries(webgpu_api_util_test
+    PRIVATE
+      absl::core_headers
+      absl::status
+      absl::statusor
+      absl::time
+      gmock
+      gtest_main
+      mld_webgpu_instance
+      mld_webgpu_webgpu_api_util
+      mld_webgpu_webgpu_headers
+  )
+
   add_executable(mld_webgpu_webgpu_weights_manager_test ALIAS webgpu_weights_manager_test)
   add_executable(mld_webgpu_converter_test ALIAS converter_test)
   add_executable(mld_webgpu_gpu_identification_test ALIAS gpu_identification_test)
   add_executable(mld_webgpu_inference_context_test ALIAS inference_context_test)
   add_executable(mld_webgpu_preprocessor_test ALIAS preprocessor_test)
   add_executable(mld_webgpu_spatial_tensor_test ALIAS spatial_tensor_test)
+  add_executable(mld_webgpu_webgpu_api_util_test ALIAS webgpu_api_util_test)
 
   gtest_discover_tests(webgpu_weights_manager_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(converter_test DISCOVERY_TIMEOUT 60)
@@ -543,6 +560,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   gtest_discover_tests(inference_context_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(preprocessor_test DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(spatial_tensor_test DISCOVERY_TIMEOUT 60)
+  gtest_discover_tests(webgpu_api_util_test DISCOVERY_TIMEOUT 60)
 endif()
 
 add_subdirectory(testing)

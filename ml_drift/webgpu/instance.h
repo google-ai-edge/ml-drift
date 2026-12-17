@@ -15,7 +15,13 @@
 #ifndef ML_DRIFT_WEBGPU_INSTANCE_H_
 #define ML_DRIFT_WEBGPU_INSTANCE_H_
 
+#include <atomic>
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "ml_drift/webgpu/webgpu_headers.h"
 
@@ -64,6 +70,86 @@ class Instance {
   static absl::Status Wait(wgpu::Future future, absl::Duration timeout);
   static absl::Status Wait(const wgpu::Device& device, wgpu::Future future,
                            absl::Duration timeout);
+
+  template <typename StatusT>
+  struct CallbackResult {
+    StatusT status{};
+    std::string message;
+  };
+
+  // Holds heap-allocated callback state for an asynchronous WebGPU operation so
+  // the callback stays valid if waiting fails and Dawn invokes it later at
+  // instance teardown.
+  template <typename StatusT>
+  class CallbackFuture {
+   public:
+    template <typename IssueFn>
+    static CallbackFuture Issue(IssueFn&& issue_fn) {
+      CallbackFuture cb_future;
+      cb_future.state_ = std::make_shared<State>();
+      cb_future.future_ = std::forward<IssueFn>(issue_fn)(
+          [state = cb_future.state_](StatusT s, wgpu::StringView msg) {
+            state->status = s;
+            state->message = std::string(msg);
+            state->completed.store(true, std::memory_order_release);
+          });
+      return cb_future;
+    }
+
+    absl::StatusOr<CallbackResult<StatusT>> Wait(const wgpu::Device& device,
+                                                 absl::Duration timeout) const {
+      return Wait(device, timeout, [](wgpu::Future) {});
+    }
+
+    template <typename OnFailureFn>
+    absl::StatusOr<CallbackResult<StatusT>> Wait(
+        const wgpu::Device& device, absl::Duration timeout,
+        OnFailureFn&& on_failure) const {
+      if (!state_ || future_.id == 0) {
+        std::forward<OnFailureFn>(on_failure)(future_);
+        return absl::InternalError("WebGPU async operation failed to start.");
+      }
+      if (absl::Status wait_status = Instance::Wait(device, future_, timeout);
+          !wait_status.ok()) {
+        std::forward<OnFailureFn>(on_failure)(future_);
+        return wait_status;
+      }
+      if (!state_->completed.load(std::memory_order_acquire)) {
+        std::forward<OnFailureFn>(on_failure)(future_);
+        return absl::InternalError("WebGPU async operation did not complete.");
+      }
+      return CallbackResult<StatusT>{state_->status, state_->message};
+    }
+
+   private:
+    struct State {
+      std::atomic<bool> completed{false};
+      StatusT status{};
+      std::string message;
+    };
+
+    std::shared_ptr<State> state_;
+    wgpu::Future future_ = {};
+  };
+
+  // Issues an asynchronous WebGPU operation via `issue_fn(callback)`, waits up
+  // to `timeout`, and returns the callback status and message.
+  template <typename StatusT, typename IssueFn>
+  static absl::StatusOr<CallbackResult<StatusT>> WaitForCallbackResult(
+      const wgpu::Device& device, IssueFn&& issue_fn, absl::Duration timeout) {
+    return CallbackFuture<StatusT>::Issue(std::forward<IssueFn>(issue_fn))
+        .Wait(device, timeout);
+  }
+
+  // Same as above, invoking `on_failure(future)` if starting or waiting fails.
+  template <typename StatusT, typename IssueFn, typename OnFailureFn>
+  static absl::StatusOr<CallbackResult<StatusT>> WaitForCallbackResult(
+      const wgpu::Device& device, IssueFn&& issue_fn, absl::Duration timeout,
+      OnFailureFn&& on_failure) {
+    return CallbackFuture<StatusT>::Issue(std::forward<IssueFn>(issue_fn))
+        .Wait(device, timeout, std::forward<OnFailureFn>(on_failure));
+  }
+
   static void ProcessEvents();
 
   // Sets an optional callback (`WebGpuFlushCallback`) to be invoked during

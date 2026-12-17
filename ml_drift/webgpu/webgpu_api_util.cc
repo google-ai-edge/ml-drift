@@ -95,25 +95,13 @@ absl::Status ReadDataFromMappableBuffer(const wgpu::Device& device,
         error_msg[0] != '\0' ? error_msg : "Failed to read WebGPU buffer.");
   }
 #else   // __EMSCRIPTEN__
-  wgpu::MapAsyncStatus status;
-  std::string message;
-  ABSL_RETURN_IF_ERROR(Instance::Wait(
-      device,
-      mappable_buffer.MapAsync(
-          wgpu::MapMode::Read, 0, AlignByN(data_size, 4),
-          wgpu::CallbackMode::WaitAnyOnly,
-          [&status, &message](wgpu::MapAsyncStatus s, wgpu::StringView msg) {
-            status = s;
-            message = std::string(msg);
-          }),
-      absl::Seconds(120)));
-
-  if (status != wgpu::MapAsyncStatus::Success) {
-    return absl::InternalError(message);
-  }
+  const uint64_t aligned_size = AlignByN(data_size, 4);
+  ABSL_RETURN_IF_ERROR(MapBufferAndWait(device, mappable_buffer,
+                                        wgpu::MapMode::Read, /*offset=*/0,
+                                        aligned_size, absl::Seconds(120)));
 
   const void* buf_cpu_ptr =
-      mappable_buffer.GetConstMappedRange(0, AlignByN(data_size, 4));
+      mappable_buffer.GetConstMappedRange(0, aligned_size);
   bool mapping_success = buf_cpu_ptr;
   if (mapping_success) {
     std::memcpy(data_ptr, buf_cpu_ptr, data_size);
@@ -127,6 +115,40 @@ absl::Status ReadDataFromMappableBuffer(const wgpu::Device& device,
 }
 
 }  // namespace
+
+absl::Status MapBufferAndWait(const wgpu::Device& device,
+                              const wgpu::Buffer& buffer, wgpu::MapMode mode,
+                              uint64_t offset, uint64_t size,
+                              absl::Duration timeout) {
+  const bool was_unmapped =
+      buffer.GetMapState() == wgpu::BufferMapState::Unmapped;
+  auto cancel_pending_map = [&](wgpu::Future future) {
+    if (was_unmapped && buffer.GetMapState() == wgpu::BufferMapState::Pending) {
+      buffer.Unmap();
+      if (future.id != 0) {
+        wgpu::FutureWaitInfo wait_info = {};
+        wait_info.future = future;
+        Instance::Get(device).WaitAny(1u, &wait_info, /*timeoutNS=*/0);
+      }
+    }
+  };
+  ABSL_ASSIGN_OR_RETURN(
+      auto result, Instance::WaitForCallbackResult<wgpu::MapAsyncStatus>(
+                       device,
+                       [&](auto&& cb) {
+                         return buffer.MapAsync(mode, offset, size,
+                                                wgpu::CallbackMode::WaitAnyOnly,
+                                                std::forward<decltype(cb)>(cb));
+                       },
+                       timeout, cancel_pending_map));
+  if (result.status != wgpu::MapAsyncStatus::Success) {
+    return absl::InternalError(
+        result.message.empty()
+            ? absl::StrCat("MapAsync error: ", static_cast<int>(result.status))
+            : result.message);
+  }
+  return absl::OkStatus();
+}
 
 absl::Status ReadDataFromBuffer(const wgpu::Device& device,
                                 const wgpu::Queue& queue,
@@ -236,15 +258,16 @@ void WriteDataToTexture(const wgpu::Queue& queue, const wgpu::Texture& texture,
 absl::Status WaitUntilCompleted(const wgpu::Queue& queue,
                                 const wgpu::Device& device,
                                 absl::Duration timeout) {
-  wgpu::QueueWorkDoneStatus status;
-  ABSL_RETURN_IF_ERROR(Instance::Wait(
-      device,
-      queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
-                                [&status](wgpu::QueueWorkDoneStatus s,
-                                          wgpu::StringView) { status = s; }),
-      timeout));
-  ABSL_RETURN_IF_ERROR(VerifyQueueWorkDoneStatus(status));
-  return absl::OkStatus();
+  ABSL_ASSIGN_OR_RETURN(
+      auto result, Instance::WaitForCallbackResult<wgpu::QueueWorkDoneStatus>(
+                       device,
+                       [&](auto&& cb) {
+                         return queue.OnSubmittedWorkDone(
+                             wgpu::CallbackMode::WaitAnyOnly,
+                             std::forward<decltype(cb)>(cb));
+                       },
+                       timeout));
+  return VerifyQueueWorkDoneStatus(result.status);
 }
 
 wgpu::ShaderModule CreateComputeShaderModule(const wgpu::Device& device,
