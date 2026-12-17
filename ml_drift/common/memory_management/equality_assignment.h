@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <queue>
 #include <vector>
@@ -32,10 +33,17 @@ namespace ml_drift {
 template <typename TensorSizeT>
 absl::Status EqualityAssignmentWithHash(
     const std::vector<TensorUsageRecord<TensorSizeT>>& usage_records,
-    ObjectsAssignment<TensorSizeT>* assignment) {
+    ObjectsAssignment<TensorSizeT>* assignment,
+    const UsageGraph* reallocation_graph = nullptr) {
   size_t num_records = usage_records.size();
+  if (reallocation_graph != nullptr &&
+      reallocation_graph->size() != num_records) {
+    return absl::InvalidArgumentError(
+        "reallocation_graph size must match usage_records size.");
+  }
   assignment->object_sizes.clear();
   assignment->object_ids.assign(num_records, kNotAssigned);
+  std::vector<size_t> last_assigned_tensor;
 
   // Pool is a map with size as a key and vector with ids of free shared objects
   // of this size as a value.
@@ -54,20 +62,39 @@ absl::Status EqualityAssignmentWithHash(
 
     const TensorSizeT tensor_size = usage_records[i].tensor_size;
     auto pool_it = pool.find(tensor_size);
-    if (pool_it == pool.end() || pool_it->second.empty()) {
+    size_t chosen_idx = kNotAssigned;
+    if (pool_it != pool.end() && !pool_it->second.empty()) {
+      if (reallocation_graph != nullptr) {
+        for (size_t k = pool_it->second.size(); k > 0; --k) {
+          const std::vector<size_t>& realloc_options = (*reallocation_graph)
+              [last_assigned_tensor[pool_it->second[k - 1]]];
+          if (std::binary_search(realloc_options.begin(), realloc_options.end(),
+                                 i)) {
+            chosen_idx = k - 1;
+            break;
+          }
+        }
+      } else {
+        chosen_idx = pool_it->second.size() - 1;
+      }
+    }
+    if (chosen_idx == kNotAssigned) {
       // No free shared object with size equal to tensor_size. Create a new one,
       // assign i-th tensor to it and add to the queue of objects in use.
       assignment->object_ids[i] = assignment->object_sizes.size();
       assignment->object_sizes.push_back(tensor_size);
+      last_assigned_tensor.push_back(i);
       objects_in_use.push(
           {usage_records[i].last_task, assignment->object_ids[i]});
     } else {
-      // Shared object with id it->second has size equal to tensor_size. Reuse
-      // this object: erase it from pool and add to the queue of objects in use.
-      assignment->object_ids[i] = pool_it->second.back();
-      pool_it->second.pop_back();
-      objects_in_use.push(
-          {usage_records[i].last_task, assignment->object_ids[i]});
+      // Shared object with id pool_it->second[chosen_idx] has size equal to
+      // tensor_size. Reuse this object: erase it from pool and add to the queue
+      // of objects in use.
+      const size_t object_id = pool_it->second[chosen_idx];
+      pool_it->second.erase(pool_it->second.begin() + chosen_idx);
+      assignment->object_ids[i] = object_id;
+      last_assigned_tensor[object_id] = i;
+      objects_in_use.push({usage_records[i].last_task, object_id});
     }
   }
   return absl::OkStatus();
@@ -77,14 +104,21 @@ absl::Status EqualityAssignmentWithHash(
 template <typename TensorSizeT>
 absl::Status EqualityAssignment(
     const std::vector<TensorUsageRecord<TensorSizeT>>& usage_records,
-    ObjectsAssignment<TensorSizeT>* assignment) {
+    ObjectsAssignment<TensorSizeT>* assignment,
+    const UsageGraph* reallocation_graph = nullptr) {
   size_t num_records = usage_records.size();
+  if (reallocation_graph != nullptr &&
+      reallocation_graph->size() != num_records) {
+    return absl::InvalidArgumentError(
+        "reallocation_graph size must match usage_records size.");
+  }
   assignment->object_sizes.clear();
   assignment->object_ids.assign(num_records, kNotAssigned);
 
   // Index of operation, after execution of which the shared object can be
   // deallocated.
   std::vector<size_t> dealloc_task;
+  std::vector<size_t> last_assigned_tensor;
   for (size_t i = 0; i < num_records; ++i) {
     const TensorSizeT tensor_size = usage_records[i].tensor_size;
     size_t best_obj = kNotAssigned;
@@ -93,6 +127,14 @@ absl::Status EqualityAssignment(
       // been deallocated before the execution of its first_task.
       if (dealloc_task[obj] < usage_records[i].first_task &&
           assignment->object_sizes[obj] == tensor_size) {
+        if (reallocation_graph != nullptr) {
+          const std::vector<size_t>& realloc_options =
+              (*reallocation_graph)[last_assigned_tensor[obj]];
+          if (!std::binary_search(realloc_options.begin(),
+                                  realloc_options.end(), i)) {
+            continue;
+          }
+        }
         best_obj = obj;
         break;
       }
@@ -103,11 +145,13 @@ absl::Status EqualityAssignment(
       assignment->object_ids[i] = assignment->object_sizes.size();
       assignment->object_sizes.push_back(tensor_size);
       dealloc_task.push_back(usage_records[i].last_task);
+      last_assigned_tensor.push_back(i);
     } else {
-      // Shared object with id it->second has size equal to tensor_size. Reuse
+      // Shared object with id best_obj has size equal to tensor_size. Reuse
       // this object and update its deallocation task.
       assignment->object_ids[i] = best_obj;
       dealloc_task[best_obj] = usage_records[i].last_task;
+      last_assigned_tensor[best_obj] = i;
     }
   }
   return absl::OkStatus();

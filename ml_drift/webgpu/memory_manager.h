@@ -40,13 +40,19 @@ class MemoryManager {
   using ModelId = uint32_t;
   using Key = std::pair<ModelId, ValueId>;
 
+  enum class ExecutionMode {
+    kSequential,
+    kParallel,
+  };
+
   MemoryManager() = default;
   ~MemoryManager() = default;
 
   absl::StatusOr<ModelId> AllocateMemory(
       const Environment& environment, const GpuModel& gpu_model,
       const ExternalTensorsInfo& external_tensors,
-      std::vector<std::unique_ptr<SpatialTensor>>& external_mutable_tensors);
+      std::vector<std::unique_ptr<SpatialTensor>>& external_mutable_tensors,
+      ExecutionMode execution_mode = ExecutionMode::kSequential);
   SpatialTensor* GetSpatialTensor(Key key);
   absl::Status SetExternalTensor(Key key, SpatialTensor* tensor);
   const TensorDescriptor& GetTensorDescriptor(Key key);
@@ -69,11 +75,13 @@ class MemoryManager {
   absl::Status AllocateMemoryForConstTensors(const Environment& environment,
                                              const GpuModel& gpu_model);
   absl::Status AllocateMemoryForBuffers(
-      const Environment& environment,
-      const std::map<ValueId, int2>& buffer_usages);
+      const Environment& environment, const GpuModel& gpu_model,
+      const std::map<ValueId, int2>& buffer_usages,
+      ExecutionMode execution_mode);
   absl::Status AllocateMemoryForTextures(
-      const Environment& environment,
-      const std::map<ValueId, int2>& texture_usages);
+      const Environment& environment, const GpuModel& gpu_model,
+      const std::map<ValueId, int2>& texture_usages,
+      ExecutionMode execution_mode);
 
   absl::flat_hash_map<Key, TensorDescriptor> tensor_descriptors_;
   absl::flat_hash_map<Key, std::unique_ptr<SpatialTensor>> const_tensors_;

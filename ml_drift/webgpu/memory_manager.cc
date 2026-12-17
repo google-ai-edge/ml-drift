@@ -122,6 +122,134 @@ uint64_t GetUniqueKey(const TensorDescriptor& tensor_desc) {
   return absl::HashOf(ToStringWithShape(tensor_desc));
 }
 
+void AppendUnique(std::vector<size_t>& nodes, size_t node_index) {
+  if (nodes.empty() || nodes.back() != node_index) {
+    nodes.push_back(node_index);
+  }
+}
+
+std::vector<std::pair<ValueId, int2>> OrderUsages(
+    const std::map<ValueId, int2>& usages,
+    MemoryManager::ExecutionMode execution_mode) {
+  std::vector<std::pair<ValueId, int2>> ordered(usages.begin(), usages.end());
+  if (execution_mode == MemoryManager::ExecutionMode::kParallel) {
+    // Parallel-safe assignment relies on non-decreasing first_task order for
+    // both pool retirement and partial-order transitivity across reuse chains.
+    absl::c_sort(ordered, [](const auto& a, const auto& b) {
+      if (a.second.x != b.second.x) {
+        return a.second.x < b.second.x;
+      }
+      return a.first < b.first;
+    });
+  }
+  return ordered;
+}
+
+// Builds a symmetric, sorted UsageGraph over `ordered_usages` (ordered by
+// non-decreasing first_task) where edge (a, b) indicates that the two tensors
+// can safely share backing memory under arbitrary parallel execution of nodes
+// respecting true RAW dependencies across the full GpuModel DAG.
+UsageGraph BuildReallocationGraph(
+    const GpuModel& gpu_model,
+    const std::vector<std::pair<ValueId, int2>>& ordered_usages) {
+  const size_t num_nodes = gpu_model.nodes.size();
+  const size_t num_tensors = ordered_usages.size();
+  UsageGraph graph(num_tensors);
+  if (num_nodes == 0 || num_tensors <= 1) {
+    return graph;
+  }
+
+  const size_t num_words = (num_nodes + 63) / 64;
+  absl::flat_hash_map<ValueId, std::vector<size_t>> producers;
+  absl::flat_hash_map<ValueId, std::vector<size_t>> users;
+  // Bit u in strict_ancestors[v] is set iff there is a guaranteed directed RAW
+  // path u ->+ v (with u < v).
+  std::vector<uint64_t> strict_ancestors(num_nodes * num_words, 0);
+
+  for (size_t v = 0; v < num_nodes; ++v) {
+    const auto& node = gpu_model.nodes[v];
+    uint64_t* v_anc = &strict_ancestors[v * num_words];
+    for (ValueId id : node.inputs) {
+      AppendUnique(users[id], v);
+      auto it = producers.find(id);
+      if (it == producers.end()) {
+        continue;
+      }
+      for (size_t u : it->second) {
+        // Propagate only if u is guaranteed to execute whenever v does.
+        const auto& u_tags = gpu_model.nodes[u].optional_tag;
+        if (!absl::c_all_of(u_tags, [&](int tag) {
+              return node.optional_tag.contains(tag);
+            })) {
+          continue;
+        }
+        v_anc[u >> 6] |= uint64_t{1} << (u & 63);
+        const uint64_t* u_anc = &strict_ancestors[u * num_words];
+        for (size_t w = 0; w < num_words; ++w) {
+          v_anc[w] |= u_anc[w];
+        }
+      }
+    }
+    for (ValueId id : node.outputs) {
+      AppendUnique(producers[id], v);
+      AppendUnique(users[id], v);
+    }
+  }
+
+  absl::flat_hash_map<ValueId, bool> is_output;
+  for (const auto& [id, ref] : gpu_model.output_ids_and_refs) {
+    is_output[id] = true;
+  }
+
+  std::vector<const std::vector<size_t>*> tensor_producers(num_tensors,
+                                                           nullptr);
+  std::vector<const std::vector<size_t>*> tensor_users(num_tensors, nullptr);
+  std::vector<bool> tensor_is_output(num_tensors, false);
+  for (size_t i = 0; i < num_tensors; ++i) {
+    const ValueId id = ordered_usages[i].first;
+    tensor_is_output[i] = is_output.contains(id);
+    if (auto it = producers.find(id); it != producers.end()) {
+      tensor_producers[i] = &it->second;
+    }
+    if (auto it = users.find(id); it != users.end()) {
+      tensor_users[i] = &it->second;
+    }
+  }
+
+  for (size_t a = 0; a < num_tensors; ++a) {
+    if (tensor_is_output[a] || tensor_users[a] == nullptr ||
+        tensor_users[a]->empty()) {
+      continue;
+    }
+    const auto& a_users = *tensor_users[a];
+    const int a_last = ordered_usages[a].second.y;
+    for (size_t b = a + 1; b < num_tensors; ++b) {
+      if (a_last >= ordered_usages[b].second.x ||
+          tensor_producers[b] == nullptr || tensor_producers[b]->empty()) {
+        continue;
+      }
+      bool all_after = true;
+      for (size_t p : *tensor_producers[b]) {
+        const uint64_t* p_anc = &strict_ancestors[p * num_words];
+        for (size_t u : a_users) {
+          if (((p_anc[u >> 6] >> (u & 63)) & 1) == 0) {
+            all_after = false;
+            break;
+          }
+        }
+        if (!all_after) {
+          break;
+        }
+      }
+      if (all_after) {
+        graph[a].push_back(b);
+        graph[b].push_back(a);
+      }
+    }
+  }
+  return graph;
+}
+
 }  // namespace
 
 MemoryManager::TensorMemoryType MemoryManager::GetTensorMemoryType(Key key) {
@@ -143,7 +271,8 @@ MemoryManager::TensorMemoryType MemoryManager::GetTensorMemoryType(Key key) {
 absl::StatusOr<MemoryManager::ModelId> MemoryManager::AllocateMemory(
     const Environment& environment, const GpuModel& gpu_model,
     const ExternalTensorsInfo& external_tensors,
-    std::vector<std::unique_ptr<SpatialTensor>>& external_mutable_tensors) {
+    std::vector<std::unique_ptr<SpatialTensor>>& external_mutable_tensors,
+    ExecutionMode execution_mode) {
   for (const auto& [k, v] : gpu_model.tensors) {
     tensor_descriptors_[Key(next_model_id_, k)] = v;
   }
@@ -185,12 +314,14 @@ absl::StatusOr<MemoryManager::ModelId> MemoryManager::AllocateMemory(
   ABSL_RETURN_IF_ERROR(
       CollectUsageInformation(gpu_model, &buffer_usages, &texture_usages));
 
-  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(environment, buffer_usages));
+  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(environment, gpu_model,
+                                                buffer_usages, execution_mode));
   if (environment.GetDeviceUnhandledErrorsOutOfMemoryCount() > oom_before) {
     return absl::ResourceExhaustedError(
         "WebGPU ran out of memory while allocating intermediate buffers.");
   }
-  ABSL_RETURN_IF_ERROR(AllocateMemoryForTextures(environment, texture_usages));
+  ABSL_RETURN_IF_ERROR(AllocateMemoryForTextures(
+      environment, gpu_model, texture_usages, execution_mode));
   if (environment.GetDeviceUnhandledErrorsOutOfMemoryCount() > oom_before) {
     return absl::ResourceExhaustedError(
         "WebGPU ran out of memory while allocating intermediate textures.");
@@ -304,15 +435,18 @@ absl::Status MemoryManager::AllocateMemoryForConstTensors(
 }
 
 absl::Status MemoryManager::AllocateMemoryForBuffers(
-    const Environment& environment,
-    const std::map<ValueId, int2>& buffer_usages) {
+    const Environment& environment, const GpuModel& gpu_model,
+    const std::map<ValueId, int2>& buffer_usages,
+    ExecutionMode execution_mode) {
   std::map<ValueId, int> value_id_to_shared_buffer_tensors;
 
   // Each tensor is bound as a single storage buffer binding, so it must fit
   // within both maxBufferSize and maxStorageBufferBindingSize.
   const uint64_t max_buffer_size = environment.GetInfo().GetMaxBufferSize();
+  const auto ordered_usages = OrderUsages(buffer_usages, execution_mode);
   std::vector<TensorUsageRecord<size_t>> usage_records;
-  for (const auto& [tensor_id, task_range] : buffer_usages) {
+  usage_records.reserve(ordered_usages.size());
+  for (const auto& [tensor_id, task_range] : ordered_usages) {
     const auto& td = GetTensorDescriptor(Key(next_model_id_, tensor_id));
     const uint64_t buffer_size = td.GetMemorySizeInBytes();
     if (max_buffer_size > 0 && buffer_size > max_buffer_size) {
@@ -333,8 +467,16 @@ absl::Status MemoryManager::AllocateMemoryForBuffers(
   }
 
   ObjectsAssignment<size_t> assignment;
-  ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(
-      usage_records, MemoryStrategy::kGreedyBest, &assignment));
+  if (execution_mode == ExecutionMode::kParallel) {
+    const UsageGraph reallocation_graph =
+        BuildReallocationGraph(gpu_model, ordered_usages);
+    ABSL_RETURN_IF_ERROR(
+        AssignObjectsToTensors(usage_records, MemoryStrategy::kGreedyInOrder,
+                               &assignment, &reallocation_graph));
+  } else {
+    ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(
+        usage_records, MemoryStrategy::kGreedyBest, &assignment));
+  }
 
   const int oom_before = environment.GetDeviceUnhandledErrorsOutOfMemoryCount();
   std::vector<wgpu::Buffer> buffers(assignment.object_sizes.size());
@@ -370,8 +512,9 @@ absl::Status MemoryManager::AllocateMemoryForBuffers(
 }
 
 absl::Status MemoryManager::AllocateMemoryForTextures(
-    const Environment& environment,
-    const std::map<ValueId, int2>& texture_usages) {
+    const Environment& environment, const GpuModel& gpu_model,
+    const std::map<ValueId, int2>& texture_usages,
+    ExecutionMode execution_mode) {
   std::map<ValueId, uint32_t> remap_from_value_ids;
   struct TensorDescComparator {
     TensorDescriptor tensor_desc;
@@ -385,8 +528,10 @@ absl::Status MemoryManager::AllocateMemoryForTextures(
              s.w == s2.w && s.d == s2.d && s.c == s2.c;
     }
   };
+  const auto ordered_usages = OrderUsages(texture_usages, execution_mode);
   std::vector<TensorUsageRecord<TensorDescComparator>> usage_records;
-  for (auto& usage : texture_usages) {
+  usage_records.reserve(ordered_usages.size());
+  for (const auto& usage : ordered_usages) {
     const auto& td = GetTensorDescriptor(Key(next_model_id_, usage.first));
     remap_from_value_ids[usage.first] = usage_records.size();
     usage_records.push_back({{td},
@@ -395,8 +540,16 @@ absl::Status MemoryManager::AllocateMemoryForTextures(
   }
 
   ObjectsAssignment<TensorDescComparator> assignment;
-  ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(
-      usage_records, MemoryStrategy::kEquality, &assignment));
+  if (execution_mode == ExecutionMode::kParallel) {
+    const UsageGraph reallocation_graph =
+        BuildReallocationGraph(gpu_model, ordered_usages);
+    ABSL_RETURN_IF_ERROR(
+        AssignObjectsToTensors(usage_records, MemoryStrategy::kEquality,
+                               &assignment, &reallocation_graph));
+  } else {
+    ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(
+        usage_records, MemoryStrategy::kEquality, &assignment));
+  }
 
   const int oom_before = environment.GetDeviceUnhandledErrorsOutOfMemoryCount();
   std::vector<std::pair<wgpu::Texture, wgpu::TextureView>> textures(

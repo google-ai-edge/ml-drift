@@ -81,8 +81,8 @@ absl::Status BestGreedy(
 // support more memory strategies.
 // If reallocation_graph is provided, assignment of shared objects support
 // parallel order of operation execution, but memory consumption in this case
-// can be larger. Currently only GREEDY_IN_ORDER strategy can use this
-// reallocation_graph.
+// can be larger. Currently only kGreedyInOrder and kEquality strategies can use
+// this reallocation_graph.
 template <typename TensorSizeT>
 absl::Status AssignObjectsToTensors(
     const std::vector<TensorUsageRecord<TensorSizeT>>& usage_records,
@@ -92,7 +92,7 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kNaive:
       return NaiveAssignment(usage_records, assignment);
     case MemoryStrategy::kEquality:
-      return EqualityAssignment(usage_records, assignment);
+      return EqualityAssignment(usage_records, assignment, reallocation_graph);
     default:
       return absl::InternalError(
           "MemoryStrategy is not supported with current tensor size type.");

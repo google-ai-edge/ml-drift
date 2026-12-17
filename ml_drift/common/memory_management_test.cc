@@ -357,5 +357,52 @@ TEST(Model, OffsetAssignmentWithAlignment) {
   EXPECT_EQ(offsets_assignment.total_size, 160);
 }
 
+TEST(Model, EqualityAssignmentWithReallocationGraph) {
+  // t0 [0,1], t1 [1,3] (branch A); t2 [2,3] (independent branch B);
+  // t3 [4,5] (strictly after branch A, not branch B).
+  const UsageGraph reallocation_graph = {
+      /*0=*/{3},
+      /*1=*/{},
+      /*2=*/{},
+      /*3=*/{0},
+  };
+
+  // size_t uses EqualityAssignmentWithHash.
+  std::vector<TensorUsageRecord<size_t>> hash_records{
+      {16, 0, 1}, {16, 1, 3}, {16, 2, 3}, {16, 4, 5}};
+  ObjectsAssignment<size_t> hash_seq;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(hash_records, MemoryStrategy::kEquality,
+                                   &hash_seq));
+  EXPECT_EQ(hash_seq.object_ids[2], hash_seq.object_ids[0]);
+
+  ObjectsAssignment<size_t> hash_par;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(hash_records, MemoryStrategy::kEquality,
+                                   &hash_par, &reallocation_graph));
+  EXPECT_NE(hash_par.object_ids[2], hash_par.object_ids[0]);
+  EXPECT_EQ(hash_par.object_ids[3], hash_par.object_ids[0]);
+
+  const UsageGraph bad_graph = {{}};
+  EXPECT_TRUE(absl::IsInvalidArgument(AssignObjectsToTensors(
+      hash_records, MemoryStrategy::kEquality, &hash_par, &bad_graph)));
+
+  // uint2 uses EqualityAssignment (unhashable path).
+  std::vector<TensorUsageRecord<uint2>> eq_records{{uint2(4, 4), 0, 1},
+                                                   {uint2(4, 4), 1, 3},
+                                                   {uint2(4, 4), 2, 3},
+                                                   {uint2(4, 4), 4, 5}};
+  ObjectsAssignment<uint2> eq_seq;
+  ABSL_ASSERT_OK(
+      AssignObjectsToTensors(eq_records, MemoryStrategy::kEquality, &eq_seq));
+  EXPECT_EQ(eq_seq.object_ids[2], eq_seq.object_ids[0]);
+
+  ObjectsAssignment<uint2> eq_par;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(eq_records, MemoryStrategy::kEquality,
+                                   &eq_par, &reallocation_graph));
+  EXPECT_NE(eq_par.object_ids[2], eq_par.object_ids[0]);
+  EXPECT_EQ(eq_par.object_ids[3], eq_par.object_ids[0]);
+  EXPECT_TRUE(absl::IsInvalidArgument(AssignObjectsToTensors(
+      eq_records, MemoryStrategy::kEquality, &eq_par, &bad_graph)));
+}
+
 }  // namespace
 }  // namespace ml_drift

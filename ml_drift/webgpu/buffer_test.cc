@@ -206,6 +206,126 @@ TEST(WebGpuBufferTest,
   EXPECT_THAT(model_id.status().message(), HasSubstr("max buffer size"));
 }
 
+const void* GetBackingHandle(const SpatialTensor* tensor) {
+  return tensor->GetBufferHandle()
+             ? static_cast<const void*>(tensor->GetBufferHandle().Get())
+             : static_cast<const void*>(tensor->GetTextureHandle().Get());
+}
+
+TEST(WebGpuBufferTest,
+     MemoryManagerParallelExecutionAvoidsCrossBranchAliasing) {
+  Environment env(wgpu::BackendType::Null);
+  ABSL_ASSERT_OK(env.Initialize({}));
+
+  for (TensorStorageType storage :
+       {TensorStorageType::kBuffer, TensorStorageType::kTexture2D}) {
+    // Two independent branches sharing input 0:
+    //   op0: 0 -> 10, op1: 10 -> 1 (out)
+    //   op2: 0 -> 20, op3: 20 -> 2 (out)
+    // Output ValueIds (1, 2) intentionally precede intermediate ids (10, 20).
+    GpuModel model;
+    TensorDescriptor desc(DataType::kFloat32, storage, Layout::kBHWC);
+    desc.SetBHWCShape(BHWC(1, 4, 4, 4));
+    for (ValueId id : {0, 1, 2, 10, 20}) {
+      model.tensors[id] = desc;
+    }
+    model.input_ids_and_refs = {{0, 0}};
+    model.output_ids_and_refs = {{1, 1}, {2, 2}};
+
+    auto add_node = [&](std::vector<ValueId> in, std::vector<ValueId> out) {
+      auto& n = model.nodes.emplace_back();
+      n.inputs = std::move(in);
+      n.outputs = std::move(out);
+    };
+    add_node({0}, {10});
+    add_node({10}, {1});
+    add_node({0}, {20});
+    add_node({20}, {2});
+
+    ExternalTensorsInfo ext_tensors;
+    std::vector<std::unique_ptr<SpatialTensor>> temp_seq;
+    MemoryManager seq_mm;
+    absl::StatusOr<MemoryManager::ModelId> seq_id =
+        seq_mm.AllocateMemory(env, model, ext_tensors, temp_seq);
+    ABSL_ASSERT_OK(seq_id.status());
+    EXPECT_EQ(GetBackingHandle(seq_mm.GetSpatialTensor({*seq_id, 10})),
+              GetBackingHandle(seq_mm.GetSpatialTensor({*seq_id, 20})));
+
+    std::vector<std::unique_ptr<SpatialTensor>> temp_par;
+    MemoryManager par_mm;
+    absl::StatusOr<MemoryManager::ModelId> par_id =
+        par_mm.AllocateMemory(env, model, ext_tensors, temp_par,
+                              MemoryManager::ExecutionMode::kParallel);
+    ABSL_ASSERT_OK(par_id.status());
+    EXPECT_NE(GetBackingHandle(par_mm.GetSpatialTensor({*par_id, 10})),
+              GetBackingHandle(par_mm.GetSpatialTensor({*par_id, 20})));
+  }
+}
+
+TEST(WebGpuBufferTest,
+     MemoryManagerParallelExecutionReusesAlongRawChainAndRespectsOptionalTags) {
+  Environment env(wgpu::BackendType::Null);
+  ABSL_ASSERT_OK(env.Initialize({}));
+
+  auto build_chain = [&](bool optional_middle) {
+    // Mixed buffer -> texture -> buffer chain (input 0 is a texture so tensor
+    // 10 is the only candidate buffer for tensor 12):
+    //   op0: 0(tex) -> 10(buf), op1: 10(buf) -> 11(tex), op2: 11(tex) ->
+    //   12(buf)
+    GpuModel model;
+    TensorDescriptor buf_desc(DataType::kFloat32, TensorStorageType::kBuffer,
+                              Layout::kBHWC);
+    buf_desc.SetBHWCShape(BHWC(1, 4, 4, 4));
+    TensorDescriptor tex_desc(DataType::kFloat32, TensorStorageType::kTexture2D,
+                              Layout::kBHWC);
+    tex_desc.SetBHWCShape(BHWC(1, 4, 4, 4));
+    model.tensors[0] = tex_desc;
+    model.tensors[10] = buf_desc;
+    model.tensors[11] = tex_desc;
+    model.tensors[12] = buf_desc;
+    model.input_ids_and_refs = {{0, 0}};
+    model.output_ids_and_refs = {{12, 12}};
+
+    auto& op0 = model.nodes.emplace_back();
+    op0.inputs = {0};
+    op0.outputs = {10};
+    auto& op1 = model.nodes.emplace_back();
+    op1.inputs = {10};
+    op1.outputs = {11};
+    if (optional_middle) {
+      op1.optional_tag.insert(1);
+    }
+    auto& op2 = model.nodes.emplace_back();
+    op2.inputs = {11};
+    op2.outputs = {12};
+    return model;
+  };
+
+  ExternalTensorsInfo ext_tensors;
+  {
+    GpuModel model = build_chain(/*optional_middle=*/false);
+    MemoryManager mm;
+    std::vector<std::unique_ptr<SpatialTensor>> temp;
+    absl::StatusOr<MemoryManager::ModelId> id = mm.AllocateMemory(
+        env, model, ext_tensors, temp, MemoryManager::ExecutionMode::kParallel);
+    ABSL_ASSERT_OK(id.status());
+    EXPECT_EQ(GetBackingHandle(mm.GetSpatialTensor({*id, 0})),
+              GetBackingHandle(mm.GetSpatialTensor({*id, 11})));
+    EXPECT_EQ(GetBackingHandle(mm.GetSpatialTensor({*id, 10})),
+              GetBackingHandle(mm.GetSpatialTensor({*id, 12})));
+  }
+  {
+    GpuModel model = build_chain(/*optional_middle=*/true);
+    MemoryManager mm;
+    std::vector<std::unique_ptr<SpatialTensor>> temp;
+    absl::StatusOr<MemoryManager::ModelId> id = mm.AllocateMemory(
+        env, model, ext_tensors, temp, MemoryManager::ExecutionMode::kParallel);
+    ABSL_ASSERT_OK(id.status());
+    EXPECT_NE(GetBackingHandle(mm.GetSpatialTensor({*id, 10})),
+              GetBackingHandle(mm.GetSpatialTensor({*id, 12})));
+  }
+}
+
 }  // namespace
 }  // namespace webgpu
 }  // namespace ml_drift

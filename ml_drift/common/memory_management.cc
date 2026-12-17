@@ -80,7 +80,8 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kNaive:
       return NaiveAssignment(usage_records, assignment);
     case MemoryStrategy::kEquality:
-      return EqualityAssignmentWithHash(usage_records, assignment);
+      return EqualityAssignmentWithHash(usage_records, assignment,
+                                        reallocation_graph);
     case MemoryStrategy::kGreedyInOrder:
       return GreedyInOrderAssignment(usage_records, assignment,
                                      reallocation_graph);
@@ -108,7 +109,8 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kNaive:
       return NaiveAssignment(usage_records, assignment);
     case MemoryStrategy::kEquality:
-      return EqualityAssignmentWithHash(usage_records, assignment);
+      return EqualityAssignmentWithHash(usage_records, assignment,
+                                        reallocation_graph);
     default:
       return absl::InternalError(
           "MemoryStrategy is not supported with current tensor size type.");
@@ -125,7 +127,7 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kNaive:
       return NaiveAssignment(usage_records, assignment);
     case MemoryStrategy::kEquality:
-      return EqualityAssignment(usage_records, assignment);
+      return EqualityAssignment(usage_records, assignment, reallocation_graph);
     case MemoryStrategy::kGreedyInOrder:
       return GreedyInOrderAssignmentMultidimensional(usage_records, assignment);
     default:
@@ -144,7 +146,7 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kNaive:
       return NaiveAssignment(usage_records, assignment);
     case MemoryStrategy::kEquality:
-      return EqualityAssignment(usage_records, assignment);
+      return EqualityAssignment(usage_records, assignment, reallocation_graph);
     case MemoryStrategy::kGreedyInOrder:
       return GreedyInOrderAssignmentMultidimensional(usage_records, assignment);
     default:
