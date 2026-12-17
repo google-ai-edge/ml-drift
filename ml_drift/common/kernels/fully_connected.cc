@@ -357,6 +357,69 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
                                 dst_slices, total_task_size,
                                 gpu_info.GetComputeUnitsCount());
 }
+
+bool IsRinged(const ConvRuntimeCheckDesc& runtime_check) {
+  return runtime_check.ring_o_offset_index.has_value() ||
+         runtime_check.ring_i_offset_index.has_value();
+}
+
+FullyConnected::Config SelectConfig(const FullyConnected::ConvParams& params,
+                                    const GpuInfo& gpu_info,
+                                    const OHWI& weights_shape,
+                                    CalculationsPrecision precision) {
+  const int3 logical_wg =
+      params.wg_size.x != 0 ? params.wg_size
+                            : GetWorkGroupSize(params, gpu_info, weights_shape);
+  ABSL_CHECK_GE(logical_wg.x, 1);
+  ABSL_CHECK_GE(logical_wg.y, 1);
+  ABSL_CHECK_EQ(logical_wg.z, 1);
+  FullyConnected::Config config;
+  config.wg_x = logical_wg.x;
+  config.wg_y = logical_wg.y;
+  if (config.wg_y > 1) {
+    const int block_spatial =
+        params.block_size.b * params.block_size.w * params.block_size.h;
+    config.local_batch_size =
+        fc::GetLocalBatchSize(gpu_info, precision, block_spatial, logical_wg);
+  }
+  return config;
+}
+
+absl::Status ValidateExternalWeights(
+    const WeightsDescription& weights_desc, const OHWI& weights_shape,
+    CalculationsPrecision precision,
+    const ConvRuntimeCheckDesc& runtime_check) {
+  if (IsRinged(runtime_check)) {
+    if (SizeInBitsOf(weights_desc.type) < 8) {
+      return absl::InvalidArgumentError(
+          "Unsupported WeightsDescription type for ringed weights.");
+    }
+    if (!weights_desc.IsLinearLayout()) {
+      return absl::InvalidArgumentError(
+          "Unsupported WeightsDescription layout for ringed weights.");
+    }
+  }
+  if (weights_desc.type == DataType::kFloat32 ||
+      weights_desc.type == DataType::kFloat16) {
+    if (weights_desc.type != DeduceDataTypeFromPrecision(precision)) {
+      return absl::InvalidArgumentError("Unsupported WeightsDescription type.");
+    }
+    if (weights_desc.layout == WeightsLayout::kOSpatialIOGroupI4O4 ||
+        weights_desc.layout == WeightsLayout::kOSpatialIOGroupO4I4 ||
+        weights_desc.layout ==
+            WeightsLayout::k2DX4I4YIsSpatialIAndXIsOOGroupO4) {
+      if (weights_desc.output_group_size != DivideRoundUp(weights_shape.o, 4)) {
+        return absl::InvalidArgumentError(
+            "Unsupported WeightsDescription output_group_size.");
+      }
+    } else {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported WeightsDescription layout: ",
+                       ToString(weights_desc.layout)));
+    }
+  }
+  return absl::OkStatus();
+}
 }  // namespace
 
 FullyConnected::FullyConnected(const TensorDescriptor& src,
@@ -386,15 +449,12 @@ FullyConnected::FullyConnected(const TensorDescriptor& src,
     args_.AddInt("groups_count_y");
   }
 
-  work_group_size_ =
-      conv_params_.wg_size.x != 0
-          ? conv_params_.wg_size
-          : GetWorkGroupSize(conv_params_, gpu_info, weights_shape);
-  wg_reduction_ = work_group_size_.y != 1;
-  const int scale_zp_group_size =
-      DivideRoundUp(weights_shape.i / conv_params.scale_zp_shape.i, 4);
-  code_ = GetFullyConnectedKernelCode(src, dst, precision, gpu_info,
-                                      weights_desc, scale_zp_group_size);
+  config_ = SelectConfig(conv_params_, gpu_info, weights_shape, precision);
+  // Keep 2D (wg_x, wg_y, 1) until external callers reading work_group_size_
+  // migrate to GetConfig(), after which this can flatten to 1D.
+  work_group_size_ = int3(config_.wg_x, config_.wg_y, 1);
+  code_ =
+      GetFullyConnectedKernelCode(src, dst, precision, gpu_info, weights_desc);
   if (gpu_info.IsMali()) {
     compiler_options_.push_back(CompilerOptions::kClFastRelaxedMath);
   }
@@ -483,8 +543,7 @@ std::string ReadRingedWeightsAsFloat(
 
 std::string ReadWeightsAsFloat(const FullyConnected::ConvParams& conv_params,
                                const WeightsDescription& weights_desc) {
-  if (conv_params.runtime_check.ring_o_offset_index.has_value() ||
-      conv_params.runtime_check.ring_i_offset_index.has_value()) {
+  if (IsRinged(conv_params.runtime_check)) {
     return ReadRingedWeightsAsFloat(conv_params, weights_desc);
   }
   std::string c;
@@ -500,30 +559,24 @@ std::string ReadWeightsAsFloat(const FullyConnected::ConvParams& conv_params,
     c += "    w3 = args.weights.Read<SType>(0, " + h_coord +
          ", src_s, dst_s * 4 + 3);\n";
   } else if (weights_desc.IsLinearLayout()) {
-    c += "    int linear_i4o4 = src_s * args.dst_tensor.Slices() + dst_s;\n";
-    if (conv_params.batched_weights) {
-      c += "    linear_i4o4 += w_batch_id * args.src_tensor.Slices() * "
-           "args.dst_tensor.Slices();\n";
-    }
     if (conv_params.sparse_2x4) {
-      c += "    uint weights = args.weights.Read(linear_i4o4);\n";
-      c += "    uint indexes = args.weights_indices.ReadAsU16(linear_i4o4);\n";
+      c += "    uint weights = args.weights.Read(w_idx);\n";
+      c += "    uint indexes = args.weights_indices.ReadAsU16(w_idx);\n";
       c += "    ucl::U32Sparse2x4ToU4x16AsVec4x4<SType>(weights, indexes, "
            "w0, w1, w2, w3);\n";
     } else if (fc::IsQuantized(conv_params.weights_type)) {
       if (conv_params.weights_type == DataType::kInt2) {
-        c += "    uint w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint w = args.weights.Read(w_idx);\n";
         c += "    ucl::U32x1ToU2x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
       } else if (conv_params.weights_type == DataType::kInt4) {
-        c += "    uint2 w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint2 w = args.weights.Read(w_idx);\n";
         c += "    ucl::U32x2ToU4x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
       } else {
-        c += "    uint4 w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint4 w = args.weights.Read(w_idx);\n";
         c += "    ucl::U32x4ToU8x16AsVec4x4<SType>(w, w0, w1, w2, w3);\n";
       }
     } else {
-      c += "    args.weights.ReadVec16AsVec4x4(w0, w1, w2, w3, "
-           "linear_i4o4);\n";
+      c += "    args.weights.ReadVec16AsVec4x4(w0, w1, w2, w3, w_idx);\n";
     }
   } else {
     std::string x_c = "dst_s";
@@ -555,13 +608,7 @@ std::string ReadWeightsAs4Uint8x4(const FullyConnected::ConvParams& conv_params,
                                   const WeightsDescription& weights_desc) {
   std::string c;
   std::string coords_2d;
-  if (weights_desc.IsLinearLayout()) {
-    c += "    int linear_i4o4 = src_s * args.dst_tensor.Slices() + dst_s;\n";
-    if (conv_params.batched_weights) {
-      c += "    linear_i4o4 += w_batch_id * args.src_tensor.Slices() * "
-           "args.dst_tensor.Slices();\n";
-    }
-  } else {
+  if (!weights_desc.IsLinearLayout()) {
     std::string x_c = "dst_s";
     std::string y_c = "src_s";
     if (conv_params.batched_weights) {
@@ -572,7 +619,7 @@ std::string ReadWeightsAs4Uint8x4(const FullyConnected::ConvParams& conv_params,
   if (fc::IsQuantized(conv_params.weights_type)) {
     if (conv_params.weights_type == DataType::kInt2) {
       if (weights_desc.IsLinearLayout()) {
-        c += "    uint w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint w = args.weights.Read(w_idx);\n";
       } else {
         c += "    uchar4 wt = args.weights.Read(" + coords_2d + ");\n";
         c += "    uint w = ucl::Reinterpret<uchar4, uint>(wt);\n";
@@ -583,7 +630,7 @@ std::string ReadWeightsAs4Uint8x4(const FullyConnected::ConvParams& conv_params,
       c += "    w3 = (w >> 6u) & 50529027u;\n";
     } else if (conv_params.weights_type == DataType::kInt4) {
       if (weights_desc.IsLinearLayout()) {
-        c += "    uint2 w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint2 w = args.weights.Read(w_idx);\n";
       } else {
         c += "    ushort4 wt = args.weights.Read(" + coords_2d + ");\n";
         c += "    uint2 w = ucl::Reinterpret<ushort4, uint2>(wt);\n";
@@ -605,7 +652,7 @@ std::string ReadWeightsAs4Uint8x4(const FullyConnected::ConvParams& conv_params,
 )";
     } else if (conv_params.weights_type == DataType::kInt8) {
       if (weights_desc.IsLinearLayout()) {
-        c += "    uint4 w = args.weights.Read(linear_i4o4);\n";
+        c += "    uint4 w = args.weights.Read(w_idx);\n";
       } else {
         c += "    uint4 w = args.weights.Read(" + coords_2d + ");\n";
       }
@@ -634,12 +681,16 @@ std::string ReadWeightsAs4Uint8x4(const FullyConnected::ConvParams& conv_params,
 std::string FullyConnected::GetFullyConnectedKernelCode(
     const TensorDescriptor& src, const TensorDescriptor& dst,
     CalculationsPrecision precision, const GpuInfo& gpu_info,
-    const WeightsDescription& weights_desc, int scale_zp_group_size) {
+    const WeightsDescription& weights_desc) {
   const int block_spatial = conv_params_.block_size.b *
                             conv_params_.block_size.w *
                             conv_params_.block_size.h;
   const bool int8_math = src.GetDataType() == DataType::kInt8;
   const bool is_quantized = fc::IsQuantized(conv_params_.weights_type);
+  const bool wg_reduction = config_.wg_y > 1;
+  const bool use_linear_idx =
+      weights_desc.IsLinearLayout() &&
+      (int8_math || !IsRinged(conv_params_.runtime_check));
 
   std::string c;
   if (int8_math) {
@@ -651,13 +702,16 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     }
   }
   c += "MAIN_FUNCTION($0) {\n";
-  c += "  int dst_s = ucl::GetGlobalId<0>();\n";
+  c += "  int tid_x = ucl::GetLocalId<0>();\n";
+  if (wg_reduction) {
+    c += "  int tid_y = ucl::GetLocalId<1>();\n";
+  }
+  c += "  int dst_s_wg_offset = ucl::GetGroupId<0>() * WG_SIZE_X;\n";
+  c += "  int dst_s = dst_s_wg_offset + tid_x;\n";
   c += fc::GetActiveDstSlices(conv_params_.runtime_check);
-  if (wg_reduction_) {
+  if (wg_reduction) {
     // We require uniform execution for the entire workgroup since we use a
     // memory barrier below.
-    c += "  int dst_s_wg_offset = ucl::GetGroupId<0>() * "
-         "ucl::GetGroupSize<0>();\n";
     c += "  if (dst_s_wg_offset >= dst_end_slice) return;\n";
   } else {
     c += "  if (dst_s >= dst_end_slice) return;\n";
@@ -765,14 +819,31 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += "  int src_end_slices = (src_end_ch + 3) / 4;\n";
     src_end_slices = "src_end_slices";
   }
-  if (wg_reduction_) {
-    c += "  int2 tid;\n";
-    c += "  tid.x = ucl::GetLocalId<0>();\n";
-    c += "  tid.y = ucl::GetLocalId<1>();\n";
+  if (wg_reduction) {
     c += "  if (dst_s < args.dst_tensor.Slices()) {\n";
   }
   const bool is_block_quantized = fc::IsBlockQuantized(
       conv_params_.weights_type, conv_params_.scale_zp_shape);
+  if (use_linear_idx) {
+    c += "  int w_row_stride = args.dst_tensor.Slices();\n";
+    c += "  int w_idx = dst_s;\n";
+    if (conv_params_.batched_weights) {
+      c += "  w_idx += w_batch_id * args.src_tensor.Slices() * "
+           "w_row_stride;\n";
+    }
+    if (is_block_quantized) {
+      if (wg_reduction) {
+        c += "  w_idx += tid_y * args.src_group_size * w_row_stride;\n";
+        c += "  int w_group_stride = (WG_SIZE_Y - 1) * args.src_group_size * "
+             "w_row_stride;\n";
+      }
+    } else if (wg_reduction) {
+      c += "  w_idx += tid_y * w_row_stride;\n";
+      c += "  int w_stride = WG_SIZE_Y * w_row_stride;\n";
+    } else {
+      c += "  int w_stride = w_row_stride;\n";
+    }
+  }
   const std::string o_slice = "dst_s";
   if (is_quantized && !int8_math) {
     c += "  Type w_scale;\n";
@@ -791,8 +862,8 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
           conv_params_.has_scalar_scale, conv_params_.has_scalar_zero_point);
     }
   }
-  const std::string start_slice = wg_reduction_ ? "tid.y" : "0";
-  const std::string slice_stride = wg_reduction_ ? "WG_SIZE_Y" : "1";
+  const std::string start_slice = wg_reduction ? "tid_y" : "0";
+  const std::string slice_stride = wg_reduction ? "WG_SIZE_Y" : "1";
   if (is_block_quantized) {
     c += "  for (int src_group_id = " + start_slice +
          "; src_group_id < args.src_groups; src_group_id += " + slice_stride +
@@ -898,13 +969,21 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     // size shows unexpected slowdown. This workaround helps to restore
     // performance.
     const int dst_slices = DivideRoundUp(conv_params_.scale_zp_shape.o, 4);
-    if (dst_slices >= 1024 * 16 && dst_slices % work_group_size_.x == 0 &&
-        work_group_size_.y == 1) {
+    if (dst_slices >= 1024 * 16 && dst_slices % config_.wg_x == 0 &&
+        config_.wg_y == 1) {
       c += "    ucl::SyncThreads<WorkGroup, None>();\n";
     }
   }
   if (is_block_quantized) {
+    if (use_linear_idx) {
+      c += "    w_idx += w_row_stride;\n";
+    }
     c += "  } // end for block loop\n";
+    if (use_linear_idx && wg_reduction) {
+      c += "  w_idx += w_group_stride;\n";
+    }
+  } else if (use_linear_idx) {
+    c += "    w_idx += w_stride;\n";
   }
   c += "  } // end for loop\n";
   if (int8_math) {
@@ -913,29 +992,28 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
       c += fc::AdjustUintSum(r_name, conv_params_.weights_type);
     }
   }
-  if (wg_reduction_) {
+  if (wg_reduction) {
     c += "  } // end if condition\n";
-    const int local_batch_size = fc::GetLocalBatchSize(
-        gpu_info, precision, block_spatial, work_group_size_);
+    const int local_batch_size = config_.local_batch_size;
     c += "  __local AccType temp";
     if (local_batch_size != 1) {
       c += "[" + std::to_string(local_batch_size) + "]";
     }
-    c += "[" + std::to_string(work_group_size_.x * work_group_size_.y) + "];\n";
+    c += "[" + std::to_string(config_.wg_x * config_.wg_y) + "];\n";
 
     const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
     for (int group = 0; group < upload_groups; ++group) {
       const int first = group * local_batch_size;
       const int last =
           std::min(block_spatial - 1, first + local_batch_size - 1);
-      c += fc::GetReductionCode(first, last, local_batch_size, "tid.x", "tid.y",
+      c += fc::GetReductionCode(first, last, local_batch_size, "tid_x", "tid_y",
                                 "WG_SIZE_Y", "temp");
       if (group != upload_groups - 1) {
         c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
       }
     }
     c += "  if (dst_s >= dst_end_slice) return;\n";
-    c += "  if (tid.y != 0) return;\n";
+    c += "  if (tid_y != 0) return;\n";
   }
   c += fc::GenerateDstWrite(conv_params_.block_size, conv_params_.runtime_check,
                             conv_params_.has_bias, conv_params_.batched_weights,
@@ -947,8 +1025,8 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
                        {"Type", ToUclDataType(dst.GetDataType(), 4)},
                        {"AccSType", ToUclDataType(acc_type, 1)},
                        {"AccType", ToUclDataType(acc_type, 4)},
-                       {"WG_SIZE_X", std::to_string(work_group_size_.x)},
-                       {"WG_SIZE_Y", std::to_string(work_group_size_.y)}},
+                       {"WG_SIZE_X", std::to_string(config_.wg_x)},
+                       {"WG_SIZE_Y", std::to_string(config_.wg_y)}},
                       &c);
   return c;
 }
@@ -986,8 +1064,96 @@ int3 FullyConnected::GetGridSize() const {
              dst_[0]->Channels()),
         conv_params_.block_size, conv_params_.batched_weights);
   }
-  return int3(dst_[0]->Slices(), work_group_size_.y * spatial_groups,
-              w_batch_size);
+  return int3(dst_[0]->Slices(), config_.wg_y * spatial_groups, w_batch_size);
+}
+
+FullyConnected FullyConnected::Build(const GpuInfo& gpu_info,
+                                     CalculationsPrecision precision,
+                                     const TensorDescriptor& src,
+                                     const TensorDescriptor& dst,
+                                     const OHWI& weights_shape,
+                                     const WeightsDescription& weights_desc,
+                                     const BuildOptions& options) {
+  ConvParams conv_params;
+  conv_params.weights_type = options.external_weights
+                                 ? fc::GetDataTypeForWeights(weights_desc.type)
+                                 : weights_desc.type;
+  if (options.external_weights) {
+    if (options.external_weights->scale) {
+      conv_params.scale_zp_shape = options.external_weights->scale_zp_shape;
+    }
+    conv_params.has_zero_point =
+        options.external_weights->zero_point != nullptr ||
+        options.external_weights->scalar_zero_point.has_value();
+    conv_params.has_scalar_scale =
+        options.external_weights->scale == nullptr &&
+        options.external_weights->scalar_scale.has_value();
+    conv_params.has_scalar_zero_point =
+        options.external_weights->zero_point == nullptr &&
+        options.external_weights->scalar_zero_point.has_value();
+  }
+  conv_params.batched_weights = weights_shape.h != 1;
+  conv_params.softmax_input_activation = options.src_exp != nullptr;
+  conv_params.has_bias = options.bias != nullptr;
+  conv_params.sparse_2x4 = options.sparse_2x4;
+  if (options.batch_ids) {
+    conv_params.runtime_batch_ids =
+        options.dst_shape_ptr ? options.dst_shape_ptr->h : 1;
+  }
+  conv_params.runtime_check = options.runtime_check;
+  if (options.dst_shape_ptr) {
+    conv_params.dst_shape = *options.dst_shape_ptr;
+  }
+  const int max_tile = GetRecommendedMaxTotalSpatialSize(gpu_info, precision);
+  if (options.runtime_check.packed_groups.has_value()) {
+    conv_params.block_size = BHWC(1, 1, 4, 1);
+    if (options.dst_shape_ptr) {
+      const int average_task_size =
+          DivideRoundUp(options.dst_shape_ptr->w,
+                        options.runtime_check.packed_groups->num_groups);
+      conv_params.block_size.w = std::min(max_tile, average_task_size);
+    }
+    conv_params.wg_size = int3(64, 1, 1);
+  } else {
+    conv_params.block_size = fc::GetBlockSize(
+        options.dst_shape_ptr, conv_params.batched_weights, max_tile);
+    conv_params.spatial_groups =
+        HasSpatialGroups(options.dst_shape_ptr, conv_params.block_size,
+                         conv_params.batched_weights);
+  }
+  if (options.wg_size) {
+    conv_params.wg_size = *options.wg_size;
+  }
+  OHWI effective_weights_shape = weights_shape;
+  if (options.sparse_2x4) {
+    effective_weights_shape.i *= 2;
+  }
+  FullyConnected result(src, dst, precision, gpu_info, effective_weights_shape,
+                        weights_desc, conv_params);
+  if (options.batch_ids) {
+    result.AddSrcTensor("batch_ids", *options.batch_ids);
+  }
+  if (options.spatial_weights) {
+    result.AddSrcTensor("weights", *options.spatial_weights);
+  } else if (options.external_weights) {
+    if (options.sparse_2x4) {
+      fc::AddSparseWeightsArguments(*options.external_weights, /*vec_size=*/16,
+                                    &result);
+    } else {
+      const int vec_size = IsRinged(conv_params.runtime_check) ? 4 : 16;
+      fc::AddWeightsArguments(*options.external_weights, vec_size, &result);
+    }
+  }
+  if (options.bias) {
+    result.AddSrcTensor("biases", *options.bias);
+  }
+  if (options.src_exp) {
+    result.AddSrcTensor("src_exp", *options.src_exp);
+  }
+  if (!options.batch_ids && !options.sparse_2x4) {
+    fc::AddRuntimeParam(options.runtime_check, &result);
+  }
+  return result;
 }
 
 int GetRecommendedMaxTotalSpatialSize(const GpuInfo& gpu_info,
@@ -1030,37 +1196,20 @@ absl::StatusOr<FullyConnected> CreateFullyConnectedWeightsAreSpatialTensor(
   if (!IsFullyConnectedWeightsAreSpatialTensorSupported(weights_shape)) {
     return absl::InvalidArgumentError("Unsupported weights shape.");
   }
-  FullyConnected::ConvParams conv_params;
-  conv_params.weights_type = definition.src_tensors[1].GetDataType();
-  if (wg_size) {
-    conv_params.wg_size = *wg_size;
-  }
-  conv_params.batched_weights = weights_shape.h != 1;
-  conv_params.has_bias = bias != nullptr;
-  conv_params.runtime_check = runtime_check;
-  if (dst_shape_ptr) {
-    conv_params.dst_shape = *dst_shape_ptr;
-  }
   ABSL_CHECK(!runtime_check.packed_groups.has_value());
-  conv_params.block_size =
-      fc::GetBlockSize(dst_shape_ptr, conv_params.batched_weights,
-                       GetRecommendedMaxTotalSpatialSize(gpu_info, precision));
-  conv_params.spatial_groups = HasSpatialGroups(
-      dst_shape_ptr, conv_params.block_size, conv_params.batched_weights);
   WeightsDescription weights_desc;
   weights_desc.type = definition.src_tensors[1].GetDataType();
   weights_desc.layout = WeightsLayout::kUnknown;  // Using Spatial tensor as
                                                   // weights.
-  FullyConnected result(definition.src_tensors[0], definition.dst_tensors[0],
-                        precision, gpu_info, weights_shape, weights_desc,
-                        conv_params);
-  result.AddSrcTensor("weights", definition.src_tensors[1]);
-  if (bias) {
-    result.AddSrcTensor("biases", *bias);
-  }
-  fc::AddRuntimeParam(runtime_check, &result);
-
-  return result;
+  FullyConnected::BuildOptions options;
+  options.spatial_weights = &definition.src_tensors[1];
+  options.bias = bias;
+  options.dst_shape_ptr = dst_shape_ptr;
+  options.runtime_check = runtime_check;
+  options.wg_size = wg_size;
+  return FullyConnected::Build(gpu_info, precision, definition.src_tensors[0],
+                               definition.dst_tensors[0], weights_shape,
+                               weights_desc, options);
 }
 
 WeightsDescription GetFullyConnectedWeightsDesc(DataType weights_type,
@@ -1093,98 +1242,17 @@ absl::StatusOr<FullyConnected> CreateFullyConnectedExternalWeights(
     const ExternalWeights& weights, const TensorDescriptor* bias,
     const BHWC* dst_shape_ptr, const TensorDescriptor* src_exp,
     const ConvRuntimeCheckDesc& runtime_check, const int3* wg_size) {
-  const auto& weights_desc = weights.desc;
-  const auto& weights_shape = weights.shape;
-
-  if (runtime_check.ring_i_offset_index.has_value() ||
-      runtime_check.ring_o_offset_index.has_value()) {
-    if (SizeInBitsOf(weights_desc.type) < 8) {
-      return absl::InvalidArgumentError(
-          "Unsupported WeightsDescription type for ringed weights.");
-    }
-    if (!weights_desc.IsLinearLayout()) {
-      return absl::InvalidArgumentError(
-          "Unsupported WeightsDescription layout for ringed weights.");
-    }
-  }
-  if (weights_desc.type == DataType::kFloat32 ||
-      weights_desc.type == DataType::kFloat16) {
-    if (weights_desc.type != DeduceDataTypeFromPrecision(precision)) {
-      return absl::InvalidArgumentError("Unsupported WeightsDescription type.");
-    }
-    if (weights_desc.layout == WeightsLayout::kOSpatialIOGroupI4O4 ||
-        weights_desc.layout == WeightsLayout::kOSpatialIOGroupO4I4 ||
-        weights_desc.layout ==
-            WeightsLayout::k2DX4I4YIsSpatialIAndXIsOOGroupO4) {
-      if (weights_desc.output_group_size != DivideRoundUp(weights_shape.o, 4)) {
-        return absl::InvalidArgumentError(
-            "Unsupported WeightsDescription output_group_size.");
-      }
-    } else {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unsupported WeightsDescription layout: ",
-                       ToString(weights_desc.layout)));
-    }
-  }
-
-  FullyConnected::ConvParams conv_params;
-  conv_params.weights_type = fc::GetDataTypeForWeights(weights_desc.type);
-  if (weights.scale) {
-    conv_params.scale_zp_shape = weights.scale_zp_shape;
-  }
-  conv_params.batched_weights = weights_shape.h != 1;
-  conv_params.softmax_input_activation = src_exp != nullptr;
-  conv_params.has_bias = bias != nullptr;
-  conv_params.has_zero_point =
-      weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
-  conv_params.has_scalar_scale =
-      weights.scale == nullptr && weights.scalar_scale.has_value();
-  conv_params.has_scalar_zero_point =
-      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
-  conv_params.runtime_check = runtime_check;
-  if (dst_shape_ptr) {
-    conv_params.dst_shape = *dst_shape_ptr;
-  }
-  if (runtime_check.packed_groups.has_value()) {
-    conv_params.block_size = BHWC(1, 1, 1, 1);
-    conv_params.block_size.w = 4;
-    if (dst_shape_ptr) {
-      const int average_task_size = DivideRoundUp(
-          dst_shape_ptr->w, runtime_check.packed_groups->num_groups);
-      const int max_tile =
-          GetRecommendedMaxTotalSpatialSize(gpu_info, precision);
-      conv_params.block_size.w = std::min(max_tile, average_task_size);
-    }
-    conv_params.wg_size = int3(64, 1, 1);
-  } else {
-    conv_params.block_size = fc::GetBlockSize(
-        dst_shape_ptr, conv_params.batched_weights,
-        GetRecommendedMaxTotalSpatialSize(gpu_info, precision));
-    conv_params.spatial_groups = HasSpatialGroups(
-        dst_shape_ptr, conv_params.block_size, conv_params.batched_weights);
-  }
-  if (wg_size) {
-    conv_params.wg_size = *wg_size;
-  }
-  FullyConnected result(src, dst, precision, gpu_info, weights_shape,
-                        weights_desc, conv_params);
-
-  const bool vec4_elements =
-      conv_params.runtime_check.ring_o_offset_index.has_value() ||
-      conv_params.runtime_check.ring_i_offset_index.has_value();
-  const int vec_size = vec4_elements ? 4 : 16;
-  fc::AddWeightsArguments(weights, vec_size, &result);
-
-  if (bias) {
-    result.AddSrcTensor("biases", *bias);
-  }
-
-  if (src_exp) {
-    result.AddSrcTensor("src_exp", *src_exp);
-  }
-
-  fc::AddRuntimeParam(runtime_check, &result);
-  return result;
+  ABSL_RETURN_IF_ERROR(ValidateExternalWeights(weights.desc, weights.shape,
+                                               precision, runtime_check));
+  FullyConnected::BuildOptions options;
+  options.external_weights = &weights;
+  options.bias = bias;
+  options.dst_shape_ptr = dst_shape_ptr;
+  options.src_exp = src_exp;
+  options.runtime_check = runtime_check;
+  options.wg_size = wg_size;
+  return FullyConnected::Build(gpu_info, precision, src, dst, weights.shape,
+                               weights.desc, options);
 }
 
 absl::StatusOr<FullyConnected> CreateFullyConnectedWeightsBatchIds(
@@ -1192,47 +1260,13 @@ absl::StatusOr<FullyConnected> CreateFullyConnectedWeightsBatchIds(
     const TensorDescriptor& src, const TensorDescriptor& batch_ids,
     const TensorDescriptor& dst, const ExternalWeights& weights,
     const TensorDescriptor* bias, const BHWC* dst_shape_ptr) {
-  const auto& weights_desc = weights.desc;
-  const auto& weights_shape = weights.shape;
-
-  FullyConnected::ConvParams conv_params;
-  conv_params.weights_type = fc::GetDataTypeForWeights(weights_desc.type);
-  if (weights.scale) {
-    conv_params.scale_zp_shape = weights.scale_zp_shape;
-  }
-  conv_params.batched_weights = weights_shape.h != 1;
-  conv_params.has_bias = bias != nullptr;
-  conv_params.has_zero_point =
-      weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
-  conv_params.has_scalar_scale =
-      weights.scale == nullptr && weights.scalar_scale.has_value();
-  conv_params.has_scalar_zero_point =
-      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
-  conv_params.runtime_batch_ids = dst_shape_ptr ? dst_shape_ptr->h : 1;
-  if (dst_shape_ptr) {
-    conv_params.dst_shape = *dst_shape_ptr;
-  }
-  conv_params.block_size =
-      fc::GetBlockSize(dst_shape_ptr, conv_params.batched_weights,
-                       GetRecommendedMaxTotalSpatialSize(gpu_info, precision));
-  conv_params.spatial_groups = HasSpatialGroups(
-      dst_shape_ptr, conv_params.block_size, conv_params.batched_weights);
-
-  FullyConnected result(src, dst, precision, gpu_info, weights_shape,
-                        weights_desc, conv_params);
-
-  result.AddSrcTensor("batch_ids", batch_ids);
-  const bool vec4_elements =
-      conv_params.runtime_check.ring_o_offset_index.has_value() ||
-      conv_params.runtime_check.ring_i_offset_index.has_value();
-  const int vec_size = vec4_elements ? 4 : 16;
-  fc::AddWeightsArguments(weights, vec_size, &result);
-
-  if (bias) {
-    result.AddSrcTensor("biases", *bias);
-  }
-
-  return result;
+  FullyConnected::BuildOptions options;
+  options.external_weights = &weights;
+  options.batch_ids = &batch_ids;
+  options.bias = bias;
+  options.dst_shape_ptr = dst_shape_ptr;
+  return FullyConnected::Build(gpu_info, precision, src, dst, weights.shape,
+                               weights.desc, options);
 }
 
 WeightsDescription GetFullyConnectedInt8WeightsDesc(const GpuInfo& gpu_info,
@@ -1290,40 +1324,14 @@ FullyConnected CreateFullyConnectedInt4Sparse2x4(
     const TensorDescriptor& src, const TensorDescriptor& dst,
     const ExternalWeights& weights, const TensorDescriptor* bias,
     const BHWC* dst_shape_ptr, const int3* wg_size) {
-  FullyConnected::ConvParams conv_params;
-  conv_params.weights_type = fc::GetDataTypeForWeights(weights.desc.type);
-  if (weights.scale) {
-    conv_params.scale_zp_shape = weights.scale_zp_shape;
-  }
-  conv_params.batched_weights = weights.shape.h != 1;
-  conv_params.has_bias = bias != nullptr;
-  conv_params.has_zero_point =
-      weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
-  conv_params.has_scalar_scale =
-      weights.scale == nullptr && weights.scalar_scale.has_value();
-  conv_params.has_scalar_zero_point =
-      weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
-  conv_params.sparse_2x4 = true;
-  if (dst_shape_ptr) {
-    conv_params.dst_shape = *dst_shape_ptr;
-  }
-  conv_params.block_size =
-      fc::GetBlockSize(dst_shape_ptr, conv_params.batched_weights,
-                       GetRecommendedMaxTotalSpatialSize(gpu_info, precision));
-  conv_params.spatial_groups = HasSpatialGroups(
-      dst_shape_ptr, conv_params.block_size, conv_params.batched_weights);
-  if (wg_size) {
-    conv_params.wg_size = *wg_size;
-  }
-  OHWI weights_shape = weights.shape;
-  weights_shape.i *= 2;
-  FullyConnected result(src, dst, precision, gpu_info, weights_shape,
-                        weights.desc, conv_params);
-  fc::AddSparseWeightsArguments(weights, /*vec_size=*/16, &result);
-  if (bias) {
-    result.AddSrcTensor("biases", *bias);
-  }
-  return result;
+  FullyConnected::BuildOptions options;
+  options.external_weights = &weights;
+  options.bias = bias;
+  options.dst_shape_ptr = dst_shape_ptr;
+  options.sparse_2x4 = true;
+  options.wg_size = wg_size;
+  return FullyConnected::Build(gpu_info, precision, src, dst, weights.shape,
+                               weights.desc, options);
 }
 
 }  // namespace ml_drift

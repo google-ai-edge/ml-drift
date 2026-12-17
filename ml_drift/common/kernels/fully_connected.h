@@ -47,6 +47,15 @@ class FullyConnected : public GPUOperation {
   absl::Status BindArguments(ArgumentsBinder* args) override;
   int3 GetGridSize() const override;
 
+  // Resolved kernel execution configuration.
+  struct Config {
+    int wg_x = 1;
+    int wg_y = 1;
+    int local_batch_size = 1;
+  };
+
+  const Config& GetConfig() const { return config_; }
+
   struct ConvParams {
     DataType weights_type;
     OHWI scale_zp_shape = OHWI(1, 1, 1, 1);  // applicable with int8/4/2 weights
@@ -72,11 +81,31 @@ class FullyConnected : public GPUOperation {
   FullyConnected& operator=(const FullyConnected&) = delete;
 
  private:
+  struct BuildOptions {
+    const ExternalWeights* external_weights = nullptr;
+    const TensorDescriptor* spatial_weights = nullptr;
+    const TensorDescriptor* batch_ids = nullptr;
+    const TensorDescriptor* bias = nullptr;
+    const BHWC* dst_shape_ptr = nullptr;
+    const TensorDescriptor* src_exp = nullptr;
+    ConvRuntimeCheckDesc runtime_check;
+    bool sparse_2x4 = false;
+    const int3* wg_size = nullptr;
+  };
+
   FullyConnected(const TensorDescriptor& src, const TensorDescriptor& dst,
                  CalculationsPrecision precision, const GpuInfo& gpu_info,
                  const OHWI& weights_shape,
                  const WeightsDescription& weights_desc,
                  const ConvParams& conv_params);
+
+  static FullyConnected Build(const GpuInfo& gpu_info,
+                              CalculationsPrecision precision,
+                              const TensorDescriptor& src,
+                              const TensorDescriptor& dst,
+                              const OHWI& weights_shape,
+                              const WeightsDescription& weights_desc,
+                              const BuildOptions& options);
   friend absl::StatusOr<FullyConnected>
   CreateFullyConnectedWeightsAreSpatialTensor(
       const GpuInfo& gpu_info, const OperationDef& definition,
@@ -104,9 +133,9 @@ class FullyConnected : public GPUOperation {
   std::string GetFullyConnectedKernelCode(
       const TensorDescriptor& src, const TensorDescriptor& dst,
       CalculationsPrecision precision, const GpuInfo& gpu_info,
-      const WeightsDescription& weights_desc, int scale_zp_group_size);
+      const WeightsDescription& weights_desc);
 
-  bool wg_reduction_;
+  Config config_;
   ConvParams conv_params_;
 };
 
