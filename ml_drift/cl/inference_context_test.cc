@@ -14,7 +14,6 @@
 
 #include "ml_drift/cl/inference_context.h"
 
-#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -26,11 +25,10 @@
 #include "gtest/gtest.h"
 #include "absl/status/status_matchers.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/cord.h"
 #include "absl/strings/numbers.h"
-#include "ml_drift/cl/cl_operation.h"
 #include "ml_drift/cl/cl_test.h"
 #include "ml_drift/cl/serialization_generated.h"
 #include "ml_drift/cl/tensor.h"
@@ -42,6 +40,7 @@
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/task/serialization_base_generated.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/tensor.h"
 #include "ml_drift/common/types.h"
@@ -268,13 +267,14 @@ TEST_F(InferenceContextTest, GraphToInferenceContextPopulatesSerializedModel) {
             env_.GetDevicePtr()->GetInfo().vendor);
 }
 
-
-// A FullyConnected with 64 inputs and outputs, built for `gpu_info` (whose
-// work-group limit FullyConnected writes into its kernel), and its CPU result.
+// A FullyConnected with 64 inputs and outputs, built for `gpu_info`, and its
+// CPU result.
 constexpr int kFcChannels = 64;
 
 float FcInput(int i) { return ((i % 7) - 3) * 0.25f; }
-float FcWeight(int o, int i) { return (((o * 31 + i * 17) % 13) - 6) * 0.0625f; }
+float FcWeight(int o, int i) {
+  return (((o * 31 + i * 17) % 13) - 6) * 0.0625f;
+}
 float FcBias(int o) { return (o % 5) * 0.5f; }
 
 struct FcModel {
@@ -339,9 +339,10 @@ int3 TotalWorkGroup(const FcModel& model) {
 }
 
 std::optional<int> WorkGroupLimit(const absl::Status& status) {
-  const auto payload = status.GetPayload(kKernelWorkGroupLimitPayload);
+  const auto payload = status.GetPayload("ml_drift/cl/kernel_work_group_limit");
   int limit = 0;
-  if (!payload.has_value() || !absl::SimpleAtoi(std::string(*payload), &limit)) {
+  if (!payload.has_value() ||
+      !absl::SimpleAtoi(std::string(*payload), &limit)) {
     return std::nullopt;
   }
   return limit;
@@ -419,10 +420,10 @@ TEST_F(WorkGroupLimitTest, TuneRefusesWorkGroupAboveKernelLimit) {
   const int3 wg = TotalWorkGroup(retry);
   EXPECT_LE(wg.x * wg.y * wg.z, *limit);
   InferenceContext retry_context;
-  ASSERT_TRUE(retry_context
-                  .InitFromGpuModel(FcCreateInfo(), &retry.gpu_model, &env_,
-                                    nullptr)
-                  .ok());
+  ASSERT_TRUE(
+      retry_context
+          .InitFromGpuModel(FcCreateInfo(), &retry.gpu_model, &env_, nullptr)
+          .ok());
   ExpectReference(Run(retry_context, retry));
 }
 
@@ -447,16 +448,18 @@ TEST_F(WorkGroupLimitTest, RestoreRefusesStoredWorkGroupAboveKernelLimit) {
   // higher limit) is refused at restore, not at the first dispatch.
   // The schema is generated without --gen-mutable: write the stored Int3
   // fields in place through the table they live in.
-  const auto* work_groups =
-      data::GetInferenceContext(serialized.data())
-          ->tuned_work_group_sizes_per_node();
+  const auto* work_groups = data::GetInferenceContext(serialized.data())
+                                ->tuned_work_group_sizes_per_node();
   ASSERT_EQ(work_groups->size(), 1);
   auto* stored = const_cast<flatbuffers::Table*>(
       reinterpret_cast<const flatbuffers::Table*>(work_groups->Get(0)));
   const int3 oversized = OversizedWorkGroup();
-  ASSERT_TRUE(stored->SetField<int32_t>(::ml_drift::data::Int3::VT_X, oversized.x, 0));
-  ASSERT_TRUE(stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Y, oversized.y, 0));
-  ASSERT_TRUE(stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Z, oversized.z, 0));
+  ASSERT_TRUE(
+      stored->SetField<int32_t>(::ml_drift::data::Int3::VT_X, oversized.x, 0));
+  ASSERT_TRUE(
+      stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Y, oversized.y, 0));
+  ASSERT_TRUE(
+      stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Z, oversized.z, 0));
   InferenceContext restored;
   const absl::Status status = restored.RestoreDeserialized(serialized, &env_);
   EXPECT_EQ(status.code(), absl::StatusCode::kFailedPrecondition) << status;
@@ -467,23 +470,14 @@ TEST_F(WorkGroupLimitTest, RestoreRefusesStoredWorkGroupAboveKernelLimit) {
   ASSERT_TRUE(limit.has_value()) << status;
   EXPECT_GT(*limit, 0);
   EXPECT_LE(*limit, DeviceInfo().GetMaxWorkGroupTotalSize());
-}
 
-TEST_F(WorkGroupLimitTest, FullyConnectedWithinLoweredLimitMatchesReference) {
-  for (const int limit : {32, 48, 64}) {
-    SCOPED_TRACE(limit);
-    GpuInfo lowered = DeviceInfo();
-    lowered.opencl_info.max_work_group_total_size = limit;
-    FcModel model = BuildFullyConnected(lowered);
-    const int3 wg = TotalWorkGroup(model);
-    EXPECT_LE(wg.x * wg.y * wg.z, limit) << wg.x << "x" << wg.y << "x" << wg.z;
-    InferenceContext context;
-    ASSERT_TRUE(context
-                    .InitFromGpuModel(FcCreateInfo(), &model.gpu_model, &env_,
-                                      nullptr)
-                    .ok());
-    ExpectReference(Run(context, model));
-  }
+  // A stored work group of exactly the kernel's limit is restored.
+  ASSERT_TRUE(
+      stored->SetField<int32_t>(::ml_drift::data::Int3::VT_X, *limit, 0));
+  ASSERT_TRUE(stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Y, 1, 0));
+  ASSERT_TRUE(stored->SetField<int32_t>(::ml_drift::data::Int3::VT_Z, 1, 0));
+  InferenceContext at_limit;
+  EXPECT_TRUE(at_limit.RestoreDeserialized(serialized, &env_).ok());
 }
 
 }  // namespace

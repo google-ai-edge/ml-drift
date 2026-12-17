@@ -55,7 +55,6 @@
 namespace ml_drift {
 namespace cl {
 
-// Payload naming the node whose operation failed to tune or restore.
 inline constexpr char kNodeNamePayload[] = "ml_drift/cl/node_name";
 
 struct CLNode {
@@ -184,6 +183,9 @@ class InferenceContext {
   absl::Status UpdateParams();
   void GetMutableNodes(const absl::flat_hash_map<ValueId, TensorDescriptor>&
                            external_mutable_tensors);
+  absl::Status ResetExternalMutableTensors(
+      const absl::flat_hash_map<ValueId, TensorDescriptor>&
+          external_mutable_tensors);
 
   absl::Status BuildExecutionPlan(Environment* env,
                                   bool allow_cl_khr_command_buffer);

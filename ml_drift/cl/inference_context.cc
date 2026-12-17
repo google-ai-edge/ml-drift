@@ -278,22 +278,16 @@ absl::Status InferenceContext::InitFromGpuModel(
   if (absl::Status status =
           Tune(tuning_type, gpu_info_, env->profiling_queue());
       !status.ok()) {
-    for (auto& external_tensor :
-         create_info.external_tensors.mutable_tensors) {
-      memory_manager_
-          ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
-          .IgnoreError();
-    }
+    ResetExternalMutableTensors(create_info.external_tensors.mutable_tensors)
+        .IgnoreError();
     return status;
   }
   ABSL_RETURN_IF_ERROR(
       BuildExecutionPlan(env, create_info.options.allow_cl_khr_command_buffer));
 
   // Reset external tensors to nullptr as they are allocated temporarily.
-  for (auto& external_tensor : create_info.external_tensors.mutable_tensors) {
-    ABSL_RETURN_IF_ERROR(memory_manager_->SetExternalTensor(
-        GetKey(external_tensor.first), nullptr));
-  }
+  ABSL_RETURN_IF_ERROR(ResetExternalMutableTensors(
+      create_info.external_tensors.mutable_tensors));
 
   if (serialized_model) {
     ABSL_ASSIGN_OR_RETURN(auto encoded_fb,
@@ -369,11 +363,8 @@ absl::Status InferenceContext::RestoreDeserialized(
             *env->program_cache(), fingerprint, env->GetDevicePtr()->GetInfo(),
             wg_size, &env->context());
         !status.ok()) {
-      for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
-        memory_manager_
-            ->SetExternalTensor(GetKey(external_tensor.first), nullptr)
-            .IgnoreError();
-      }
+      ResetExternalMutableTensors(create_info_copy.external_mutable_tensors)
+          .IgnoreError();
       return WithNodeName(status, nodes_[i].name);
     }
   }
@@ -381,7 +372,13 @@ absl::Status InferenceContext::RestoreDeserialized(
   ABSL_RETURN_IF_ERROR(UpdateParams());
   ABSL_RETURN_IF_ERROR(BuildExecutionPlan(
       env, create_info_copy.hints.allow_cl_khr_command_buffer));
-  for (auto& external_tensor : create_info_copy.external_mutable_tensors) {
+  return ResetExternalMutableTensors(create_info_copy.external_mutable_tensors);
+}
+
+absl::Status InferenceContext::ResetExternalMutableTensors(
+    const absl::flat_hash_map<ValueId, TensorDescriptor>&
+        external_mutable_tensors) {
+  for (const auto& external_tensor : external_mutable_tensors) {
     ABSL_RETURN_IF_ERROR(memory_manager_->SetExternalTensor(
         GetKey(external_tensor.first), nullptr));
   }

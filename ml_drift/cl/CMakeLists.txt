@@ -415,7 +415,6 @@ target_link_libraries(cl_arguments_test
 add_executable(inference_context_test inference_context_test.cc)
 target_link_libraries(inference_context_test
   PRIVATE
-    absl::cord
     absl::log
     absl::status
     absl::status_macros
@@ -425,7 +424,6 @@ target_link_libraries(inference_context_test
     flatbuffers
     gtest_main
     mld_cl_cl_arguments
-    mld_cl_cl_operation
     mld_cl_inference_context
     mld_cl_tensor
     mld_common_gpu_info
@@ -434,6 +432,7 @@ target_link_libraries(inference_context_test
     mld_common_operations
     mld_common_precision
     mld_common_shape
+    mld_common_task_serialization_base_cc_fbs
     mld_common_task_tensor_desc
     mld_common_tensor
     mld_common_types
