@@ -894,6 +894,9 @@ bool AppleInfo::IsSIMDMatMulFp32Perf2x() const {
 bool AppleInfo::IsRoundToNearestSupported() const { return IsBionic(); }
 
 int AppleInfo::GetComputeUnitsCount() const {
+  if (compute_units > 0) {
+    return compute_units;
+  }
   switch (gpu_type) {
     case AppleGpu::kA7:
       return 4;
@@ -924,9 +927,6 @@ int AppleInfo::GetComputeUnitsCount() const {
     // For some apple GPUs we can not receive exact CU count from name.
     // No official Metal API to receive this info.
     case AppleGpu::kA15:
-      if (compute_units != -1) {
-        return compute_units;
-      }
       return 5;
     case AppleGpu::kA16:
       return 5;

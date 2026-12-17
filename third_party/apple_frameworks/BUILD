@@ -5,8 +5,18 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "CoreFoundation",
+    linkopts = ["-framework CoreFoundation"],
+)
+
+cc_library(
     name = "Foundation",
     linkopts = ["-framework Foundation"],
+)
+
+cc_library(
+    name = "IOKit",
+    linkopts = ["-framework IOKit"],
 )
 
 cc_library(

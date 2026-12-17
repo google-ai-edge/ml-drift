@@ -520,5 +520,34 @@ TEST(GpuInfoTest, AmdIsXclipse) {
   EXPECT_FALSE(radeon.amd_info.IsXclipse());
 }
 
+TEST(GpuInfoTest, AppleSetComputeUnitsOverridesAllGpus) {
+  GpuInfo m5_max;
+  GetGpuInfoFromDeviceDescription("Apple M5 Max", GpuApi::kMetal, &m5_max);
+  EXPECT_EQ(m5_max.GetComputeUnitsCount(), 40);
+  m5_max.apple_info.SetComputeUnits(32);
+  EXPECT_EQ(m5_max.apple_info.GetComputeUnitsCount(), 32);
+  EXPECT_EQ(m5_max.GetComputeUnitsCount(), 32);
+
+  // Non-positive values fall back to the default table rather than returning 0.
+  m5_max.apple_info.SetComputeUnits(0);
+  EXPECT_EQ(m5_max.GetComputeUnitsCount(), 40);
+  m5_max.apple_info.SetComputeUnits(-1);
+  EXPECT_EQ(m5_max.GetComputeUnitsCount(), 40);
+
+  // Unknown future Apple GPUs also honor the runtime override.
+  GpuInfo unknown_apple;
+  GetGpuInfoFromDeviceDescription("Apple M99 Max", GpuApi::kMetal,
+                                  &unknown_apple);
+  EXPECT_EQ(unknown_apple.GetComputeUnitsCount(), 4);
+  unknown_apple.apple_info.SetComputeUnits(64);
+  EXPECT_EQ(unknown_apple.GetComputeUnitsCount(), 64);
+
+  // Existing A15 override continues to work.
+  AppleInfo a15("apple a15");
+  EXPECT_EQ(a15.GetComputeUnitsCount(), 5);
+  a15.SetComputeUnits(4);
+  EXPECT_EQ(a15.GetComputeUnitsCount(), 4);
+}
+
 }  // namespace
 }  // namespace ml_drift

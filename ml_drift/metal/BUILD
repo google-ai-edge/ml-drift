@@ -8,6 +8,14 @@ package(
 
 MIN_IOS_VERSION = "15.0"
 
+_MACOS_IOKIT_DEPS = select({
+    "//ml_drift:macos": [
+        "//third_party/apple_frameworks:CoreFoundation",
+        "//third_party/apple_frameworks:IOKit",
+    ],
+    "//conditions:default": [],
+})
+
 objc_library(
     name = "buffer",
     srcs = ["buffer.mm"],
@@ -142,7 +150,7 @@ objc_library(
         "//ml_drift/common:data_type",
         "//ml_drift/common:gpu_info",
         "//third_party/apple_frameworks:Metal",
-    ],
+    ] + _MACOS_IOKIT_DEPS,
 )
 
 objc_library(

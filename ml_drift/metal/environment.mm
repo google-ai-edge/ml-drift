@@ -14,7 +14,17 @@
 
 #include "ml_drift/metal/environment.h"
 
+#include <TargetConditionals.h>
+
+#if TARGET_OS_OSX
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/port.h>
+
+#include <cstdint>
+#else
 #include <sys/utsname.h>
+#endif
 
 #include <string>
 
@@ -25,11 +35,60 @@
 namespace ml_drift {
 namespace metal {
 namespace {
+#if TARGET_OS_OSX
+// Queries the exact Apple Silicon GPU core count from IOKit for `device`, or
+// returns -1 if unavailable (e.g., restricted sandbox or non-Apple GPU).
+int QueryAppleGpuCoreCount(id<MTLDevice> device) {
+  if (device == nil) {
+    return -1;
+  }
+  if (@available(macOS 10.13, *)) {
+    CFMutableDictionaryRef matching = IORegistryEntryIDMatching([device registryID]);
+    if (matching == nullptr) {
+      return -1;
+    }
+    mach_port_t main_port = MACH_PORT_NULL;
+    if (@available(macOS 12.0, *)) {
+      main_port = kIOMainPortDefault;
+    }
+    // IOServiceGetMatchingService consumes one reference on `matching`.
+    const io_service_t service = IOServiceGetMatchingService(main_port, matching);
+    if (service == IO_OBJECT_NULL) {
+      return -1;
+    }
+    int core_count = -1;
+    CFTypeRef prop =
+        IORegistryEntryCreateCFProperty(service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    if (prop != nullptr) {
+      if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int32_t value = 0;
+        if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &value) &&
+            value > 0) {
+          core_count = static_cast<int>(value);
+        }
+      }
+      CFRelease(prop);
+    }
+    IOObjectRelease(service);
+    return core_count;
+  }
+  return -1;
+}
+#endif  // TARGET_OS_OSX
+
 GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
   std::string device_name = std::string([[device name] UTF8String]);
   GpuInfo gpu_info;
   GetGpuInfoFromDeviceDescription(device_name, GpuApi::kMetal, &gpu_info);
 
+#if TARGET_OS_OSX
+  if (gpu_info.IsApple()) {
+    const int core_count = QueryAppleGpuCoreCount(device);
+    if (core_count > 0) {
+      gpu_info.apple_info.SetComputeUnits(core_count);
+    }
+  }
+#else
   if (gpu_info.apple_info.gpu_type == AppleGpu::kA15) {
     struct utsname system_info;
     uname(&system_info);
@@ -41,6 +100,7 @@ GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
       gpu_info.apple_info.SetComputeUnits(4);
     }
   }
+#endif  // TARGET_OS_OSX
 
   const bool family_apple1_or_2 =
       gpu_info.IsApple() &&
