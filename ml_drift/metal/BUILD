@@ -150,7 +150,23 @@ objc_library(
         "//ml_drift/common:data_type",
         "//ml_drift/common:gpu_info",
         "//third_party/apple_frameworks:Metal",
+        "@com_google_absl//absl/strings",
     ] + _MACOS_IOKIT_DEPS,
+)
+
+objc_library(
+    name = "environment_test_lib",
+    testonly = 1,
+    srcs = ["environment_test.mm"],
+    tags = ["manual"],
+    deps = [
+        ":environment",
+        ":metal_spatial_tensor",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common/task:tensor_desc",
+        "//third_party/apple_frameworks:Metal",
+        "//third_party/apple_frameworks:XCTest",
+    ],
 )
 
 objc_library(

@@ -28,6 +28,7 @@
 
 #include <string>
 
+#include "absl/strings/match.h"
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/metal/common.h"
@@ -76,10 +77,38 @@ int QueryAppleGpuCoreCount(id<MTLDevice> device) {
 }
 #endif  // TARGET_OS_OSX
 
+AppleInfo::Family GetAppleGpuFamily(id<MTLDevice> device, AppleInfo::Family default_family) {
+  if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
+    for (int family = static_cast<int>(AppleInfo::Family::kApple10);
+         family >= static_cast<int>(AppleInfo::Family::kApple1); --family) {
+      const MTLGPUFamily mtl_family =
+          static_cast<MTLGPUFamily>(static_cast<NSInteger>(MTLGPUFamilyApple1) + family - 1);
+      if ([device supportsFamily:mtl_family]) {
+        return static_cast<AppleInfo::Family>(family);
+      }
+    }
+  }
+  return default_family;
+}
+
 GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
-  std::string device_name = std::string([[device name] UTF8String]);
   GpuInfo gpu_info;
+  if (device == nil) {
+    gpu_info.gpu_api = GpuApi::kMetal;
+    return gpu_info;
+  }
+  const char* utf8_name = [[device name] UTF8String];
+  const std::string device_name = utf8_name != nullptr ? utf8_name : "";
   GetGpuInfoFromDeviceDescription(device_name, GpuApi::kMetal, &gpu_info);
+  gpu_info.metal_info.is_simulator = absl::StrContainsIgnoreCase(device_name, "simulator");
+  gpu_info.metal_info.is_paravirtual = absl::StrContainsIgnoreCase(device_name, "paravirtual");
+
+  // MTLSimDevice caps supportsFamily: at MTLGPUFamilyApple2. Skipping the query
+  // keeps Simulator on its kApple1 fallback instead of moving to kApple2.
+  if (gpu_info.IsApple() && gpu_info.apple_info.gpu_type == AppleGpu::kUnknown &&
+      !gpu_info.metal_info.is_simulator) {
+    gpu_info.apple_info.gpu_family = GetAppleGpuFamily(device, gpu_info.apple_info.gpu_family);
+  }
 
 #if TARGET_OS_OSX
   if (gpu_info.IsApple()) {
@@ -169,8 +198,6 @@ GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
                                  .result_type = DataType::kBfloat16});
     }
   }
-  gpu_info.metal_info.is_simulator =
-      absl::StrContains(device_name, "simulator");
 
   return gpu_info;
 }

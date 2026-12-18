@@ -290,6 +290,29 @@ TEST(AppleInfoTest, TestComputeUnitsCountAndFamily) {
   EXPECT_EQ(GetAppleInfo("Apple M5 Max").GetComputeUnitsCount(), 40);
 }
 
+TEST(AppleInfoTest, DefaultsUnrecognizedAppleGpusToApple1) {
+  EXPECT_EQ(GetAppleInfo("Apple A7 GPU").gpu_family,
+            AppleInfo::Family::kApple1);
+  EXPECT_EQ(GetAppleInfo("Apple A8 GPU").gpu_family,
+            AppleInfo::Family::kApple2);
+  EXPECT_EQ(GetAppleInfo("Apple A8X GPU").gpu_type, AppleGpu::kA8X);
+  EXPECT_EQ(GetAppleInfo("Apple M4 Pro").gpu_family,
+            AppleInfo::Family::kApple9);
+  EXPECT_EQ(GetAppleInfo("Apple A20 Pro GPU").gpu_family,
+            AppleInfo::Family::kApple10);
+
+  for (const std::string& description :
+       {"Apple A20 GPU", "Apple A21 Pro GPU", "Apple A70 GPU", "Apple M7 Max",
+        "Apple M10", "Apple M10 Pro"}) {
+    const AppleInfo info = GetAppleInfo(description);
+    EXPECT_EQ(info.gpu_type, AppleGpu::kUnknown) << description;
+    EXPECT_EQ(info.gpu_family, AppleInfo::Family::kApple1) << description;
+    EXPECT_TRUE(info.IsLocalMemoryPreferredOverGlobal()) << description;
+    EXPECT_FALSE(info.IsRoundToNearestSupported()) << description;
+    EXPECT_FALSE(info.IsSIMDMatMulSupported()) << description;
+  }
+}
+
 TEST(GpuInfoTest, DefaultInitialization) {
   GpuInfo gpu_info;
   EXPECT_EQ(gpu_info.vendor, GpuVendor::kUnknown);

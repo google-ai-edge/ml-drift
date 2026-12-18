@@ -822,6 +822,7 @@ struct MetalInfo {
   uint64_t image3d_max_depth = 0;
 
   bool is_simulator = false;
+  bool is_paravirtual = false;
 
   // True on macOS / iOS / tvOS / visionOS 26.2 and later, where
   // MetalPerformancePrimitives `mpp::tensor_ops::matmul2d` supports direct

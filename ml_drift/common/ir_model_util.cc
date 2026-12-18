@@ -235,7 +235,9 @@ absl::StatusOr<TensorDescriptor> GetTensorDescForValue(
   if (gpu_info.IsApiMetal() &&
       tensor->desc.GetStorageType() ==
           ::ml_drift::TensorStorageType::kTexture2D &&
-      !gpu_info.apple_info.IsFamilyApple1()) {
+      !gpu_info.apple_info.IsFamilyApple1() &&
+      !gpu_info.metal_info.is_simulator &&
+      !gpu_info.metal_info.is_paravirtual) {
     tensor->desc.SetUseBufferForWriteOnlyTexture2d(true);
   }
   return tensor->desc;

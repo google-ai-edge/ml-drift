@@ -51,7 +51,7 @@ constexpr uint64_t kMaxTotalOffsetSizeToEnableOffsetAssignment = 128L * 1024 * 1
 bool IsBufferBased(const GpuInfo& gpu_info, const TensorStorageType& type) {
   const bool family_apple1 =
       gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple1();
-  if (!family_apple1 &&
+  if (!family_apple1 && !gpu_info.metal_info.is_simulator && !gpu_info.metal_info.is_paravirtual &&
       (type == TensorStorageType::kTexture2D || type == TensorStorageType::kSingleTexture2D)) {
     return true;
   }
