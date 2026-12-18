@@ -88,7 +88,8 @@ absl::Status AssignObjectsToTensors(
     case MemoryStrategy::kGreedyByBreadth:
       return GreedyByBreadthAssignment(usage_records, assignment);
     case MemoryStrategy::kGreedyBySize:
-      return GreedyBySizeDistPriorityAssignment(usage_records, assignment);
+      return GreedyBySizeDistPriorityAssignment(usage_records, assignment,
+                                                reallocation_graph);
     case MemoryStrategy::kGreedyBest:
       return BestGreedy(usage_records, assignment);
     case MemoryStrategy::kMinCostFlow:
@@ -162,7 +163,7 @@ absl::Status AssignOffsetsToTensors(
     size_t base_addr_align_bytes, const UsageGraph* reallocation_graph) {
   if (strategy == MemoryStrategy::kGreedyBySize) {
     return GreedyBySizeAssignment(usage_records, base_addr_align_bytes,
-                                  assignment);
+                                  assignment, reallocation_graph);
   }
   ObjectsAssignment<size_t> objects_assignment;
   ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(

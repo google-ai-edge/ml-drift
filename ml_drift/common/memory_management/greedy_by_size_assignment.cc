@@ -65,8 +65,14 @@ struct SizeDistPriorityInfo {
 
 absl::Status GreedyBySizeAssignment(
     const std::vector<TensorUsageRecord<size_t>>& usage_records,
-    size_t base_addr_align_bytes, OffsetsAssignment* assignment) {
+    size_t base_addr_align_bytes, OffsetsAssignment* assignment,
+    const UsageGraph* reallocation_graph) {
   const size_t num_tensors = usage_records.size();
+  if (reallocation_graph != nullptr &&
+      reallocation_graph->size() != num_tensors) {
+    return absl::InvalidArgumentError(
+        "reallocation_graph size must match usage_records size.");
+  }
   assignment->offsets.resize(num_tensors);
   assignment->total_size = 0;
 
@@ -88,10 +94,15 @@ absl::Status GreedyBySizeAssignment(
     size_t best_offset = kNotAssigned;
     size_t prev_offset = 0;
     for (const auto& allocated_id : ordered_allocs) {
-      if (usage_records[allocated_id].last_task < rec->first_task ||
-          usage_records[allocated_id].first_task > rec->last_task) {
-        // Tensor allocated_id has usage interval, that doesn't intersect with
-        // current tensor's usage interval, so we skip it.
+      const bool non_overlapping =
+          usage_records[allocated_id].last_task < rec->first_task ||
+          usage_records[allocated_id].first_task > rec->last_task;
+      if (non_overlapping &&
+          (reallocation_graph == nullptr ||
+           std::binary_search((*reallocation_graph)[allocated_id].begin(),
+                              (*reallocation_graph)[allocated_id].end(),
+                              rec_with_idx.idx))) {
+        // Tensor allocated_id can share memory with current tensor, so skip it.
         continue;
       }
       size_t cur_offset = assignment->offsets[allocated_id];
@@ -166,11 +177,16 @@ absl::Status GreedyBySizeAssignment(
 // to reflect distance changes after that assignment.
 absl::Status GreedyBySizeDistPriorityAssignment(
     const std::vector<TensorUsageRecord<size_t>>& usage_records,
-    ObjectsAssignment<size_t>* assignment) {
+    ObjectsAssignment<size_t>* assignment,
+    const UsageGraph* reallocation_graph) {
+  size_t num_records = usage_records.size();
+  if (reallocation_graph != nullptr &&
+      reallocation_graph->size() != num_records) {
+    return absl::InvalidArgumentError(
+        "reallocation_graph size must match usage_records size.");
+  }
   std::vector<size_t> positional_max =
       CalculatePositionalMaximums(usage_records);
-
-  size_t num_records = usage_records.size();
   std::vector<SizeDistPriorityInfo> priority_info(num_records);
   for (size_t rec_id = 0; rec_id < usage_records.size(); ++rec_id) {
     priority_info[rec_id].tensor_usage_id = rec_id;
@@ -249,14 +265,19 @@ absl::Status GreedyBySizeDistPriorityAssignment(
       }
 
       size_t dist = kNotAssigned;
-      if (usage_records[rec_id].last_task <
-          usage_records[best_rec_id].first_task) {
-        dist = usage_records[best_rec_id].first_task -
-               usage_records[rec_id].last_task;
-      } else if (usage_records[best_rec_id].last_task <
-                 usage_records[rec_id].first_task) {
-        dist = usage_records[rec_id].first_task -
-               usage_records[best_rec_id].last_task;
+      if (reallocation_graph == nullptr ||
+          std::binary_search((*reallocation_graph)[best_rec_id].begin(),
+                             (*reallocation_graph)[best_rec_id].end(),
+                             rec_id)) {
+        if (usage_records[rec_id].last_task <
+            usage_records[best_rec_id].first_task) {
+          dist = usage_records[best_rec_id].first_task -
+                 usage_records[rec_id].last_task;
+        } else if (usage_records[best_rec_id].last_task <
+                   usage_records[rec_id].first_task) {
+          dist = usage_records[rec_id].first_task -
+                 usage_records[best_rec_id].last_task;
+        }
       }
 
       if (new_object) {

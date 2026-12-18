@@ -471,7 +471,7 @@ absl::Status MemoryManager::AllocateMemoryForBuffers(
     const UsageGraph reallocation_graph =
         BuildReallocationGraph(gpu_model, ordered_usages);
     ABSL_RETURN_IF_ERROR(
-        AssignObjectsToTensors(usage_records, MemoryStrategy::kGreedyInOrder,
+        AssignObjectsToTensors(usage_records, MemoryStrategy::kGreedyBySize,
                                &assignment, &reallocation_graph));
   } else {
     ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(

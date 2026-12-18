@@ -404,5 +404,68 @@ TEST(Model, EqualityAssignmentWithReallocationGraph) {
       eq_records, MemoryStrategy::kEquality, &eq_par, &bad_graph)));
 }
 
+TEST(Model, GreedyBySizeWithReallocationGraph) {
+  // t0 [0,1], t1 [1,3] (branch A); t2 [2,3] (independent branch B);
+  // t3 [4,5] (strictly after branch A, not branch B).
+  const UsageGraph reallocation_graph = {
+      /*0=*/{3},
+      /*1=*/{},
+      /*2=*/{},
+      /*3=*/{0},
+  };
+  std::vector<TensorUsageRecord<size_t>> records{
+      {32, 0, 1}, {16, 1, 3}, {32, 2, 3}, {24, 4, 5}};
+
+  ObjectsAssignment<size_t> seq;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(records, MemoryStrategy::kGreedyBySize,
+                                   &seq));
+  EXPECT_EQ(seq.object_ids[2], seq.object_ids[0]);
+
+  ObjectsAssignment<size_t> par;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(records, MemoryStrategy::kGreedyBySize,
+                                   &par, &reallocation_graph));
+  EXPECT_NE(par.object_ids[2], par.object_ids[0]);
+  EXPECT_EQ(par.object_ids[3], par.object_ids[0]);
+
+  const UsageGraph bad_graph = {{}};
+  EXPECT_TRUE(absl::IsInvalidArgument(AssignObjectsToTensors(
+      records, MemoryStrategy::kGreedyBySize, &par, &bad_graph)));
+
+  // Pairwise invalidation: t0 (64) gets obj 0 first, then closer t1 (32) joins
+  // obj 0; t2 (64) is compatible with t0 but NOT t1, so t1 joining obj 0 must
+  // invalidate obj 0 for t2.
+  const UsageGraph pairwise_graph = {
+      /*0=*/{1, 2},
+      /*1=*/{0},
+      /*2=*/{0},
+  };
+  std::vector<TensorUsageRecord<size_t>> pairwise_records{
+      {64, 0, 1}, {32, 2, 3}, {64, 4, 5}};
+  ObjectsAssignment<size_t> pairwise;
+  ABSL_ASSERT_OK(AssignObjectsToTensors(
+      pairwise_records, MemoryStrategy::kGreedyBySize, &pairwise,
+      &pairwise_graph));
+  EXPECT_EQ(pairwise.object_ids[1], pairwise.object_ids[0]);
+  EXPECT_NE(pairwise.object_ids[2], pairwise.object_ids[0]);
+  EXPECT_NE(pairwise.object_ids[2], pairwise.object_ids[1]);
+
+  // Offset assignment respects reallocation_graph as well.
+  OffsetsAssignment off_seq;
+  ABSL_ASSERT_OK(AssignOffsetsToTensors(records, MemoryStrategy::kGreedyBySize,
+                                   &off_seq, /*base_addr_align_bytes=*/1));
+  EXPECT_EQ(off_seq.offsets[2], off_seq.offsets[0]);
+
+  OffsetsAssignment off_par;
+  ABSL_ASSERT_OK(AssignOffsetsToTensors(records, MemoryStrategy::kGreedyBySize,
+                                   &off_par, /*base_addr_align_bytes=*/1,
+                                   &reallocation_graph));
+  EXPECT_NE(off_par.offsets[2], off_par.offsets[0]);
+  EXPECT_GE(off_par.total_size, 80);
+  EXPECT_EQ(off_par.offsets[3], off_par.offsets[0]);
+  EXPECT_TRUE(absl::IsInvalidArgument(AssignOffsetsToTensors(
+      records, MemoryStrategy::kGreedyBySize, &off_par,
+      /*base_addr_align_bytes=*/1, &bad_graph)));
+}
+
 }  // namespace
 }  // namespace ml_drift
