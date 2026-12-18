@@ -144,6 +144,12 @@ absl::Status FullyConnectedPackedGroupsTest(TestExecutionEnvironment& env,
                                             CalculationsPrecision precision,
                                             TensorStorageType storage);
 
+absl::Status FullyConnectedReductionModesTest(TestExecutionEnvironment& env,
+                                              CalculationsPrecision precision,
+                                              TensorStorageType storage);
+
+absl::Status FullyConnectedLocalBatchSizeCapTest();
+
 }  // namespace ml_drift
 
 #endif  // ML_DRIFT_COMMON_KERNELS_TESTS_FULLY_CONNECTED_TEST_UTIL_H_

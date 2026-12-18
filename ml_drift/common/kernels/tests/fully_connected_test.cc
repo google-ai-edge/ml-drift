@@ -444,6 +444,20 @@ TEST_P(FullyConnectedFloatTest, FullyConnectedPackedGroupsTest) {
   ABSL_ASSERT_OK(FullyConnectedPackedGroupsTest(*exec_env, precision(), storage()));
 }
 
+TEST_P(FullyConnectedFloatTest, FullyConnectedReductionModesTest) {
+  const DataType data_type = DeduceDataTypeFromPrecision(precision());
+  if (!exec_env->IsStorageSupported(storage(), data_type)) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type)
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      FullyConnectedReductionModesTest(*exec_env, precision(), storage()));
+}
+
+TEST(FullyConnectedConfigTest, LocalBatchSizeCappedBySharedMemoryBudget) {
+  ABSL_ASSERT_OK(FullyConnectedLocalBatchSizeCapTest());
+}
+
 INSTANTIATE_TEST_SUITE_P(
     FullyConnectedFloatTestSuite, FullyConnectedFloatTest,
     Combine(ValuesIn(GetCalculationsPrecisions()),
