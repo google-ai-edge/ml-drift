@@ -15,7 +15,6 @@
 #include "ml_drift/common/gpu_info.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -30,22 +29,6 @@
 
 namespace ml_drift {
 namespace {
-
-bool ContainsWholeToken(const std::string& text, const std::string& token) {
-  auto is_alnum = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) != 0;
-  };
-  for (std::string::size_type pos = text.find(token); pos != std::string::npos;
-       pos = text.find(token, pos + 1)) {
-    const std::string::size_type end = pos + token.size();
-    const bool start_ok = pos == 0 || !is_alnum(text[pos - 1]);
-    const bool end_ok = end == text.size() || !is_alnum(text[end]);
-    if (start_ok && end_ok) {
-      return true;
-    }
-  }
-  return false;
-}
 
 GpuVendor GetGpuVendor(const std::string& gpu_description) {
   const std::map<std::string, GpuVendor> kMapping = {
@@ -777,7 +760,7 @@ AppleInfo::AppleInfo(const std::string& gpu_description) {
   gpu_type = AppleGpu::kUnknown;
   std::string gpu_name = "";
   for (const auto& v : GetAppleGpuMapping()) {
-    if (ContainsWholeToken(gpu_description, v.first) &&
+    if (gpu_description.find(v.first) != std::string::npos &&
         v.first.size() > gpu_name.size()) {
       gpu_name = v.first;
       gpu_type = v.second;
@@ -2134,9 +2117,6 @@ uint64_t GpuInfo::GetMaxImageBufferWidth() const {
 namespace {
 
 int GetMetalMaxTextureArguments(const GpuInfo& gpu_info) {
-  if (gpu_info.metal_info.is_simulator) {
-    return 31;
-  }
   if (gpu_info.IsApple()) {
     if (gpu_info.apple_info.IsFamilyOrLower(AppleInfo::Family::kApple3)) {
       return 31;

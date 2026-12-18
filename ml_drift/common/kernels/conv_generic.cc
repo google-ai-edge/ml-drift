@@ -2377,44 +2377,41 @@ ConvGeneric::KernelParams GetKernelParamsForA9AndHigher(
   kernel_params.linear_spatial = false;
   kernel_params.linear_all = false;
   kernel_params.work_group_launch_order = int3(2, 0, 1);
-  if (!conv_params.different_weights_for_height) {
-    int g1 = GetGroupsCount(dst_shape, kernel_params.work_group_size,
-                            kernel_params.block_size);
-    int g2 = GetGroupsCountForLinearWH(
-        dst_shape,
-        {kernel_params.work_group_size.x * kernel_params.work_group_size.y, 1,
-         kernel_params.work_group_size.z},
-        kernel_params.block_size);
-    int g3 = GetGroupsCountForLinearWHS(
-        dst_shape,
-        {kernel_params.work_group_size.x * kernel_params.work_group_size.y *
-             kernel_params.work_group_size.z,
-         1, 1},
-        kernel_params.block_size);
-    if (g2 < g1) {
-      kernel_params.linear_spatial = true;
-      kernel_params.work_group_size = int3(
-          kernel_params.work_group_size.x * kernel_params.work_group_size.y, 1,
-          kernel_params.work_group_size.z);
-      kernel_params.work_group_launch_order = int3(0, 1, 2);
-    }
-    float precise_threshold = apple_info.IsBionic() ? 1.0f : 1.04f;
-    float precise_ratio = static_cast<float>(g2) / static_cast<float>(g3);
-    if (g3 > gpu_info.GetMaxWorkGroupsCountForX()) {
-      // Disable linear spatial if we don't have enough workgroups in
-      // x-dimension.
-      precise_ratio = 0.0f;
-    }
-    if (precise_ratio > precise_threshold) {
-      kernel_params.linear_spatial = false;
-      kernel_params.linear_all = true;
-      kernel_params.work_group_size = int3(kernel_params.work_group_size.x *
-                                               kernel_params.work_group_size.y *
-                                               kernel_params.work_group_size.z,
-                                           1, 1);
-      kernel_params.weights_upload_type =
-          ConvGeneric::WeightsUploadType::kGlobalMemory;
-    }
+  int g1 = GetGroupsCount(dst_shape, kernel_params.work_group_size,
+                          kernel_params.block_size);
+  int g2 = GetGroupsCountForLinearWH(
+      dst_shape,
+      {kernel_params.work_group_size.x * kernel_params.work_group_size.y, 1,
+       kernel_params.work_group_size.z},
+      kernel_params.block_size);
+  int g3 = GetGroupsCountForLinearWHS(
+      dst_shape,
+      {kernel_params.work_group_size.x * kernel_params.work_group_size.y *
+           kernel_params.work_group_size.z,
+       1, 1},
+      kernel_params.block_size);
+  if (g2 < g1) {
+    kernel_params.linear_spatial = true;
+    kernel_params.work_group_size =
+        int3(kernel_params.work_group_size.x * kernel_params.work_group_size.y,
+             1, kernel_params.work_group_size.z);
+    kernel_params.work_group_launch_order = int3(0, 1, 2);
+  }
+  float precise_threshold = apple_info.IsBionic() ? 1.0f : 1.04f;
+  float precise_ratio = static_cast<float>(g2) / static_cast<float>(g3);
+  if (g3 > gpu_info.GetMaxWorkGroupsCountForX()) {
+    // Disable linear spatial if we don't have enough workgroups in x-dimension.
+    precise_ratio = 0.0f;
+  }
+  if (precise_ratio > precise_threshold) {
+    kernel_params.linear_spatial = false;
+    kernel_params.linear_all = true;
+    kernel_params.work_group_size =
+        int3(kernel_params.work_group_size.x * kernel_params.work_group_size.y *
+                 kernel_params.work_group_size.z,
+             1, 1);
+    kernel_params.weights_upload_type =
+        ConvGeneric::WeightsUploadType::kGlobalMemory;
   }
   int total_elements = kernel_params.block_size.w * kernel_params.block_size.h *
                        kernel_params.block_size.d * kernel_params.block_size.c;
