@@ -35,6 +35,7 @@ if(NOT TARGET flatbuffers)
     flatc_host_tool
     SOURCE_DIR ${flatbuffers_SOURCE_DIR}
     BINARY_DIR ${CMAKE_BINARY_DIR}/_build_flatc_host
+    CMAKE_GENERATOR Ninja
     CMAKE_ARGS
       -DCMAKE_INSTALL_PREFIX=${HOST_TOOLS_DIR}
       -DFLATBUFFERS_BUILD_TESTS=OFF
