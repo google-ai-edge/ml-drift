@@ -57,8 +57,12 @@ ElementwiseDescriptor CreatePReLU(const PReLUAttributes& attr,
     const std::string x_coord = shape.w == 1 ? "0" : "X_COORD";
     const std::string y_coord = shape.h == 1 ? "0" : "Y_COORD";
     const std::string s_coord = shape.c == 1 ? "0" : "S_COORD";
-    alpha_read = absl::StrCat("Type alpha_val = args.alpha.Read(", x_coord,
-                              ", ", y_coord, ", ", s_coord, ");\n");
+    std::string coords = absl::StrCat(x_coord, ", ", y_coord, ", ", s_coord);
+    if (tensor_desc.HasAxis(Axis::kBatch)) {
+      absl::StrAppend(&coords, ", 0");
+    }
+    alpha_read =
+        absl::StrCat("Type alpha_val = args.alpha.Read(", coords, ");\n");
     if (shape.c == 1) {
       alpha_read += "  alpha_val.y = alpha_val.x;\n";
       alpha_read += "  alpha_val.z = alpha_val.x;\n";

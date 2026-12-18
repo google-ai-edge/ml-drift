@@ -27,6 +27,10 @@ absl::Status PReLUAlphaTest(TestExecutionEnvironment& env, DataType data_type,
 absl::Status PReLUHWCAlphaTest(TestExecutionEnvironment& env,
                                DataType data_type, TensorStorageType storage);
 
+absl::Status PReLUHWCAlphaBatchTest(TestExecutionEnvironment& env,
+                                    DataType data_type,
+                                    TensorStorageType storage);
+
 }  // namespace ml_drift
 
 #endif  // ML_DRIFT_COMMON_KERNELS_TESTS_PRELU_TEST_UTIL_H_
