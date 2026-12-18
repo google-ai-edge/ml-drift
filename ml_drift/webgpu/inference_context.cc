@@ -249,16 +249,9 @@ InferenceContext::UpdateMutableObjects(const Environment& env,
   external_tensors.immutable_tensors = create_info.external_immutable_tensors;
   external_tensors.mutable_tensors = create_info.external_mutable_tensors;
   std::vector<std::unique_ptr<SpatialTensor>> external_mutable_tensors;
-  // Use parallel-safe tensor allocation on Adreno to avoid pure compute WAR
-  // barriers between independent branches within a single submission
-  // (,).
-  const auto execution_mode = env.GetInfo().IsAdreno()
-                                  ? MemoryManager::ExecutionMode::kParallel
-                                  : MemoryManager::ExecutionMode::kSequential;
-  ABSL_ASSIGN_OR_RETURN(
-      model_id_,
-      memory_manager_.AllocateMemory(env, *gpu_model, external_tensors,
-                                     external_mutable_tensors, execution_mode));
+  ABSL_ASSIGN_OR_RETURN(model_id_, memory_manager_.AllocateMemory(
+                                       env, *gpu_model, external_tensors,
+                                       external_mutable_tensors));
   return external_mutable_tensors;
 }
 
