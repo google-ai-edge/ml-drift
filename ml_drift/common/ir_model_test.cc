@@ -232,6 +232,36 @@ TEST(IrModelTest, RemoveSimpleOp_FailsWhenBothAreGraphBoundaries) {
   EXPECT_FALSE(model.RemoveSimpleOp(op->id).ok());
 }
 
+TEST(IrModelTest, RemoveSimpleOp_FailsWhenInputAndOutputAreBothGraphOutputs) {
+  // input -> op1 -> output1 -> op2 -> output2
+  // `output1` and `output2` are both graph outputs.
+  IrModel model;
+  IrOp* op1 = model.add_op();
+  IrOp* op2 = model.add_op();
+
+  IrTensor* input = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                     ::ml_drift::HWC(1, 1, 1));
+  IrTensor* output1 = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                       ::ml_drift::HWC(1, 1, 1));
+  IrTensor* output2 = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                       ::ml_drift::HWC(1, 1, 1));
+
+  model.add_input(input->id);
+  model.add_output(output1->id);
+  model.add_output(output2->id);
+
+  model.AddConsumer(input->id, op1->id);
+  model.SetProducer(output1->id, op1->id);
+
+  model.AddConsumer(output1->id, op2->id);
+  model.SetProducer(output2->id, op2->id);
+
+  // Removing op2 would delete output1, which is a graph output.
+  const IrTensorId output1_id = output1->id;
+  EXPECT_FALSE(model.RemoveSimpleOp(op2->id).ok());
+  EXPECT_NE(model.tensor(output1_id), nullptr);
+}
+
 TEST(IrModelTest,
      RemoveSimpleOp_KeepOutput_MultipleConsumers_RewiresConsumers) {
   // input -> op1 -> intermediate -> op2 -> output

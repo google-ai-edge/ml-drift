@@ -429,6 +429,44 @@ TEST(IrRemoveNoopTest,
   EXPECT_NE(model.tensor(output->id), nullptr);
 }
 
+TEST(IrRemoveNoopTest, DoNotRemoveNoopWhenBothInputAndOutputAreGraphOutputs) {
+  // graph_input -> producer_op -> value -> reshape_op -> reshaped
+  // `value` and `reshaped` are both graph outputs.
+  IrModel model;
+  IrOp* producer_op = model.add_op();
+  IrOp* reshape_op = model.add_op();
+  reshape_op->name = ToString(OperationType::kReshape);
+  ReshapeAttributes attr;
+  attr.new_shape = ::ml_drift::BHWC(1, 1, 2, 4);
+  reshape_op->attr = attr;
+
+  IrTensor* graph_input = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                           ::ml_drift::BHWC(1, 1, 2, 4));
+  IrTensor* value = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                     ::ml_drift::BHWC(1, 1, 2, 4));
+  IrTensor* reshaped = model.add_tensor(::ml_drift::DataType::kFloat32,
+                                        ::ml_drift::BHWC(1, 1, 2, 4));
+
+  model.add_input(graph_input->id);
+  model.add_output(value->id);
+  model.add_output(reshaped->id);
+
+  model.AddConsumer(graph_input->id, producer_op->id);
+  model.SetProducer(value->id, producer_op->id);
+
+  model.AddConsumer(value->id, reshape_op->id);
+  model.SetProducer(reshaped->id, reshape_op->id);
+
+  const IrOpId reshape_op_id = reshape_op->id;
+  const IrTensorId value_id = value->id;
+  const IrTensorId reshaped_id = reshaped->id;
+  EXPECT_TRUE(TransformIrModel(&model).ok());
+
+  EXPECT_NE(model.op(reshape_op_id), nullptr);
+  EXPECT_NE(model.tensor(value_id), nullptr);
+  EXPECT_NE(model.tensor(reshaped_id), nullptr);
+}
+
 TEST(IrRemoveNoopTest, MergeConsecutiveReshapes_Smoke) {
   IrModel model;
   IrOp* producer_op = model.add_op();

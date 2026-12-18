@@ -147,7 +147,9 @@ absl::Status IrModel::RemoveSimpleOp(IrOpId op_id) {
   IrTensor* output_tensor = tensors_[op->outputs[0]].get();
 
   const bool keep_output = IsGraphOutput(output_tensor->id);
-  const bool keep_input = IsGraphInput(input_tensor->id);
+  // A graph output that also feeds this op must survive, like a graph input.
+  const bool keep_input =
+      IsGraphInput(input_tensor->id) || IsGraphOutput(input_tensor->id);
 
   if (keep_input && keep_output) {
     return absl::InvalidArgumentError(

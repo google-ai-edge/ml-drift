@@ -36,8 +36,10 @@ namespace {
 
 // Returns true if op was removed, and ~absl::OkStatus() if model is invalid
 absl::StatusOr<bool> TryRemoveNoop(IrModel* ir_model, const IrOp* op) {
+  // Keep the op if its input and output are both graph boundaries.
   if (op->inputs.size() == 1 && op->outputs.size() == 1 &&
-      ir_model->IsGraphInput(op->inputs[0]) &&
+      (ir_model->IsGraphInput(op->inputs[0]) ||
+       ir_model->IsGraphOutput(op->inputs[0])) &&
       ir_model->IsGraphOutput(op->outputs[0])) {
     return false;
   }
