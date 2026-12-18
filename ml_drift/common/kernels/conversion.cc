@@ -34,9 +34,14 @@ std::string SliceCoords(bool has_depth) {
   return has_depth ? "x, y, z, d, b" : "x, y, d, b";
 }
 
-// Decodes x, b, y, (z), d from the global ids for a kWBToX_HDToY_SToZ grid,
-// where grid_y is Height * Depth.
-std::string GetGridCoordsCode(const std::string& tensor_name, bool has_depth) {
+// Decodes x, b, y, (z), d from the global ids for a kWBToX_HDToY_SToZ grid
+// built on `tensor_name`.
+// `has_depth`: `tensor_name` has a Depth axis, so grid_y is Height * Depth and
+//   is split with Depth(). Depth() is only used in this case.
+// `need_z`: declare `z`, because some tensor in the kernel is accessed with
+//   rank-5 coordinates. Without `has_depth`, z is 0.
+std::string GetGridCoordsCode(const std::string& tensor_name, bool has_depth,
+                              bool need_z) {
   std::string c;
   c += "  int linear_id = ucl::GetGlobalId<0>();\n";
   c += "  int x = linear_id / args." + tensor_name + ".Batch();\n";
@@ -44,9 +49,14 @@ std::string GetGridCoordsCode(const std::string& tensor_name, bool has_depth) {
   if (has_depth) {
     c += "  int linear_id_1 = ucl::GetGlobalId<1>();\n";
     c += "  int y = linear_id_1 / args." + tensor_name + ".Depth();\n";
-    c += "  int z = linear_id_1 % args." + tensor_name + ".Depth();\n";
+    if (need_z) {
+      c += "  int z = linear_id_1 % args." + tensor_name + ".Depth();\n";
+    }
   } else {
     c += "  int y = ucl::GetGlobalId<1>();\n";
+    if (need_z) {
+      c += "  int z = 0;\n";
+    }
   }
   c += "  int d = ucl::GetGlobalId<2>();\n";
   return c;
@@ -75,12 +85,11 @@ TensorToTensor CreateTensorToTensorOp(const GpuInfo& gpu_info,
   op.tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   const bool src_depth = src_desc.HasAxis(Axis::kDepth);
   const bool dst_depth = dst_desc.HasAxis(Axis::kDepth);
-  // The grid follows dst. If only src has a Depth axis, its depth must be 1;
-  // z is then always 0 because dst.Depth() evaluates to 1.
-  const bool any_depth = src_depth || dst_depth;
-
+  // The grid follows dst. If only src has a Depth axis, its depth must be 1
+  // (same shape as dst), so it is read with z = 0.
   std::string c = "MAIN_FUNCTION($0) {\n";
-  c += GetGridCoordsCode("dst_tensor", any_depth);
+  c += GetGridCoordsCode("dst_tensor", /*has_depth=*/dst_depth,
+                         /*need_z=*/src_depth || dst_depth);
   c += "  if (x >= args.dst_tensor.Width() || y >= args.dst_tensor.Height() || "
        "d >= args.dst_tensor.Slices()) return;\n";
   c += "  args.src_tensor::type in_value = args.src_tensor.Read(" +
@@ -102,7 +111,7 @@ TensorToBhwcBuffer CreateTensorToBhwcBufferOp(
   const bool has_depth = src_desc.HasAxis(Axis::kDepth);
 
   std::string c = "MAIN_FUNCTION($0) {\n";
-  c += GetGridCoordsCode("tensor", has_depth);
+  c += GetGridCoordsCode("tensor", has_depth, /*need_z=*/has_depth);
   c += "  if (x >= args.tensor.Width() || y >= args.tensor.Height() || d >= "
        "args.tensor.Slices()) return;\n";
   c += "  args.tensor::type in_value = args.tensor.Read(" +
@@ -192,7 +201,7 @@ BhwcBufferToTensor CreateBhwcBufferToTensorOp(
   const bool has_depth = dst_desc.HasAxis(Axis::kDepth);
 
   std::string c = "MAIN_FUNCTION($0) {\n";
-  c += GetGridCoordsCode("tensor", has_depth);
+  c += GetGridCoordsCode("tensor", has_depth, /*need_z=*/has_depth);
   c += R"(
   if (x >= args.tensor.Width() || y >= args.tensor.Height() || d >= args.tensor.Slices()) return;
   int c = d * 4;
@@ -228,7 +237,7 @@ BhwcBufferToTensor CreateBhwcBufferAlignedToTensorOp(
   const bool has_depth = dst_desc.HasAxis(Axis::kDepth);
 
   std::string c = "MAIN_FUNCTION($0) {\n";
-  c += GetGridCoordsCode("tensor", has_depth);
+  c += GetGridCoordsCode("tensor", has_depth, /*need_z=*/has_depth);
   c += R"(
   if (x >= args.tensor.Width() || y >= args.tensor.Height() || d >= args.tensor.Slices()) return;
   int c = d * 4;
