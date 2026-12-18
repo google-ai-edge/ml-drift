@@ -70,13 +70,15 @@ class TensorToBhwcBuffer : public TensorToTensor {
  public:
   TensorToBhwcBuffer() = default;
   int3 GetGridSize() const override {
+    // Depth() is 1 for tensors without a Depth axis.
     if (is_aligned_) {
       const int total_size = src_[0]->Width() * src_[0]->Batch() *
-                             src_[0]->Height() * src_[0]->Channels();
+                             src_[0]->Height() * src_[0]->Depth() *
+                             src_[0]->Channels();
       return int3(DivideRoundUp(total_size, 4), 1, 1);
     } else {
-      return int3(src_[0]->Width() * src_[0]->Batch(), src_[0]->Height(),
-                  src_[0]->Slices());
+      return int3(src_[0]->Width() * src_[0]->Batch(),
+                  src_[0]->Height() * src_[0]->Depth(), src_[0]->Slices());
     }
   }
 
