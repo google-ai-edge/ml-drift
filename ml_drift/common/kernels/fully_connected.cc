@@ -363,158 +363,10 @@ bool IsRinged(const ConvRuntimeCheckDesc& runtime_check) {
          runtime_check.ring_i_offset_index.has_value();
 }
 
-inline bool IsPow2(int value) {
-  return value > 0 && (value & (value - 1)) == 0;
-}
-
-DataType ResolveAccType(CalculationsPrecision precision, DataType src_type) {
-  if (src_type == DataType::kInt8) {
-    return DataType::kInt32;
-  }
-  return precision == CalculationsPrecision::kF16 ? DataType::kFloat16
-                                                  : DataType::kFloat32;
-}
-
-int GetMaxLocalBytesPerWorkGroup(const GpuInfo& gpu_info) {
-  int max_bytes = 4096;
-  if (gpu_info.IsPowerVR()) {
-    max_bytes = 2048;  // Keep Common Store occupancy high.
-  } else if (gpu_info.IsAdreno() && gpu_info.adreno_info.IsLowEnd()) {
-    max_bytes = 1024;
-  }
-  if (gpu_info.IsApiWebGpu()) {
-    max_bytes = std::min(
-        max_bytes, gpu_info.webgpu_info.max_compute_workgroup_storage_size);
-  }
-  return max_bytes;
-}
-
-// Emits bank-conflict-free workgroup reduction across `tid_y` for accumulators
-// `r_sp0 .. r_sp{block_spatial - 1}`. Uses a 1-barrier sum for `wg_y <= 8`, an
-// unrolled radix-4 tree for power-of-two `wg_y > 8`, and a 2-stage reduction
-// for non-power-of-two `wg_y > 8`.
-std::string EmitReduction(const FullyConnected::Config& config,
-                          int block_spatial) {
-  const int ry = config.wg_y;
-  if (ry <= 1) {
-    return "";
-  }
-  const bool one_stage = ry <= 8;
-  const int rows = one_stage ? (ry - 1) : ry;
-  const int lb = config.local_batch_size;
-  auto slot = [&](int b, const std::string& r_expr) {
-    if (b == 0) {
-      return absl::StrCat("temp[(", r_expr, ") * WG_SIZE_X + tid_x]");
-    }
-    return absl::StrCat("temp[(", b * rows, " + ", r_expr,
-                        ") * WG_SIZE_X + tid_x]");
-  };
-
-  std::string c =
-      absl::StrCat("  __local AccType temp[", lb * rows * config.wg_x, "];\n");
-  const int groups = DivideRoundUp(block_spatial, lb);
-  for (int g = 0; g < groups; ++g) {
-    const int first = g * lb;
-    const int count = std::min(lb, block_spatial - first);
-    if (one_stage) {
-      // Single barrier, (ry - 1) rows, zero tail store.
-      c += "  if (tid_y > 0) {\n";
-      for (int b = 0; b < count; ++b) {
-        absl::StrAppend(&c, "    ", slot(b, "tid_y - 1"), " = r_sp", first + b,
-                        ";\n");
-      }
-      c += "  }\n";
-      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-      c += "  if (tid_y == 0) {\n";
-      for (int k = 0; k < rows; ++k) {
-        const std::string k_str = std::to_string(k);
-        for (int b = 0; b < count; ++b) {
-          absl::StrAppend(&c, "    r_sp", first + b, " += ", slot(b, k_str),
-                          ";\n");
-        }
-      }
-      c += "  }\n";
-    } else {
-      for (int b = 0; b < count; ++b) {
-        absl::StrAppend(&c, "  ", slot(b, "tid_y"), " = r_sp", first + b,
-                        ";\n");
-      }
-      if (IsPow2(ry)) {
-        // Unrolled radix-4 halves barriers vs binary tree and skips the final
-        // store.
-        int cur = ry;
-        while (cur > 1) {
-          const int step = (cur >= 4 && cur % 4 == 0) ? (cur / 4) : (cur / 2);
-          const int ways = cur / step;
-          c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-          if (step == 1) {
-            c += "  if (tid_y == 0) {\n";
-          } else {
-            absl::StrAppend(&c, "  if (tid_y < ", step, ") {\n");
-          }
-          for (int b = 0; b < count; ++b) {
-            const std::string r = absl::StrCat("r_sp", first + b);
-            for (int w = 1; w < ways; ++w) {
-              const std::string idx = step == 1
-                                          ? std::to_string(w)
-                                          : absl::StrCat("tid_y + ", w * step);
-              absl::StrAppend(&c, "    ", r, " += ", slot(b, idx), ";\n");
-            }
-            if (step > 1) {
-              absl::StrAppend(&c, "    ", slot(b, "tid_y"), " = ", r, ";\n");
-            }
-          }
-          c += "  }\n";
-          cur = step;
-        }
-      } else {
-        // Generic 2-stage reduction for non-power-of-two manual overrides.
-        const int s1 = ry <= 64 ? 8 : 16;
-        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-        absl::StrAppend(&c, "  if (tid_y < ", s1, ") {\n");
-        for (int off = s1; off < ry; off += s1) {
-          const bool guard = (off + s1 > ry);
-          if (guard) {
-            absl::StrAppend(&c, "    if (tid_y + ", off, " < ", ry, ") {\n");
-          }
-          const std::string idx = absl::StrCat("tid_y + ", off);
-          for (int b = 0; b < count; ++b) {
-            absl::StrAppend(&c, "      r_sp", first + b, " += ", slot(b, idx),
-                            ";\n");
-          }
-          if (guard) {
-            c += "    }\n";
-          }
-        }
-        for (int b = 0; b < count; ++b) {
-          absl::StrAppend(&c, "    ", slot(b, "tid_y"), " = r_sp", first + b,
-                          ";\n");
-        }
-        c += "  }\n";
-        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-        c += "  if (tid_y == 0) {\n";
-        for (int k = 1; k < s1; ++k) {
-          const std::string k_str = std::to_string(k);
-          for (int b = 0; b < count; ++b) {
-            absl::StrAppend(&c, "    r_sp", first + b, " += ", slot(b, k_str),
-                            ";\n");
-          }
-        }
-        c += "  }\n";
-      }
-    }
-    if (g + 1 < groups) {
-      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-    }
-  }
-  return c;
-}
-
 FullyConnected::Config SelectConfig(const FullyConnected::ConvParams& params,
                                     const GpuInfo& gpu_info,
                                     const OHWI& weights_shape,
-                                    CalculationsPrecision precision,
-                                    DataType src_type) {
+                                    CalculationsPrecision precision) {
   const int3 logical_wg =
       params.wg_size.x != 0 ? params.wg_size
                             : GetWorkGroupSize(params, gpu_info, weights_shape);
@@ -527,14 +379,8 @@ FullyConnected::Config SelectConfig(const FullyConnected::ConvParams& params,
   if (config.wg_y > 1) {
     const int block_spatial =
         params.block_size.b * params.block_size.w * params.block_size.h;
-    const DataType acc_type = ResolveAccType(precision, src_type);
-    const int elem_acc_bytes =
-        (acc_type == DataType::kFloat16 && gpu_info.SupportsFP16()) ? 8 : 16;
-    const int rows = config.wg_y <= 8 ? (config.wg_y - 1) : config.wg_y;
-    const int bytes_per_acc = std::max(1, rows * config.wg_x * elem_acc_bytes);
-    const int max_local_bytes = GetMaxLocalBytesPerWorkGroup(gpu_info);
-    config.local_batch_size = std::clamp(max_local_bytes / bytes_per_acc, 1,
-                                         std::min(8, block_spatial));
+    config.local_batch_size =
+        fc::GetLocalBatchSize(gpu_info, precision, block_spatial, logical_wg);
   }
   return config;
 }
@@ -603,8 +449,7 @@ FullyConnected::FullyConnected(const TensorDescriptor& src,
     args_.AddInt("groups_count_y");
   }
 
-  config_ = SelectConfig(conv_params_, gpu_info, weights_shape, precision,
-                         src.GetDataType());
+  config_ = SelectConfig(conv_params_, gpu_info, weights_shape, precision);
   // Keep 2D (wg_x, wg_y, 1) until external callers reading work_group_size_
   // migrate to GetConfig(), after which this can flatten to 1D.
   work_group_size_ = int3(config_.wg_x, config_.wg_y, 1);
@@ -928,7 +773,12 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
     c += fc::GetPackedGroupsParams(conv_params_.runtime_check, /*dim_id=*/1,
                                    conv_params_.block_size.w);
   }
-  const DataType acc_type = ResolveAccType(precision, src.GetDataType());
+  DataType acc_type = precision == CalculationsPrecision::kF16
+                          ? DataType::kFloat16
+                          : DataType::kFloat32;
+  if (src.GetDataType() == DataType::kInt8) {
+    acc_type = DataType::kInt32;
+  }
   const std::string zero_value = GetZeroValue(acc_type);
   for (int sp_id = 0; sp_id < block_spatial; ++sp_id) {
     const std::string r_name = "r_sp" + std::to_string(sp_id);
@@ -1144,7 +994,24 @@ std::string FullyConnected::GetFullyConnectedKernelCode(
   }
   if (wg_reduction) {
     c += "  } // end if condition\n";
-    c += EmitReduction(config_, block_spatial);
+    const int local_batch_size = config_.local_batch_size;
+    c += "  __local AccType temp";
+    if (local_batch_size != 1) {
+      c += "[" + std::to_string(local_batch_size) + "]";
+    }
+    c += "[" + std::to_string(config_.wg_x * config_.wg_y) + "];\n";
+
+    const int upload_groups = DivideRoundUp(block_spatial, local_batch_size);
+    for (int group = 0; group < upload_groups; ++group) {
+      const int first = group * local_batch_size;
+      const int last =
+          std::min(block_spatial - 1, first + local_batch_size - 1);
+      c += fc::GetReductionCode(first, last, local_batch_size, "tid_x", "tid_y",
+                                "WG_SIZE_Y", "temp");
+      if (group != upload_groups - 1) {
+        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+      }
+    }
     c += "  if (dst_s >= dst_end_slice) return;\n";
     c += "  if (tid_y != 0) return;\n";
   }

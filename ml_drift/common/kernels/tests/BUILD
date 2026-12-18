@@ -1109,7 +1109,6 @@ cc_library(
     hdrs = ["fully_connected_test_util.h"],
     deps = [
         "//ml_drift/common:data_type",
-        "//ml_drift/common:gpu_info",
         "//ml_drift/common:operations",
         "//ml_drift/common:precision",
         "//ml_drift/common:shape",

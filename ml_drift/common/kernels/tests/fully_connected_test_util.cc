@@ -22,13 +22,10 @@
 #include <vector>
 
 #include "gmock/gmock.h"
-#include "gtest/gtest.h"
-#include "absl/status/status_matchers.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/types/span.h"
 #include "ml_drift/common/data_type.h"
-#include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/kernels/fully_connected.h"
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
@@ -566,8 +563,7 @@ absl::Status FullyConnectedExternalTest(
     TestExecutionEnvironment& exec_env, const FullyConnectedAttributes attr,
     WeightsLayout weights_layout, const TensorFloat32& src_tensor,
     const OperationDef& op_def, CalculationsPrecision precision,
-    const TestingRuntimeChannels& runtime_channels = {},
-    const int3* wg_size = nullptr) {
+    const TestingRuntimeChannels& runtime_channels = {}) {
   TensorFloat32 dst_ref_tensor;
   if (attr.weights.shape.h != 1 || attr.weights.shape.w != 1) {
     dst_ref_tensor = FullyConnectedRefDifferentWeightsForHeight(
@@ -592,13 +588,13 @@ absl::Status FullyConnectedExternalTest(
   ExternalWeights external_weights;
   external_weights.desc = weights_desc;
   external_weights.shape = attr.weights.shape;
-  ABSL_ASSIGN_OR_RETURN(
-      auto operation,
-      CreateFullyConnectedExternalWeights(
-          exec_env.GetGpuInfo(), precision, op_def.src_tensors[0],
-          op_def.dst_tensors[0], external_weights, &bias_td,
-          &dst_ref_tensor.shape, /*src_exp=*/nullptr,
-          runtime_channels.GenerateConvRuntimeCheckDesc(), wg_size));
+  ABSL_ASSIGN_OR_RETURN(auto operation,
+                        CreateFullyConnectedExternalWeights(
+                            exec_env.GetGpuInfo(), precision,
+                            op_def.src_tensors[0], op_def.dst_tensors[0],
+                            external_weights, &bias_td, &dst_ref_tensor.shape,
+                            /*src_exp=*/nullptr,
+                            runtime_channels.GenerateConvRuntimeCheckDesc()));
 
   TensorDescriptor src_td = op_def.src_tensors[0];
   src_td.UploadData(src_tensor);
@@ -2676,124 +2672,6 @@ absl::Status FullyConnectedPackedGroupsTest(TestExecutionEnvironment& env,
       RemapFromReference(dst_packed, packed_groups_map, num_groups_per_item);
   float eps = GetEpsilon(precision, env.GetGpuInfo()) * 2.0f * src_channels;
   EXPECT_THAT(dst_tensor.data, Pointwise(FloatNear(eps), dst_ref.data));
-  return absl::OkStatus();
-}
-
-absl::Status FullyConnectedReductionModesTest(TestExecutionEnvironment& env,
-                                              CalculationsPrecision precision,
-                                              TensorStorageType storage) {
-  const DataType data_type = DeduceDataTypeFromPrecision(precision);
-  const GpuInfo& gpu_info = env.GetGpuInfo();
-  const int src_channels = 100;  // 25 slices (non-power-of-two).
-  const int dst_channels = 19;   // 5 slices (partial tail workgroup in X).
-
-  FullyConnectedAttributes attr;
-  attr.weights = MakeSyntheticTensor(OHWI(dst_channels, 1, 1, src_channels));
-  attr.weights.data.resize(attr.weights.shape.DimensionsProduct());
-  attr.bias = MakeSyntheticTensor(Linear(dst_channels));
-
-  OperationDef op_def;
-  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
-  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
-
-  auto run_cases = [&](int width, const std::vector<int3>& wg_sizes) {
-    TensorFloat32 src_tensor =
-        MakeSyntheticTensor(BHWC(1, 1, width, src_channels));
-    for (const int3& wg : wg_sizes) {
-      if (wg.x > gpu_info.GetMaxWorkGroupSizeForX() ||
-          wg.y > gpu_info.GetMaxWorkGroupSizeForY() ||
-          wg.x * wg.y > gpu_info.GetMaxWorkGroupTotalSize()) {
-        continue;
-      }
-      ABSL_EXPECT_OK(FullyConnectedExternalTest(
-          env, attr, WeightsLayout::kOSpatialIOGroupI4O4, src_tensor, op_def,
-          precision, /*runtime_channels=*/{}, &wg));
-    }
-  };
-
-  // Covers 1-barrier (wg_y <= 8), radix-4 (pow2 > 8, incl. wg_y > src_slices),
-  // and generic 2-stage (non-pow2 > 8, both s1 = 8 and s1 = 16).
-  run_cases(/*width=*/1, {int3(4, 2, 1), int3(4, 5, 1), int3(4, 16, 1),
-                          int3(4, 32, 1), int3(4, 12, 1), int3(2, 70, 1)});
-  // Multi-spatial batching with local_batch_size capping across all 3 paths.
-  run_cases(/*width=*/6, {int3(8, 8, 1), int3(8, 16, 1), int3(4, 12, 1)});
-  return absl::OkStatus();
-}
-
-absl::Status FullyConnectedLocalBatchSizeCapTest() {
-  const OHWI weights_shape(64, 1, 1, 256);
-  const BHWC dst_shape(1, 1, 6, 64);
-
-  auto check_float_lb = [&](const GpuInfo& gpu_info,
-                            CalculationsPrecision precision, const int3& wg,
-                            int expected_lb) -> absl::Status {
-    const DataType data_type = DeduceDataTypeFromPrecision(precision);
-    TensorDescriptor src(data_type, TensorStorageType::kBuffer, Layout::kHWC);
-    TensorDescriptor dst(data_type, TensorStorageType::kBuffer, Layout::kHWC);
-    ExternalWeights weights;
-    weights.shape = weights_shape;
-    weights.desc = GetFullyConnectedWeightsDesc(data_type, weights_shape);
-    ABSL_ASSIGN_OR_RETURN(
-        FullyConnected op,
-        CreateFullyConnectedExternalWeights(
-            gpu_info, precision, src, dst, weights, /*bias=*/nullptr,
-            &dst_shape, /*src_exp=*/nullptr, /*runtime_check=*/{}, &wg));
-    EXPECT_EQ(op.GetConfig().local_batch_size, expected_lb);
-    return absl::OkStatus();
-  };
-
-  // Generic OpenCL GPU: 4096 B shared-memory budget.
-  GpuInfo generic_gpu;
-  generic_gpu.gpu_api = GpuApi::kOpenCl;
-  generic_gpu.opencl_info.supports_fp16 = true;
-  // wg=(8, 8): rows=7; FP32 -> 7*8*16 = 896 B/acc -> 4096/896 = 4.
-  ABSL_RETURN_IF_ERROR(check_float_lb(generic_gpu, CalculationsPrecision::kF32,
-                                      int3(8, 8, 1), /*expected_lb=*/4));
-  // wg=(8, 16): rows=16; FP32 -> 16*8*16 = 2048 B/acc -> 4096/2048 = 2.
-  ABSL_RETURN_IF_ERROR(check_float_lb(generic_gpu, CalculationsPrecision::kF32,
-                                      int3(8, 16, 1), /*expected_lb=*/2));
-  // wg=(8, 8): rows=7; FP16 -> 7*8*8 = 448 B/acc -> min(6, 4096/448) = 6.
-  ABSL_RETURN_IF_ERROR(check_float_lb(generic_gpu, CalculationsPrecision::kF16,
-                                      int3(8, 8, 1), /*expected_lb=*/6));
-
-  // PowerVR: 2048 B budget caps FP16 wg=(8, 8) (448 B/acc) to 4.
-  GpuInfo powervr_gpu = generic_gpu;
-  powervr_gpu.vendor = GpuVendor::kPowerVR;
-  ABSL_RETURN_IF_ERROR(check_float_lb(powervr_gpu, CalculationsPrecision::kF16,
-                                      int3(8, 8, 1), /*expected_lb=*/4));
-
-  // Low-end Adreno: 1024 B budget caps FP32 wg=(4, 8) (448 B/acc) to 2.
-  GpuInfo low_adreno = generic_gpu;
-  low_adreno.vendor = GpuVendor::kQualcomm;
-  low_adreno.adreno_info.compute_units = 1;
-  ABSL_RETURN_IF_ERROR(check_float_lb(low_adreno, CalculationsPrecision::kF32,
-                                      int3(4, 8, 1), /*expected_lb=*/2));
-
-  // WebGPU constrained storage cap: 1024 B clamps FP32 wg=(8, 8) (896 B/acc) to
-  // 1.
-  GpuInfo webgpu;
-  webgpu.gpu_api = GpuApi::kWebGpu;
-  webgpu.webgpu_info.max_compute_workgroup_storage_size = 1024;
-  ABSL_RETURN_IF_ERROR(check_float_lb(webgpu, CalculationsPrecision::kF32,
-                                      int3(8, 8, 1), /*expected_lb=*/1));
-
-  // INT8 activations use kInt32 accumulators (16 B) even under kF16 precision.
-  TensorDescriptor src_i8(DataType::kInt8, TensorStorageType::kBuffer,
-                          Layout::kHWC);
-  TensorDescriptor dst_i32(DataType::kInt32, TensorStorageType::kBuffer,
-                           Layout::kHWC);
-  ExternalWeights weights_i8;
-  weights_i8.shape = weights_shape;
-  weights_i8.desc =
-      GetFullyConnectedInt8WeightsDesc(generic_gpu, weights_shape);
-  const int3 wg_16(8, 16, 1);
-  ABSL_ASSIGN_OR_RETURN(
-      FullyConnected op_i8,
-      CreateFullyConnectedExternalWeights(
-          generic_gpu, CalculationsPrecision::kF16, src_i8, dst_i32, weights_i8,
-          /*bias=*/nullptr, &dst_shape, /*src_exp=*/nullptr,
-          /*runtime_check=*/{}, &wg_16));
-  EXPECT_EQ(op_i8.GetConfig().local_batch_size, 2);
   return absl::OkStatus();
 }
 
