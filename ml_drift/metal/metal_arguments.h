@@ -163,6 +163,9 @@ class MetalArguments : public ArgumentsBinder {
   };
 
   std::map<std::string, MetalBufferDescriptor> buffers_;
+  mutable std::vector<__unsafe_unretained id<MTLBuffer>> flat_buffers_;
+  mutable std::vector<NSUInteger> flat_offsets_;
+  mutable bool flat_buffers_dirty_ = true;
   std::map<std::string, MetalImage2DDescriptor> images2d_;
   std::map<std::string, MetalImage2DArrayDescriptor> image2d_arrays_;
   std::map<std::string, MetalImage3DDescriptor> images3d_;
