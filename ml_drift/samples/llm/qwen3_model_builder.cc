@@ -686,43 +686,6 @@ void TransformQKVRmsNormRoPE(BuildContext& ctx, const TensorHandle& position,
   *q = q_dst;
 }
 
-// Fused GPU Kernel: Computes SiLU activation and multiplies by the Up
-// projection in the Feed-Forward (MLP) block.
-GPUOperation CreateSiluMulOp(const TensorDescriptor& gate_desc,
-                             const TensorDescriptor& up_desc,
-                             const TensorDescriptor& dst_desc) {
-  ElementwiseDescriptor op_desc;
-  op_desc.code = absl::Substitute(
-      R"(
-      float4 gate_f32 = ucl::Convert<float4>(in_value);
-      float4 up_f32 = ucl::Convert<float4>(in2_value);
-      float4 sig_val = 1.0f / (1.0f + exp(-gate_f32));
-      float4 silu_val = gate_f32 * sig_val;
-      float4 res_f32 = clamp(silu_val * up_f32, ucl::Init<float4>(-65504.0f), ucl::Init<float4>(65504.0f));
-      out_value = ucl::Convert<$0>(res_f32);
-  )",
-      ToUclDataType(dst_desc.GetDataType(), 4));
-  OperationDef definition;
-  definition.src_tensors.push_back(gate_desc);
-  definition.src_tensors.push_back(up_desc);
-  definition.dst_tensors.push_back(dst_desc);
-  GPUOperation op =
-      CreateGpuOperation(definition, std::move(op_desc),
-                         dst_desc.GetBHWCShape(), dst_desc.GetBHWCShape());
-  // SiLU (neg, exp, add, div = 4) + gate*up mul (1) = 5 FLOPs per element.
-  op.flops_ = dst_desc.GetBHWCShape().DimensionsProduct() * 5;
-  return op;
-}
-
-TensorHandle SiluMul(BuildContext& ctx, const TensorHandle& gate,
-                     const TensorHandle& up) {
-  TensorHandle dst = ctx.AddTensor(gate.tensor_desc);
-  auto silu_mul_op = std::make_unique<GPUOperation>(
-      CreateSiluMulOp(gate.tensor_desc, up.tensor_desc, dst.tensor_desc));
-  ctx.AddGpuOperation({gate, up}, {dst}, std::move(silu_mul_op), "silu_mul");
-  return dst;
-}
-
 // SECTION 3: TRANSFORMER LAYERS & NEURAL NETWORK BLOCKS
 
 // Root Mean Square Normalization (RMSNorm).
@@ -763,18 +726,20 @@ TensorHandle Linear(BuildContext& ctx, const TensorHandle& src,
 
 // Feed-Forward (MLP) Block for Qwen 3:
 //   1. Parallel Gate and Up projections (.mlp.gate_proj, .mlp.up_proj)
-//   2. Fused SiLU activation with gating elementwise multiplication (SiluMul)
+//   2. Fused SiLU activation with gating elementwise multiplication
+//      (ClampedSiluMul)
 //   3. Down projection (.mlp.down_proj)
-TensorHandle FFLayer(BuildContext& ctx, const TensorHandle& src,
-                     const std::string& name) {
+absl::StatusOr<TensorHandle> FFLayer(BuildContext& ctx, const TensorHandle& src,
+                                     const std::string& name) {
   TensorHandle up = Linear(ctx, src, absl::StrCat(name, ".mlp.up_proj"),
                            ctx.config.hidden_dimension);
   TensorHandle gate = Linear(ctx, src, absl::StrCat(name, ".mlp.gate_proj"),
                              ctx.config.hidden_dimension);
 
-  TensorHandle ff_hidden = SiluMul(ctx, gate, up);
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> ff_hidden,
+                        ctx.builder.AppendOp("ClampedSiluMul", {gate, up}));
 
-  return Linear(ctx, ff_hidden, absl::StrCat(name, ".mlp.down_proj"),
+  return Linear(ctx, ff_hidden[0], absl::StrCat(name, ".mlp.down_proj"),
                 ctx.config.model_dimension);
 }
 
@@ -899,7 +864,7 @@ absl::StatusOr<TensorHandle> TransformerLayer(
   // 2. Feed-Forward / MLP Block
   residual = x;
   x = RMSNorm(ctx, x, absl::StrCat(name, ".post_attention_layernorm"));
-  TensorHandle mlp_output = FFLayer(ctx, x, name);
+  ABSL_ASSIGN_OR_RETURN(TensorHandle mlp_output, FFLayer(ctx, x, name));
   return ctx.Add(mlp_output, residual);
 }
 

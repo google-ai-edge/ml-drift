@@ -308,7 +308,7 @@ prints:
     ranked by GPU time.
 2.  **Table 1 — High-Level LLM Component Summary**:
     *   **`MLP / FeedForward`**: `gate_proj`, `up_proj`, `down_proj`, and gated
-        activation (`ClampedGeluTanhMul` / `silu_mul`).
+        activation (`ClampedGeluTanhMul` / `ClampedSiluMul`).
     *   **`Attention Projections (QKV/O)`**: `q_proj`, `k_proj`, `v_proj`, and
         `o_proj` linear projections, separated into `(Local)` and `(Global)` in
         Table 2.
