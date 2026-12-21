@@ -379,7 +379,7 @@ LlmDispatchClassification ClassifyDispatch(
       absl::StartsWith(label, "cache_update")) {
     return {"RoPE & KV Cache", label};
   }
-  if (absl::StartsWith(label, "select_mask")) {
+  if (absl::StartsWith(label, "SelectMask")) {
     return {"Attention Core (QK^T, Softmax, SV)", "Attention Mask Select"};
   }
   if (absl::StartsWith(label, "softmax_reduce") ||
@@ -406,7 +406,7 @@ LlmDispatchClassification ClassifyDispatch(
   if (absl::StartsWith(label, "fc1x1") ||
       absl::StartsWith(label, "fully_connected") ||
       absl::StartsWith(label, "convolution")) {
-    if (absl::StrContains(label, "select_mask") ||
+    if (absl::StrContains(label, "SelectMask") ||
         (in_h == config.number_of_heads && out_h == config.number_of_heads)) {
       if (config.global_head_dimension.has_value() && in_c == global_head_dim) {
         return {"Attention Core (QK^T, Softmax, SV)",

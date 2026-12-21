@@ -238,40 +238,14 @@ int GetLocalCacheSize(const LlmConfig& config, int sequence_size) {
   return std::min(config.cache_size, (local_cache_size + 3) / 4 * 4);
 }
 
-// Generates token position IDs based on current runtime token offsets.
-
 // Applies attention masking by setting masked positions to -30000.0f.
-TensorHandle SelectMask(BuildContext& ctx, const TensorHandle& src,
-                        const TensorHandle& mask) {
-  TensorHandle dst = ctx.AddTensor(src.tensor_desc);
-  ElementwiseDescriptor op_desc;
-  // exp(-30000) underflows cleanly to exactly 0.0f.
-  if (src.tensor_desc.GetDataType() == DataType::kFloat32) {
-    op_desc.args.AddFloat("min_float", -30000.0f);
-  } else {
-    op_desc.args.AddHalf("min_float", static_cast<half>(-30000.0f));
-  }
-  op_desc.code = R"(
-      out_value.x = in2_value.x ? args.min_float : in_value.x;
-      out_value.y = in2_value.y ? args.min_float : in_value.y;
-      out_value.z = in2_value.z ? args.min_float : in_value.z;
-      out_value.w = in2_value.w ? args.min_float : in_value.w;
-  )";
-  OperationDef definition;
-  definition.src_tensors.push_back(src.tensor_desc);
-  definition.src_tensors.push_back(mask.tensor_desc);
-  definition.dst_tensors.push_back(dst.tensor_desc);
-  auto select_mask_op = std::make_unique<GPUOperation>(CreateGpuOperation(
-      definition, std::move(op_desc), mask.tensor_desc.GetBHWCShape(),
-      dst.tensor_desc.GetBHWCShape()));
-  select_mask_op->flops_ = dst.tensor_desc.GetBHWCShape().DimensionsProduct();
-  ctx.AddGpuOperation({src, mask}, {dst}, std::move(select_mask_op),
-                      "select_mask");
-  return dst;
+absl::StatusOr<TensorHandle> SelectMask(BuildContext& ctx,
+                                        const TensorHandle& src,
+                                        const TensorHandle& mask) {
+  ABSL_ASSIGN_OR_RETURN(std::vector<TensorHandle> dst,
+                        ctx.builder.AppendOp("SelectMask", {src, mask}));
+  return dst[0];
 }
-
-// GPU kernel generating causal and sliding-window attention masks.
-
 
 // Builds either a global causal attention mask or a local sliding-window mask.
 absl::StatusOr<TensorHandle> AttentionMask(BuildContext& ctx, bool is_global) {
@@ -899,7 +873,7 @@ absl::StatusOr<TensorHandle> SelfAttention(BuildContext& ctx,
   TensorHandle attn =
       ctx.FullyConnected(q, k_external_weights, /*biases=*/nullptr,
                          /*src_exp=*/nullptr, qk_runtime_check);
-  attn = SelectMask(ctx, attn, attention_mask);
+  ABSL_ASSIGN_OR_RETURN(attn, SelectMask(ctx, attn, attention_mask));
 
   SoftmaxRuntimeCheckDesc softmax_runtime_params;
   if (use_end_checks) {
