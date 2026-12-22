@@ -32,6 +32,7 @@
 #include "ml_drift/common/operations.h"
 #include "ml_drift/common/precision.h"
 #include "ml_drift/common/shape.h"
+#include "ml_drift/common/task/profiling_info.h"
 #include "ml_drift/common/task/tensor_desc.h"
 #include "ml_drift/common/tensor.h"
 #include "ml_drift/webgpu/environment.h"
@@ -351,6 +352,43 @@ TEST_F(InferenceContextTest, RestoreDeserializedMatchesOriginalContext) {
                                                  &create_info));
   ABSL_ASSERT_OK(restored_context.SetInputTensor(env_, in.id, src_tensor));
   EXPECT_EQ(GetModelResult(restored_context, out), 17.0f);
+}
+
+// Profile() must bind external tensors set since the last AddToQueue(), as
+// AddToQueue() does; otherwise the nodes that use them have no bind groups.
+TEST_F(InferenceContextTest, ProfileBindsMutableTensors) {
+  CreateGpuModelInfo create_info = {
+      .precision = CalculationsPrecision::kF32,
+      .storage_type = TensorStorageType::kBuffer,
+  };
+  GpuModel gpu_model;
+  auto [in, out] = BuildLinearModel(create_info, &gpu_model);
+  create_info.external_mutable_tensors[in.id] = gpu_model.tensors[in.id];
+  create_info.external_mutable_tensors[out.id] = gpu_model.tensors[out.id];
+  ABSL_ASSERT_OK(context_.InitFromGpuModel(env_, create_info, &gpu_model));
+
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, 1);
+  src_tensor.data = {5.0f};
+  TensorDescriptor in_desc = gpu_model.tensors[in.id];
+  in_desc.UploadData(src_tensor);
+  SpatialTensor in_tensor;
+  SpatialTensor out_tensor;
+  ABSL_ASSERT_OK(in_tensor.CreateFromDescriptor(env_.device(), in_desc));
+  ABSL_ASSERT_OK(
+      CreateTensor(env_.device(), gpu_model.tensors[out.id], &out_tensor));
+  ABSL_ASSERT_OK(context_.SetTensor(in.id, &in_tensor));
+  ABSL_ASSERT_OK(context_.SetTensor(out.id, &out_tensor));
+
+  ProfilingInfo profiling_info;
+  ABSL_ASSERT_OK(context_.Profile(env_, &profiling_info));
+
+  // Profiling runs every node, so the output is 5 * 3 + 2 = 17.
+  TensorDescriptor out_desc;
+  ABSL_ASSERT_OK(out_tensor.ToDescriptor(env_.device(), &out_desc));
+  TensorFloat32 dst_tensor;
+  out_desc.DownloadData(&dst_tensor);
+  EXPECT_EQ(dst_tensor.Get(0), 17.0f);
 }
 
 }  // namespace
