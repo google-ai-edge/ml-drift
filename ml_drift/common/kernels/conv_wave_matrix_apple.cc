@@ -109,7 +109,9 @@ ConvWaveMatrixApple::KernelParams PickKernelParams(
       }
       return params;
     }
-    const bool is_quantized = SizeInBitsOf(conv_params.weights_desc.type) <= 8;
+    const bool is_quantized =
+        conv_params.weights_desc.type != DataType::kUnknown &&
+        SizeInBitsOf(conv_params.weights_desc.type) <= 8;
     params.wg_m = 2;
     params.wg_n = dst_slices <= 8 ? 1 : 2;
     params.stage_k_steps = src_slices >= 16 ? 2 : 1;
@@ -308,6 +310,7 @@ CodeGenContext MakeCodeGenContext(
   const bool has_weights_conv = conv_params.HasBuiltInWeightsConversion();
   const bool quantized_weights =
       has_weights_conv && !is_int8 &&
+      conv_params.weights_desc.type != DataType::kUnknown &&
       SizeInBitsOf(conv_params.weights_desc.type) <= 8;
   const bool is_grouped_quant =
       quantized_weights && conv_params.scale_zp_shape.i != 1;
