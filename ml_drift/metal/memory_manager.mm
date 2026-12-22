@@ -137,7 +137,8 @@ uint64_t GetUniqueKey(const TensorDescriptor& tensor_desc) {
 
 absl::StatusOr<MemoryManager::ModelId> MemoryManager::AllocateMemory(
     const Environment& env, const GpuModel& gpu_model, const ExternalTensorsInfo& external_tensors,
-    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors) {
+    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors,
+    const absl::flat_hash_map<ValueId, ValueId>* buffer_aliases) {
   ModelId model_id = next_model_id_++;
   for (const auto& [id, desc] : gpu_model.tensors) {
     tensors_descs_[Key(model_id, id)] = desc;
@@ -149,7 +150,32 @@ absl::StatusOr<MemoryManager::ModelId> MemoryManager::AllocateMemory(
   std::map<ValueId, int2> texture_usages;
   ABSL_RETURN_IF_ERROR(
       CollectUsageInformation(model_id, gpu_model, env.GetInfo(), &buffer_usages, &texture_usages));
+  if (buffer_aliases != nullptr) {
+    for (const auto& [dst_id, root_src_id] : *buffer_aliases) {
+      auto dst_it = buffer_usages.find(dst_id);
+      if (dst_it != buffer_usages.end()) {
+        auto src_it = buffer_usages.find(root_src_id);
+        if (src_it != buffer_usages.end()) {
+          src_it->second.x = std::min(src_it->second.x, dst_it->second.x);
+          src_it->second.y = std::max(src_it->second.y, dst_it->second.y);
+        }
+        buffer_usages.erase(dst_it);
+      }
+    }
+  }
   ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(model_id, env, buffer_usages));
+  if (buffer_aliases != nullptr) {
+    for (const auto& [dst_id, root_src_id] : *buffer_aliases) {
+      MetalSpatialTensor* src_tensor = GetSpatialTensor(Key(model_id, root_src_id));
+      if (src_tensor == nullptr || src_tensor->GetBufferHandle() == nil) {
+        return absl::InternalError("Buffer alias source tensor has no MTLBuffer.");
+      }
+      auto& dst_tensor = value_id_to_buffer_[Key(model_id, dst_id)];
+      ABSL_RETURN_IF_ERROR(CreateTensorSharedBuffer(
+          src_tensor->GetBufferHandle(), tensors_descs_[Key(model_id, dst_id)],
+          &dst_tensor, src_tensor->GetBufferOffset()));
+    }
+  }
   ABSL_RETURN_IF_ERROR(AllocateMemoryForTextures(model_id, env, texture_usages));
   return model_id;
 }

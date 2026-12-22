@@ -81,6 +81,7 @@ class MetalSpatialTensor : public GPUObject, public GpuSpatialTensor {
 
   absl::Status SetBufferHandle(id<MTLBuffer> buffer);
   id<MTLBuffer> GetBufferHandle() const { return memory_; }
+  uint64_t GetBufferOffset() const { return buffer_offset_; }
   id<MTLTexture> GetTextureHandle() const { return texture_mem_; }
   void* GetBufferPointer() const {
     return static_cast<uint8_t*>([memory_ contents]) + buffer_offset_;

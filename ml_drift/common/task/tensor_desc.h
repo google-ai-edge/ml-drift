@@ -137,6 +137,8 @@ class TensorDescriptor : public GPUObjectDescriptor {
       std::string* x_coord, std::string* y_coord, std::string* z_coord,
       std::string* s_coord, std::string* b_coord) const;
 
+  PhysicalLayout1D GetPhysicalLayout1D() const { return physical_layout_1d_; }
+
   template <DataType T>
   void UploadData(const Tensor<BHWDC, T>& src) {
     shape_ = src.shape;
