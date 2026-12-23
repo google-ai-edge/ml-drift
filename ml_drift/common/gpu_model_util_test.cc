@@ -594,6 +594,45 @@ TEST(GpuModelUtilTest, MetalSplitChunksWideOutputsWithinResourceLimits) {
             10);
 }
 
+TEST(GpuModelUtilTest, GpuWeightsConversionAvoidsDuplicateWeightsForFC) {
+  // 2048 x 2048 weights reach the GPU preparation threshold on Adreno.
+  constexpr int kChannels = 2048;
+  GraphFloat32 graph;
+  Value* input = graph.NewValue();
+  input->tensor.type = DataType::kFloat32;
+  input->tensor.shape = BHWC(1, 1, 1, kChannels);
+
+  Node* fc_node = graph.NewNode();
+  fc_node->operation.type = ToString(OperationType::kFullyConnected);
+  auto& attr =
+      fc_node->operation.attributes.emplace<FullyConnectedAttributes>();
+  attr.weights.shape = OHWI(kChannels, 1, 1, kChannels);
+  attr.weights.data.assign(attr.weights.shape.DimensionsProduct(), 1.0f);
+  graph.AddConsumer(fc_node->id, input->id);
+  Value* output = graph.NewValue();
+  output->tensor.type = DataType::kFloat32;
+  output->tensor.shape = BHWC(1, 1, 1, kChannels);
+  graph.SetProducer(fc_node->id, output->id);
+
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF16;
+  create_info.storage_type = TensorStorageType::kBuffer;
+  GpuModel gpu_model;
+  GpuModel conversion_model;
+  absl::flat_hash_map<ValueId, ValueId> weights_mapping;
+  std::vector<WeightsManager::UploadWeightsInfo> upload_weights_info;
+  ABSL_ASSERT_OK(GraphToGpuModelWithWeightsConversion(
+      graph, create_info, GetTestGpuInfo(), &gpu_model, &conversion_model,
+      &weights_mapping, &upload_weights_info));
+
+  // The node must use the GPU-prepared weights, not a second copy on the CPU.
+  ASSERT_THAT(weights_mapping, ::testing::SizeIs(1));
+  ASSERT_THAT(gpu_model.nodes, ::testing::SizeIs(1));
+  EXPECT_THAT(gpu_model.nodes[0].inputs,
+              ::testing::Contains(weights_mapping.begin()->second));
+  EXPECT_THAT(gpu_model.const_tensors, ::testing::IsEmpty());
+}
+
 // Builds a model with a single FULLY_CONNECTED_INT4 that has 4 inputs and 4
 // outputs. Its constant int4 weights are given unpacked, one weight per int8.
 absl::Status BuildFullyConnectedInt4Model(const GpuInfo& gpu_info,

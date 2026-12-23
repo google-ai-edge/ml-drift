@@ -598,8 +598,8 @@ std::vector<GpuModelBuilder::TensorHandle> GpuModelBuilder::GetWeights(
   if (weights_manager_ && weights_manager_->ShouldOffloadPreparationToGPU(
                               gpu_info_, weights.shape,
                               WeightsManager::TargetWeightsType::kStandard)) {
-    auto input_weights =
-        AddTensors(GetTensorDescriptorsForWeightsLayout(weights, weights_desc));
+    auto input_weights = AddTensors(
+        GetTensorDescriptorsForWeightsLayout(weights.shape, weights_desc));
     std::vector<ValueId> weights_ids(input_weights.size());
     for (int i = 0; i < input_weights.size(); ++i) {
       weights_ids[i] = input_weights[i].id;
@@ -607,6 +607,7 @@ std::vector<GpuModelBuilder::TensorHandle> GpuModelBuilder::GetWeights(
     weights_manager_->RegisterWeightsConversion(
         weights_ids, weights_desc, weights.shape, DataType::kFloat32,
         weights.Data());
+    return input_weights;
   }
 
   if (hints_.Check(ModelHints::kReuseConvWeights) && weights.id != -1) {
