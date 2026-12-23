@@ -136,7 +136,7 @@ TEST_P(QuantizationTest, QuantizationInt8) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(DataType::kInt8)
                  << " storage type: " << ToString(quant_storage());
   }
-  ABSL_ASSERT_OK(QuantizationUint8Test(*exec_env, float_storage(), data_type(),
+  ABSL_ASSERT_OK(QuantizationInt8Test(*exec_env, float_storage(), data_type(),
                                   quant_storage()));
 }
 

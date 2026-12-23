@@ -282,14 +282,15 @@ std::string GetCode(const int3& work_group_size,
     c += "  if (X >= args.src_tensor.Width()) { return; }\n";
     c += "  if (Y >= args.src_tensor.Height()) { return; }\n";
   }
+  c += "  int x_clamped = min(X, args.src_tensor.Width() - 1);\n";
+  c += "  int y_clamped = min(Y, args.src_tensor.Height() - 1);\n";
   if (symmetric) {
     c += "  SrcType abs_max = ucl::Init<SrcType>(0.0f);\n";
   } else {
-    c += "  SrcType min_value = args.src_tensor.Read(0, 0, 0).x;\n";
+    c += "  SrcType min_value = args.src_tensor.Read(x_clamped, y_clamped, "
+         "0).x;\n";
     c += "  SrcType max_value = min_value;\n";
   }
-  c += "  int x_clamped = min(X, args.src_tensor.Width() - 1);\n";
-  c += "  int y_clamped = min(Y, args.src_tensor.Height() - 1);\n";
   if (register_cache) {
     c += "  SrcType4 src_s[REDUCTION_GROUPS];\n";
     c += "  for (int i = 0; i < REDUCTION_GROUPS; ++i) {\n";
@@ -389,14 +390,20 @@ std::string GetCode(const int3& work_group_size,
       c += "  min_value = min_max_value.x;\n";
       c += "  max_value = min_max_value.y;\n";
     }
-    c += "  float src_range = ucl::Convert<float>(max_value - min_value);\n";
-    c += "  float offset = ucl::Convert<float>(min_value);\n";
-    c += "  float scale = ucl::Convert<float>(args.dst_range) / src_range;\n";
-    c += "  float inv_scale = src_range / "
+    c += "  float min_value_f32 = ucl::Convert<float>(min_value);\n";
+    c += "  float max_value_f32 = ucl::Convert<float>(max_value);\n";
+    c += "  float src_range = max_value_f32 - min_value_f32;\n";
+    c += "  float offset = min_value_f32;\n";
+    c += "  float scale = 0.0f;\n";
+    c += "  float inv_scale = 0.0f;\n";
+    c += "  if (src_range > 0.0f) {\n";
+    c += "    scale = ucl::Convert<float>(args.dst_range) / src_range;\n";
+    c += "    inv_scale = src_range / "
          "ucl::Convert<float>(args.dst_range);\n";
     if (IsSigned(dst_type)) {
-      c += "  offset += src_range * args.src_range_middle;\n";
+      c += "    offset += src_range * args.src_range_middle;\n";
     }
+    c += "  }\n";
   }
   c += "  int sum = 0;\n";
   if (dst_type == PackedType::kInt8W4C4 || dst_type == PackedType::kUint8W4C4 ||
@@ -429,7 +436,7 @@ std::string GetCode(const int3& work_group_size,
 )";
   } else {
     c += R"(
-    src = (src - ucl::Convert<float>(min_value)) * scale;
+    src = (src - min_value_f32) * scale;
     src += ucl::Init<float4>(0.5f);  // ro replicate round() that used on CPU
     int4 src_quantized = ucl::Convert<int4>(src);
     src_quantized = min(ucl::Init<int4>(args.dst_range), src_quantized);
