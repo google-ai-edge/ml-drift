@@ -691,9 +691,13 @@ GpuModelBuilder::TensorHandle GpuModelBuilder::Convolution(
   if (IsFullyConnectedRecommended(gpu_info_, conv_precision, weights_shape,
                                   dst_shape) &&
       IsConvEquivalentToFullyConnected(attr)) {
+    const Tensor<OHWI, DataType::kFloat32>& weights = GetFloatWeights(attr);
     FullyConnectedAttributes fc_attr;
     fc_attr.op_name = attr.op_name;
-    fc_attr.weights = GetFloatWeights(attr);
+    fc_attr.weights.id = weights.id;
+    fc_attr.weights.shape = weights.shape;
+    fc_attr.weights.spanned_data =
+        absl::MakeSpan(const_cast<float*>(weights.Data()), weights.size());
     fc_attr.bias = attr.bias;
     return FullyConnected(src, fc_attr);
   }

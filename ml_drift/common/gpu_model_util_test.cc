@@ -23,6 +23,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status_matchers.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "ml_drift/common/data_type.h"
 #include "ml_drift/common/gpu_info.h"
@@ -767,6 +768,49 @@ TEST(GpuModelUtilTest,
   EXPECT_THAT(
       GraphToGpuModel(graph, create_info, gpu_info, &gpu_model),
       ::absl_testing::StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+TEST(GpuModelUtilTest, GpuWeightsConversionWorksForConvToFcLowering) {
+  // 2048 x 2048 weights reach the GPU preparation threshold on Adreno.
+  constexpr int kChannels = 2048;
+  GraphFloat32 graph;
+  Value* input = graph.NewValue();
+  input->tensor.type = DataType::kFloat32;
+  input->tensor.shape = BHWC(1, 1, 1, kChannels);
+
+  Node* conv_node = graph.NewNode();
+  conv_node->operation.type = ToString(OperationType::kConvolution2D);
+  auto& attr =
+      conv_node->operation.attributes.emplace<Convolution2DAttributes>();
+  attr.strides = HW(1, 1);
+  attr.dilations = HW(1, 1);
+  attr.padding.prepended = HW(0, 0);
+  attr.padding.appended = HW(0, 0);
+  auto& weights = attr.weights.emplace<Tensor<OHWI, DataType::kFloat32>>();
+  weights.shape = OHWI(kChannels, 1, 1, kChannels);
+  weights.data.assign(weights.shape.DimensionsProduct(), 1.0f);
+  graph.AddConsumer(conv_node->id, input->id);
+  Value* output = graph.NewValue();
+  output->tensor.type = DataType::kFloat32;
+  output->tensor.shape = BHWC(1, 1, 1, kChannels);
+  graph.SetProducer(conv_node->id, output->id);
+
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF16;
+  create_info.storage_type = TensorStorageType::kBuffer;
+  GpuModel gpu_model;
+  GpuModel conversion_model;
+  absl::flat_hash_map<ValueId, ValueId> weights_mapping;
+  std::vector<WeightsManager::UploadWeightsInfo> upload_weights_info;
+  ABSL_ASSERT_OK(GraphToGpuModelWithWeightsConversion(
+      graph, create_info, GetTestGpuInfo(), &gpu_model, &conversion_model,
+      &weights_mapping, &upload_weights_info));
+
+  // Upload happens after lowering the convolution to a fully connected node.
+  // Its source must still point to the weights owned by the graph.
+  ASSERT_THAT(upload_weights_info, ::testing::SizeIs(1));
+  EXPECT_EQ(upload_weights_info[0].data, weights.data.data());
+  EXPECT_EQ(upload_weights_info[0].size, weights.data.size() * sizeof(float));
 }
 
 struct TestWeightsManager : public WeightsManager {

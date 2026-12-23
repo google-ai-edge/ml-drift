@@ -292,6 +292,7 @@ cc_test(
         ":tensor",
         ":types",
         "//ml_drift/common/task:tensor_desc",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
