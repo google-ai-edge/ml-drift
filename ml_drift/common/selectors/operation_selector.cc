@@ -759,7 +759,7 @@ absl::Status GPUOperationFromNode(const GpuInfo& gpu_info,
         GpuModelBuilder::TensorHandle bias;
         GpuModelBuilder::TensorHandle* bias_ptr = nullptr;
         if (!attr.bias.data.empty()) {
-          DataType bias_type = src.tensor_desc.GetDataType();
+          DataType bias_type = op_def.dst_tensors[0].GetDataType();
           bias = model_builder->AddConstantTensor(attr.bias, bias_type);
           bias_ptr = &bias;
         }
@@ -1359,7 +1359,7 @@ absl::Status GPUOperationFromNode(
           ABSL_ASSIGN_OR_RETURN(bias, model_builder->GetTensor(inputs[2]->id));
           bias_ptr = &bias;
         } else if (!attr.bias.data.empty()) {
-          DataType bias_type = src.tensor_desc.GetDataType();
+          DataType bias_type = op_def.dst_tensors[0].GetDataType();
           bias = model_builder->AddConstantTensor(attr.bias, bias_type);
           bias_ptr = &bias;
         }
