@@ -523,6 +523,7 @@ cc_library(
         ":serialization_cc_fbs",
         ":tensor",
         "//ml_drift/common:data_type",
+        "//ml_drift/common:flatbuffer_verifier",
         "//ml_drift/common:gpu_info",
         "//ml_drift/common:gpu_model",
         "//ml_drift/common:gpu_model_builder",

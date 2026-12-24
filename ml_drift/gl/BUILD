@@ -169,6 +169,7 @@ cc_library(
         ":portable",
         ":request_gpu_info",
         "//ml_drift/common:data_type",
+        "//ml_drift/common:flatbuffer_verifier",
         "//ml_drift/common:gpu_info",
         "//ml_drift/common:gpu_model",
         "//ml_drift/common:gpu_model_builder",

@@ -24,6 +24,15 @@ add_library(mld_common_executor INTERFACE
 )
 target_include_directories(mld_common_executor INTERFACE $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
 
+add_library(mld_common_flatbuffer_verifier INTERFACE
+    flatbuffer_verifier.h
+)
+target_include_directories(mld_common_flatbuffer_verifier INTERFACE $<BUILD_INTERFACE:${ML_DRIFT_PARENT_DIR}>)
+target_link_libraries(mld_common_flatbuffer_verifier
+  INTERFACE
+    flatbuffers
+)
+
 add_library(mld_common_kernel_info INTERFACE
     kernel_info.h
 )
