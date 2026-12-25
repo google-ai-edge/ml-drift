@@ -372,6 +372,7 @@ cc_test(
         "//ml_drift/common:precision",
         "//ml_drift/common:shape",
         "//ml_drift/common:tensor",
+        "//ml_drift/common/task:profiling_info",
         "//ml_drift/common/task:tensor_desc",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status:status_macros",

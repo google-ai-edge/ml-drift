@@ -511,6 +511,8 @@ absl::Status InferenceContext::ProfileWithTimestamps(
 
 absl::Status InferenceContext::Profile(const Environment& env,
                                        ProfilingInfo* result) {
+  // Binds the current mutable tensors, as CreateCommandBuffers() does.
+  ABSL_RETURN_IF_ERROR(UpdateMutableObjectsBindings(env));
   result->dispatches.resize(nodes_.size());
   if (env.GetInfo().webgpu_info.supports_timestamp_query) {
     // warming up
