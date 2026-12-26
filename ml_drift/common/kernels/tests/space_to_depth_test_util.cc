@@ -317,4 +317,51 @@ absl::Status DepthToSpaceFrom2x1x1x16To2x2x2x4Test(
   return absl::OkStatus();
 }
 
+absl::Status SpaceToDepthTensorShape1x3x3x1BlockSize3Test(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 3, 3, 1);
+  src_tensor.data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
+  const SpaceToDepthAttributes attr = {.block_size = 3};
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation = CreateSpaceToDepth(op_def, attr);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(1, 1, 1, 9), &dst_tensor));
+  EXPECT_THAT(
+      dst_tensor.data,
+      Pointwise(FloatNear(kEps),
+                {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f}));
+  return absl::OkStatus();
+}
+
+absl::Status DepthToSpaceFrom1x1x1x12To1x2x2x3Test(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 1, 1, 12);
+  src_tensor.data = {1.0f, 2.0f, 3.0f, 4.0f,  5.0f,  6.0f,
+                     7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+  const SpaceToDepthAttributes attr = {.block_size = 2};
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation = CreateDepthToSpace(op_def, attr);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(1, 2, 2, 3), &dst_tensor));
+  EXPECT_THAT(
+      dst_tensor.data,
+      Pointwise(FloatNear(kEps), {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f,
+                                  8.0f, 9.0f, 10.0f, 11.0f, 12.0f}));
+  return absl::OkStatus();
+}
+
 }  // namespace ml_drift

@@ -50,14 +50,13 @@ std::string GetSpaceToDepthCode(const OperationDef& op_def) {
   tmp[3] = args.src_tensor::scalar_zero_value;
   for (int i = 0; i < 4; ++i) {
     int dst_c = 4 * S + i;
-    if (dst_c >= args.dst_tensor.Channels()) {
-      break;
+    if (dst_c < args.dst_tensor.Channels()) {
+      int block_id = dst_c / args.src_tensor.Channels();
+      int src_x = X * args.block_size + block_id % args.block_size;
+      int src_y = Y * args.block_size + block_id / args.block_size;
+      int src_c = dst_c % args.src_tensor.Channels();
+      args.src_tensor.ReadPerChannel(tmp[i], src_x, src_y, src_c);
     }
-    int block_id = dst_c / args.src_tensor.Channels();
-    int src_x = X * args.block_size + block_id % args.block_size;
-    int src_y = Y * args.block_size + block_id / args.block_size;
-    int src_c = dst_c % args.src_tensor.Channels();
-    args.src_tensor.ReadPerChannel(tmp[i], src_x, src_y, src_c);
   }
   args.src_tensor::type result;
   result.x = tmp[0];
@@ -107,12 +106,11 @@ std::string GetDepthToSpaceCode(const OperationDef& op_def) {
     tmp[3] = ucl::Init<args.dst_tensor::scalar_type>(0.0f);
     for (int i = 0; i < 4; ++i) {
       int dst_c = 4 * S + i;
-      if (dst_c >= args.dst_tensor.Channels()) {
-        break;
+      if (dst_c < args.dst_tensor.Channels()) {
+        int src_c = block_id * args.dst_tensor.Channels() + dst_c;
+        src_c = min(src_c, args.src_tensor.Channels() - 1);
+        args.src_tensor.ReadPerChannel(tmp[i], src_x, src_y, src_c);
       }
-      int src_c = block_id * args.dst_tensor.Channels() + dst_c;
-      src_c = min(src_c, args.src_tensor.Channels() - 1);
-      args.src_tensor.ReadPerChannel(tmp[i], src_x, src_y, src_c);
     }
     result.x = tmp[0];
     result.y = tmp[1];
