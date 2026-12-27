@@ -1461,10 +1461,10 @@ class ConvCodeGenerator {
           f_y = "w_batch_id * args.src_tensor.Slices() + s";
         }
         c += absl::Substitute(
-            R"(      Type f$2 = args.weights0.Read(w_o_slice + $0, $1);
-      Type f$3 = args.weights1.Read(w_o_slice + $0, $1);
-      Type f$4 = args.weights2.Read(w_o_slice + $0, $1);
-      Type f$5 = args.weights3.Read(w_o_slice + $0, $1);
+            R"(      Type f_$2 = args.weights0.Read(w_o_slice + $0, $1);
+      Type f_$3 = args.weights1.Read(w_o_slice + $0, $1);
+      Type f_$4 = args.weights2.Read(w_o_slice + $0, $1);
+      Type f_$5 = args.weights3.Read(w_o_slice + $0, $1);
   )",
             dst_s, f_y, dst_s * 4 + 0, dst_s * 4 + 1, dst_s * 4 + 2,
             dst_s * 4 + 3);
@@ -1818,7 +1818,7 @@ class ConvCodeGenerator {
                         "args.weights.Read(weights_offset + " + weight_id + ")";
                   }
                 } else {
-                  w_val = "f" + weight_id;
+                  w_val = "f_" + weight_id;
                 }
                 if (kernel_params_.weights_desc.IsI4O4()) {
                   if (use_fma) {
@@ -1859,7 +1859,7 @@ class ConvCodeGenerator {
                         "args.weights.Read(weights_offset + " + weight_id + ")";
                   }
                 } else {
-                  F[i] = "f" + weight_id;
+                  F[i] = "f_" + weight_id;
                 }
               }
               if (kernel_params_.weights_desc.IsI4O4()) {
