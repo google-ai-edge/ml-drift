@@ -3355,7 +3355,17 @@ absl::Status EmitMaliGenericFallback(const GpuInfo& gpu_info,
   if (d.sx == 1 && d.sy == 1 && d.kw == 3 && d.kh == 3) {
     if (d.src_slices <= 4) {
       wg_size = int3(16, 16, 1);
-      store_in_local = false;
+      if (d.src_slices > 2 || d.dst_slices > 2) {
+        // Wider channels (such as c16->96->dw3x3->c16) hit a register-spill
+        // cliff when holding 2 halo pixels per thread + dst accumulators across
+        // an unrolled s_chunk loop: stream s_chunk=1 in F16, and stage inputs
+        // in __local (<= 31.1 KB for s_chunk <= 2) in F32.
+        if (data_type == DataType::kFloat16) {
+          max_s_chunk = 1;
+        } else {
+          store_in_local = true;
+        }
+      }
     } else {
       wg_size = int3(16, 8, 1);
       store_in_local = true;

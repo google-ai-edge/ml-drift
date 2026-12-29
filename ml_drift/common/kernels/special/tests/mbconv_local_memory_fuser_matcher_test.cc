@@ -755,10 +755,33 @@ TEST(MBConvLocalMemoryFuserMatcherTest, MaliGenerationsAndSubPaths) {
   // Bifrost.
   EXPECT_EQ(ExpectMatchBoth(wm_dw5, g2_nowm).op_name,
             "mbconv_local_mem(c8->32->dw5x5->c8+skip)");
-  EXPECT_EQ(ExpectMatchBoth(d4b, g2_wm, DataType::kFloat32).op_name,
-            "mbconv_local_mem(c8->32->dw3x3->c3)");
-  EXPECT_EQ(ExpectMatchBoth(d4b, bifrost, DataType::kFloat16).op_name,
-            "mbconv_local_mem(c8->32->dw3x3->c3)");
+  const MatchResult r_f32_d4b = ExpectMatchBoth(d4b, g2_wm, DataType::kFloat32);
+  EXPECT_EQ(r_f32_d4b.op_name, "mbconv_local_mem(c8->32->dw3x3->c3)");
+  EXPECT_THAT(r_f32_d4b.code, Not(HasSubstr("in_tile")));
+  EXPECT_THAT(r_f32_d4b.code, HasSubstr("mid_tile[2][18][18];"));
+  const MatchResult r_f16_bifrost =
+      ExpectMatchBoth(d4b, bifrost, DataType::kFloat16);
+  EXPECT_EQ(r_f16_bifrost.op_name, "mbconv_local_mem(c8->32->dw3x3->c3)");
+  EXPECT_THAT(r_f16_bifrost.code, HasSubstr("mid_tile[4][18][18];"));
+
+  // Wider DW3x3 fallback (src_slices > 2 or dst_slices > 2): F16 streams
+  // s_chunk=1, F32 stages inputs in __local with s_chunk=2.
+  const BuiltMBConv wide_c16 = BuildMBConv({.h = 128,
+                                            .w = 128,
+                                            .c_in = 16,
+                                            .c_mid = 96,
+                                            .c_out = 16,
+                                            .has_self_skip = true});
+  const MatchResult r_wide_f16 =
+      ExpectMatchBoth(wide_c16, g925, DataType::kFloat16);
+  EXPECT_EQ(r_wide_f16.op_name, "mbconv_local_mem(c16->96->dw3x3->c16+skip)");
+  EXPECT_THAT(r_wide_f16.code, HasSubstr("mid_tile[1][18][18];"));
+  EXPECT_THAT(r_wide_f16.code, Not(HasSubstr("in_tile")));
+  const MatchResult r_wide_f32 =
+      ExpectMatchBoth(wide_c16, g925, DataType::kFloat32);
+  EXPECT_EQ(r_wide_f32.op_name, "mbconv_local_mem(c16->96->dw3x3->c16+skip)");
+  EXPECT_THAT(r_wide_f32.code, HasSubstr("in_tile[4][18][18];"));
+  EXPECT_THAT(r_wide_f32.code, HasSubstr("mid_tile[2][18][18];"));
 
   const BuiltMBConv f32_res = BuildMBConv({.h = 128,
                                            .w = 128,
