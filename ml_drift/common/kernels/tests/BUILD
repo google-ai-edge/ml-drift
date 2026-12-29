@@ -383,6 +383,23 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "conv_generic_code_test",
+    srcs = ["conv_generic_code_test.cc"],
+    deps = [
+        "//ml_drift/common:data_type",
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:operations",
+        "//ml_drift/common:precision",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels:conv_generic",
+        "//ml_drift/common/task:gpu_operation",
+        "//ml_drift/common/task:tensor_desc",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 mld_kernel_test(
     name = "conv_generic_test",
     timeout = "long",
