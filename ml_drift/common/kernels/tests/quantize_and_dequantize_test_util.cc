@@ -61,7 +61,8 @@ absl::Status QuantizationUint8Test(TestExecutionEnvironment& exec_env,
   for (int b = 0; b < src_tensor.shape.b; ++b) {
     for (int h = 0; h < src_tensor.shape.h; ++h) {
       for (int w = 0; w < src_tensor.shape.w; ++w) {
-        float min_value = src_tensor.data[0];
+        float min_value =
+            src_tensor.data[src_tensor.shape.LinearIndex({b, h, w, 0})];
         float max_value = min_value;
         for (int c = 0; c < src_tensor.shape.c; ++c) {
           float src_value =
@@ -71,12 +72,13 @@ absl::Status QuantizationUint8Test(TestExecutionEnvironment& exec_env,
         }
         float offset = min_value;
         float range = max_value - min_value;
-        float scale = 255.0f / range;
+        float scale = range > 0.0f ? 255.0f / range : 0.0f;
+        float inv_scale = range > 0.0f ? range / 255.0f : 0.0f;
         int sum = 0;
         for (int c = 0; c < src_tensor.shape.c; ++c) {
           float src_value =
               src_tensor.data[src_tensor.shape.LinearIndex({b, h, w, c})];
-          float dst_value = (src_value - offset) * scale;
+          float dst_value = std::floor((src_value - min_value) * scale + 0.5f);
           dst_value = std::max(0.0f, dst_value);
           dst_value = std::min(255.0f, dst_value);
           dst_ref_u8.data[dst_ref_u8.shape.LinearIndex({b, h, w, c})] =
@@ -86,7 +88,7 @@ absl::Status QuantizationUint8Test(TestExecutionEnvironment& exec_env,
           }
         }
         dst_ref_params.data[dst_ref_params.shape.LinearIndex({b, h, w, 0})] =
-            1.0f / scale;
+            inv_scale;
         dst_ref_params.data[dst_ref_params.shape.LinearIndex({b, h, w, 1})] =
             offset;
         if (calculate_sum) {
@@ -128,8 +130,12 @@ absl::Status QuantizationUint8Test(TestExecutionEnvironment& exec_env,
             dst_params.data[dst_params.shape.LinearIndex({b, h, w, 0})];
         float dst_param1 =
             dst_params.data[dst_params.shape.LinearIndex({b, h, w, 1})];
-        EXPECT_LE(std::abs(ref_param0 - dst_param0), eps);
-        EXPECT_LE(std::abs(ref_param1 - dst_param1), eps);
+        EXPECT_TRUE(std::isfinite(dst_param0));
+        EXPECT_TRUE(std::isfinite(dst_param1));
+        EXPECT_LE(std::abs(ref_param0 - dst_param0),
+                  std::max(eps, eps * std::abs(ref_param0)));
+        EXPECT_LE(std::abs(ref_param1 - dst_param1),
+                  std::max(eps, eps * std::abs(ref_param1)));
         if (calculate_sum) {
           float ref_param2 =
               dst_ref_params
@@ -165,7 +171,8 @@ absl::Status QuantizationInt8Test(TestExecutionEnvironment& exec_env,
   for (int b = 0; b < src_tensor.shape.b; ++b) {
     for (int h = 0; h < src_tensor.shape.h; ++h) {
       for (int w = 0; w < src_tensor.shape.w; ++w) {
-        float min_value = src_tensor.data[0];
+        float min_value =
+            src_tensor.data[src_tensor.shape.LinearIndex({b, h, w, 0})];
         float max_value = min_value;
         for (int c = 0; c < src_tensor.shape.c; ++c) {
           float src_value =
@@ -174,23 +181,25 @@ absl::Status QuantizationInt8Test(TestExecutionEnvironment& exec_env,
           max_value = std::max(max_value, src_value);
         }
         float range = max_value - min_value;
-        float offset = min_value + range / 2.0f;
-        float scale = 255.0f / range;
+        float offset = min_value + range * (128.0f / 255.0f);
+        float scale = range > 0.0f ? 255.0f / range : 0.0f;
+        float inv_scale = range > 0.0f ? range / 255.0f : 0.0f;
         int sum = 0;
         for (int c = 0; c < src_tensor.shape.c; ++c) {
           float src_value =
               src_tensor.data[src_tensor.shape.LinearIndex({b, h, w, c})];
-          float dst_value = (src_value - offset) * scale;
-          dst_value = std::max(-128.0f, dst_value);
-          dst_value = std::min(127.0f, dst_value);
+          float dst_value = std::floor((src_value - min_value) * scale + 0.5f);
+          dst_value = std::max(0.0f, dst_value);
+          dst_value = std::min(255.0f, dst_value);
+          int quantized = static_cast<int>(dst_value) - 128;
           dst_ref_i8.data[dst_ref_i8.shape.LinearIndex({b, h, w, c})] =
-              dst_value;
+              quantized;
           if (calculate_sum) {
-            sum += static_cast<int>(dst_value);
+            sum += quantized;
           }
         }
         dst_ref_params.data[dst_ref_params.shape.LinearIndex({b, h, w, 0})] =
-            1.0f / scale;
+            inv_scale;
         dst_ref_params.data[dst_ref_params.shape.LinearIndex({b, h, w, 1})] =
             offset;
         if (calculate_sum) {
@@ -232,8 +241,12 @@ absl::Status QuantizationInt8Test(TestExecutionEnvironment& exec_env,
             dst_params.data[dst_params.shape.LinearIndex({b, h, w, 0})];
         float dst_param1 =
             dst_params.data[dst_params.shape.LinearIndex({b, h, w, 1})];
-        EXPECT_LE(std::abs(ref_param0 - dst_param0), eps);
-        EXPECT_LE(std::abs(ref_param1 - dst_param1), eps);
+        EXPECT_TRUE(std::isfinite(dst_param0));
+        EXPECT_TRUE(std::isfinite(dst_param1));
+        EXPECT_LE(std::abs(ref_param0 - dst_param0),
+                  std::max(eps, eps * std::abs(ref_param0)));
+        EXPECT_LE(std::abs(ref_param1 - dst_param1),
+                  std::max(eps, eps * std::abs(ref_param1)));
         if (calculate_sum) {
           float ref_param2 =
               dst_ref_params
@@ -498,6 +511,43 @@ absl::Status QuantAndDequant_ZeroScaleTest(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+namespace {
+
+// Returns a tensor that exercises edge cases of asymmetric quantization:
+// - (0, 0, 0): large outlier at channel 0 (49152.0f) to catch range leakage
+//   from (0, 0, 0).x into other positions;
+// - (0, 0, 1): narrow range [0.0f, 1.0f] that must stay isolated from (0,0,0);
+// - (0, 0, 2): wide range [-40960.0f, +40960.0f] whose span (81920) overflows
+//   FP16 if max - min is subtracted before widening to float;
+// - (0, 0, 3): all-zero row (src_range == 0);
+// - (0, 1, 0): constant non-zero row (all 3.5f, src_range == 0);
+// - remaining rows: varied small signed ranges.
+// Every value is exact in FP16 so FP16 uploads match the CPU reference.
+TensorFloat32 MakeAsymmetricEdgeCaseTensor(int channels) {
+  const BHWC shape(1, 2, 4, channels);
+  TensorFloat32 src_tensor;
+  src_tensor.shape = shape;
+  src_tensor.data.assign(shape.DimensionsProduct(), 0.0f);
+  auto set = [&](int h, int w, int c, float value) {
+    src_tensor.data[shape.LinearIndex({0, h, w, c})] =
+        static_cast<float>(half(value));
+  };
+  for (int c = 0; c < channels; ++c) {
+    const float t = static_cast<float>(c) / static_cast<float>(channels - 1);
+    set(0, 0, c, c == 0 ? 49152.0f : t);
+    set(0, 1, c, t);
+    set(0, 2, c, (c % 2 == 0) ? -40960.0f : 40960.0f);
+    set(0, 3, c, 0.0f);
+    set(1, 0, c, 3.5f);
+    set(1, 1, c, -2.0f + 1.5f * t);
+    set(1, 2, c, 10.0f + 2.0f * t);
+    set(1, 3, c, -0.5f + t);
+  }
+  return src_tensor;
+}
+
+}  // namespace
+
 absl::Status QuantizationUint8Test(TestExecutionEnvironment& env,
                                    TensorStorageType float_storage,
                                    DataType float_type,
@@ -505,17 +555,25 @@ absl::Status QuantizationUint8Test(TestExecutionEnvironment& env,
   const auto src_shape = BHWC(1, 13, 15, 237);
   TensorFloat32 src_tensor = MakeSyntheticTensor(src_shape);
   for (int i = 0; i < src_tensor.data.size(); ++i) {
-    src_tensor.data[i] = src_tensor.data[i] * 32.0f + 16.0f;
+    float value = src_tensor.data[i] * 32.0f + 16.0f;
+    if (float_type == DataType::kFloat16) {
+      value = static_cast<float>(half(value));
+    }
+    src_tensor.data[i] = value;
   }
 
   OperationDef op_def;
   op_def.src_tensors.push_back({float_type, float_storage, Layout::kHWC});
   op_def.dst_tensors.push_back({DataType::kUint8, dst_storage, Layout::kHWC});
   op_def.dst_tensors.push_back({float_type, float_storage, Layout::kHWC});
-  ABSL_EXPECT_OK(QuantizationUint8Test(env, src_tensor, op_def,
-                                  /*calculate_sum=*/false));
-  ABSL_EXPECT_OK(QuantizationUint8Test(env, src_tensor, op_def,
-                                  /*calculate_sum=*/true));
+  for (const bool calculate_sum : {false, true}) {
+    ABSL_EXPECT_OK(QuantizationUint8Test(env, src_tensor, op_def,
+                                         calculate_sum));
+    for (const int channels : {64, 63}) {
+      ABSL_EXPECT_OK(QuantizationUint8Test(
+          env, MakeAsymmetricEdgeCaseTensor(channels), op_def, calculate_sum));
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -526,17 +584,25 @@ absl::Status QuantizationInt8Test(TestExecutionEnvironment& env,
   const auto src_shape = BHWC(1, 13, 15, 237);
   TensorFloat32 src_tensor = MakeSyntheticTensor(src_shape);
   for (int i = 0; i < src_tensor.data.size(); ++i) {
-    src_tensor.data[i] = src_tensor.data[i] * 32.0f + 16.0f;
+    float value = src_tensor.data[i] * 32.0f + 16.0f;
+    if (float_type == DataType::kFloat16) {
+      value = static_cast<float>(half(value));
+    }
+    src_tensor.data[i] = value;
   }
 
   OperationDef op_def;
   op_def.src_tensors.push_back({float_type, float_storage, Layout::kHWC});
   op_def.dst_tensors.push_back({DataType::kInt8, dst_storage, Layout::kHWC});
   op_def.dst_tensors.push_back({float_type, float_storage, Layout::kHWC});
-  ABSL_EXPECT_OK(QuantizationInt8Test(env, src_tensor, op_def,
-                                 /*calculate_sum=*/false));
-  ABSL_EXPECT_OK(QuantizationInt8Test(env, src_tensor, op_def,
-                                 /*calculate_sum=*/true));
+  for (const bool calculate_sum : {false, true}) {
+    ABSL_EXPECT_OK(QuantizationInt8Test(env, src_tensor, op_def,
+                                        calculate_sum));
+    for (const int channels : {64, 63}) {
+      ABSL_EXPECT_OK(QuantizationInt8Test(
+          env, MakeAsymmetricEdgeCaseTensor(channels), op_def, calculate_sum));
+    }
+  }
   return absl::OkStatus();
 }
 
