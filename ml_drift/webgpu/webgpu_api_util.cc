@@ -164,20 +164,24 @@ absl::Status ReadDataFromBuffer(const wgpu::Device& device,
         "wgpu::Buffer must be created with BufferUsage::MapRead or "
         "BufferUsage::CopySrc");
   }
+  const uint64_t aligned_size = AlignByN(data_size, 4);
   wgpu::BufferDescriptor temp_desc = {
       .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
-      .size = AlignByN(data_size, 4),
+      .size = aligned_size,
   };
   wgpu::Buffer temp_mappable_buf = device.CreateBuffer(&temp_desc);
 
   wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
-  encoder.CopyBufferToBuffer(buffer, 0, temp_mappable_buf, 0,
-                             AlignByN(data_size, 4));
+  encoder.CopyBufferToBuffer(buffer, 0, temp_mappable_buf, 0, aligned_size);
   wgpu::CommandBuffer cb = encoder.Finish();
   queue.Submit(1, &cb);
 
-  return ReadDataFromMappableBuffer(device, queue, temp_mappable_buf, data_size,
-                                    data_ptr);
+  absl::Status status = ReadDataFromMappableBuffer(
+      device, queue, temp_mappable_buf, data_size, data_ptr);
+  // Release the GPU buffer eagerly; dropping the handle in Emscripten does not
+  // invoke GPUBuffer.destroy().
+  temp_mappable_buf.Destroy();
+  return status;
 }
 
 absl::Status ReadDataFromTexture(const wgpu::Device& device,
@@ -213,8 +217,12 @@ absl::Status ReadDataFromTexture(const wgpu::Device& device,
   queue.Submit(1, &cb);
 
   std::vector<uint8_t> data_aligned(data_size_aligned, 0);
-  ABSL_RETURN_IF_ERROR(ReadDataFromMappableBuffer(
-      device, queue, temp_buf, data_size_aligned, data_aligned.data()));
+  absl::Status status = ReadDataFromMappableBuffer(
+      device, queue, temp_buf, data_size_aligned, data_aligned.data());
+  // Release the GPU buffer eagerly; dropping the handle in Emscripten does not
+  // invoke GPUBuffer.destroy().
+  temp_buf.Destroy();
+  ABSL_RETURN_IF_ERROR(status);
 
   for (int r = 0; r < height * depth; ++r) {
     memcpy(reinterpret_cast<uint8_t*>(data_ptr) + r * bytes_per_row,

@@ -15,6 +15,7 @@
 #include "ml_drift/webgpu/webgpu_api_util.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <utility>
 
@@ -34,6 +35,7 @@ namespace {
 // Dropping all handles in this context (at scope exit) triggers Dawn's
 // EventManager shutdown and invokes any remaining tracked callbacks.
 struct NullWebGpuContext {
+  std::atomic<int> uncaptured_error_count{0};
   wgpu::Instance instance;
   wgpu::Adapter adapter;
   wgpu::Device device;
@@ -71,7 +73,11 @@ struct NullWebGpuContext {
         wgpu::CallbackMode::AllowSpontaneous,
         [](const wgpu::Device&, wgpu::DeviceLostReason, wgpu::StringView) {});
     device_desc.SetUncapturedErrorCallback(
-        [](const wgpu::Device&, wgpu::ErrorType, wgpu::StringView) {});
+        [](const wgpu::Device&, wgpu::ErrorType, wgpu::StringView,
+           std::atomic<int>* error_count) {
+          error_count->fetch_add(1, std::memory_order_relaxed);
+        },
+        &uncaptured_error_count);
     device = adapter.CreateDevice(&device_desc);
     if (!device) {
       return false;
@@ -275,6 +281,123 @@ TEST(WebGpuApiUtilTest, CallbackFutureWaitFailureDoesNotUseAfterReturn) {
                                       on_failure_called)
                    .ok());
   EXPECT_TRUE(on_failure_called);
+}
+
+TEST(WebGpuApiUtilTest, ReadDataFromBufferRejectsInvalidUsage) {
+  NullWebGpuContext ctx;
+  ASSERT_TRUE(ctx.Init(/*enable_timed_wait_any=*/true));
+
+  wgpu::Buffer buffer =
+      CreateBuffer(ctx.device, wgpu::BufferUsage::CopyDst, 16);
+  ASSERT_TRUE(buffer);
+
+  std::array<uint32_t, 4> output = {};
+  const absl::Status status = ReadDataFromBuffer(ctx.device, ctx.queue, buffer,
+                                                 sizeof(output), output.data());
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(ctx.uncaptured_error_count.load(std::memory_order_relaxed), 0);
+}
+
+TEST(WebGpuApiUtilTest, ReadDataFromBufferRepeatedCopySrcReadbacksSucceed) {
+  NullWebGpuContext ctx;
+  ASSERT_TRUE(ctx.Init(/*enable_timed_wait_any=*/true));
+
+  wgpu::Buffer copy_src_buffer = CreateBuffer(
+      ctx.device, wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst, 64);
+  ASSERT_TRUE(copy_src_buffer);
+
+  std::array<uint8_t, 64> output = {};
+  for (int i = 0; i < 64; ++i) {
+    const absl::Status status = ReadDataFromBuffer(
+        ctx.device, ctx.queue, copy_src_buffer, output.size(), output.data());
+    ASSERT_TRUE(status.ok()) << "iteration " << i << ": " << status;
+  }
+
+  // Also verify non-4-byte-aligned readback size exercises aligned staging
+  // buffer creation and cleanup cleanly.
+  std::array<uint8_t, 6> unaligned_output = {};
+  EXPECT_TRUE(ReadDataFromBuffer(ctx.device, ctx.queue, copy_src_buffer,
+                                 unaligned_output.size(),
+                                 unaligned_output.data())
+                  .ok());
+  EXPECT_EQ(ctx.uncaptured_error_count.load(std::memory_order_relaxed), 0);
+}
+
+TEST(WebGpuApiUtilTest, ReadDataFromTextureSucceedsAndRepeatsCleanly) {
+  NullWebGpuContext ctx;
+  ASSERT_TRUE(ctx.Init(/*enable_timed_wait_any=*/true));
+
+  wgpu::TextureDescriptor desc = {};
+  desc.usage = wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
+  desc.dimension = wgpu::TextureDimension::e2D;
+  desc.size = {4, 2, 1};
+  desc.format = wgpu::TextureFormat::RGBA8Uint;
+  wgpu::Texture texture = ctx.device.CreateTexture(&desc);
+  ASSERT_TRUE(texture);
+
+  std::array<uint8_t, 32> output = {};
+  for (int i = 0; i < 32; ++i) {
+    const absl::Status status = ReadDataFromTexture(
+        ctx.device, ctx.queue, texture, /*bytes_per_pixel=*/4, /*width=*/4,
+        /*height=*/2, /*depth=*/1, output.data());
+    ASSERT_TRUE(status.ok()) << "iteration " << i << ": " << status;
+  }
+  EXPECT_EQ(ctx.uncaptured_error_count.load(std::memory_order_relaxed), 0);
+}
+
+TEST(WebGpuApiUtilTest,
+     ReadDataFromBufferAndTextureFailCleanlyWhenDeviceDestroyed) {
+  NullWebGpuContext ctx;
+  ASSERT_TRUE(ctx.Init(/*enable_timed_wait_any=*/true));
+
+  wgpu::Buffer copy_src_buffer = CreateBuffer(
+      ctx.device, wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst, 16);
+  ASSERT_TRUE(copy_src_buffer);
+
+  wgpu::TextureDescriptor desc = {};
+  desc.usage = wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
+  desc.dimension = wgpu::TextureDimension::e2D;
+  desc.size = {4, 1, 1};
+  desc.format = wgpu::TextureFormat::RGBA8Uint;
+  wgpu::Texture texture = ctx.device.CreateTexture(&desc);
+  ASSERT_TRUE(texture);
+
+  ctx.device.Destroy();
+
+  std::array<uint32_t, 4> buf_output = {};
+  const absl::Status buf_status =
+      ReadDataFromBuffer(ctx.device, ctx.queue, copy_src_buffer,
+                         sizeof(buf_output), buf_output.data());
+  EXPECT_EQ(buf_status.code(), absl::StatusCode::kInternal) << buf_status;
+
+  std::array<uint8_t, 16> tex_output = {};
+  const absl::Status tex_status = ReadDataFromTexture(
+      ctx.device, ctx.queue, texture, /*bytes_per_pixel=*/4, /*width=*/4,
+      /*height=*/1, /*depth=*/1, tex_output.data());
+  EXPECT_EQ(tex_status.code(), absl::StatusCode::kInternal) << tex_status;
+}
+
+TEST(WebGpuApiUtilTest, ReadDataFromMapReadBufferDoesNotDestroyCallerBuffer) {
+  NullWebGpuContext ctx;
+  ASSERT_TRUE(ctx.Init(/*enable_timed_wait_any=*/true));
+
+  const std::array<uint32_t, 4> input = {10, 20, 30, 40};
+  wgpu::Buffer map_read_buffer = CreateBuffer(
+      ctx.device, wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+      sizeof(input));
+  ASSERT_TRUE(map_read_buffer);
+  WriteDataToBuffer(ctx.queue, map_read_buffer, sizeof(input), input.data());
+  ASSERT_TRUE(
+      WaitUntilCompleted(ctx.queue, ctx.device, absl::Seconds(10)).ok());
+
+  for (int i = 0; i < 2; ++i) {
+    std::array<uint32_t, 4> output = {};
+    const absl::Status status = ReadDataFromBuffer(
+        ctx.device, ctx.queue, map_read_buffer, sizeof(output), output.data());
+    ASSERT_TRUE(status.ok()) << "iteration " << i << ": " << status;
+    EXPECT_EQ(output, input);
+  }
+  EXPECT_EQ(ctx.uncaptured_error_count.load(std::memory_order_relaxed), 0);
 }
 
 }  // namespace
