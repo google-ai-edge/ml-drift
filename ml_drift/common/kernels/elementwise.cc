@@ -118,6 +118,26 @@ std::string PowUsingNativePowr(const std::string& x_name,
   return c;
 }
 
+// pow(x, y) is undefined for x < 0 even when y is an integer.
+// Handle that case explicitly.
+std::string PowHandlingNegativeBase(const std::string& scalar_type) {
+  const std::string zero = "ucl::Init<" + scalar_type + ">(0.0f)";
+  const std::string one = "ucl::Init<" + scalar_type + ">(1.0f)";
+  const std::string half = "ucl::Init<" + scalar_type + ">(0.5f)";
+  const std::string two = "ucl::Init<" + scalar_type + ">(2.0f)";
+  std::string c;
+  for (const char* comp : {".x", ".y", ".z", ".w"}) {
+    c += absl::Substitute(R"(
+if ($$2$0 == $1) { $$0$0 = $2; }
+else if ($$1$0 < $1 && floor($$2$0) == $$2$0) {
+  $$0$0 = pow(-$$1$0, $$2$0);
+  if (floor($$2$0 * $3) * $4 != $$2$0) { $$0$0 = -$$0$0; }
+} else { $$0$0 = pow($$1$0, $$2$0); })",
+                          comp, zero, one, half, two);
+  }
+  return c;
+}
+
 std::string GetOneInputCode(const GpuInfo& gpu_info,
                             const OperationType& op_type,
                             const DataType& data_type,
@@ -423,6 +443,9 @@ std::string GetTwoInputCode(const GpuInfo& gpu_info,
         result += PowUsingNativePowr("in_f32_x", "in_f32_y", "out_f32");
         result += "$0 = ucl::Convert<" + ToUclDataType(data_type, 4) +
                   ">(out_f32);\n";
+      } else if (IsFloatType(data_type) && !gpu_info.IsApiOpenCl() &&
+                 !gpu_info.IsApiCuda()) {
+        result += PowHandlingNegativeBase(ToUclDataType(data_type, 1));
       } else {
         result += "$0 = pow($1, $2);";
       }
