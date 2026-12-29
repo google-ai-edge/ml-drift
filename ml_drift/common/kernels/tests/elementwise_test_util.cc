@@ -946,6 +946,35 @@ absl::Status PowTest(TestExecutionEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status PowNegativeBaseTest(TestExecutionEnvironment& env,
+                                 DataType data_type,
+                                 TensorStorageType storage) {
+  TensorFloat32 src_tensor_0, src_tensor_1;
+  src_tensor_0.shape = BHWC(1, 2, 1, 4);
+  src_tensor_1.shape = BHWC(1, 2, 1, 4);
+  src_tensor_0.data = {-2.0f, -3.0f, 0.0f, 2.0f, -2.0f, -3.0f, -2.0f, -0.5f};
+  src_tensor_1.data = {3.0f, 2.0f, 0.0f, -1.0f, -3.0f, 3.0f, 0.0f, 2.0f};
+  BHWC dst_shape = BHWC(1, 2, 1, 4);
+
+  const float eps = data_type == DataType::kFloat32 ? 1e-6f : 1e-2f;
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation =
+      CreateElementwiseTwoInput(env.GetGpuInfo(), op_def, OperationType::kPow,
+                                src_tensor_1.shape, dst_shape);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      {src_tensor_0, src_tensor_1},
+      std::make_unique<GPUOperation>(std::move(operation)), dst_shape,
+      &dst_tensor));
+  EXPECT_THAT(dst_tensor.data,
+              Pointwise(FloatNear(eps), {-8.0f, 9.0f, 1.0f, 0.5f, -0.125f,
+                                         -27.0f, 1.0f, 0.25f}));
+  return absl::OkStatus();
+}
+
 absl::Status PowWithScalarTest(TestExecutionEnvironment& env,
                                DataType data_type, TensorStorageType storage) {
   TensorFloat32 src_tensor;
@@ -967,6 +996,51 @@ absl::Status PowWithScalarTest(TestExecutionEnvironment& env,
       dst_shape, &dst_tensor));
   EXPECT_THAT(dst_tensor.data,
               Pointwise(FloatNear(eps), {4.0f, 9.0f, 4.0f, 0.0f}));
+  return absl::OkStatus();
+}
+
+absl::Status PowWithScalarNegativeBaseTest(TestExecutionEnvironment& env,
+                                           DataType data_type,
+                                           TensorStorageType storage) {
+  const float eps = data_type == DataType::kFloat32 ? 1e-6f : 1e-2f;
+  BHWC shape = BHWC(1, 2, 1, 2);
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  {
+    // Runtime tensor is the base, scalar is a generic integer exponent.
+    TensorFloat32 src_tensor;
+    src_tensor.shape = shape;
+    src_tensor.data = {-2.0f, -3.0f, 2.0f, 0.0f};
+    TensorFloat32 dst_tensor;
+    ElementwiseAttributes attr;
+    attr.param = 5.0f;
+    GPUOperation operation =
+        CreateElementwise(env.GetGpuInfo(), op_def, OperationType::kPow, attr);
+    ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+        {src_tensor}, std::make_unique<GPUOperation>(std::move(operation)),
+        shape, &dst_tensor));
+    EXPECT_THAT(dst_tensor.data,
+                Pointwise(FloatNear(eps * 250.0f),
+                          {-32.0f, -243.0f, 32.0f, 0.0f}));
+  }
+  {
+    // Scalar is the base, runtime tensor is the exponent.
+    TensorFloat32 src_tensor;
+    src_tensor.shape = shape;
+    src_tensor.data = {3.0f, 2.0f, 0.0f, -1.0f};
+    TensorFloat32 dst_tensor;
+    ElementwiseAttributes attr;
+    attr.param = -2.0f;
+    attr.runtime_tensor_is_second = true;
+    GPUOperation operation =
+        CreateElementwise(env.GetGpuInfo(), op_def, OperationType::kPow, attr);
+    ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+        {src_tensor}, std::make_unique<GPUOperation>(std::move(operation)),
+        shape, &dst_tensor));
+    EXPECT_THAT(dst_tensor.data,
+                Pointwise(FloatNear(eps), {-8.0f, 4.0f, 1.0f, -0.5f}));
+  }
   return absl::OkStatus();
 }
 

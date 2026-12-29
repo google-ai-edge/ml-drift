@@ -409,6 +409,23 @@ TEST_P(ElementwiseFloatTest, PowTest) {
   ABSL_ASSERT_OK(PowTest(*exec_env, data_type(), storage()));
 }
 
+TEST_P(ElementwiseFloatTest, PowNegativeBaseTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(PowNegativeBaseTest(*exec_env, data_type(), storage()));
+}
+
+TEST_P(ElementwiseFloatTest, PowWithScalarNegativeBaseTest) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      PowWithScalarNegativeBaseTest(*exec_env, data_type(), storage()));
+}
+
 TEST_P(ElementwiseFloatTest, PowWithScalarTest) {
   if (!exec_env->IsStorageSupported(storage(), data_type())) {
     GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
