@@ -158,6 +158,7 @@ target_link_libraries(mld_cl_inference_context
     mld_cl_environment
     mld_cl_memory_manager
     mld_cl_serialization_cc_fbs
+    mld_common_flatbuffer_verifier
     mld_common_gpu_model
     mld_common_gpu_model_cc_fbs
     mld_common_gpu_model_util

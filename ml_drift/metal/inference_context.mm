@@ -28,6 +28,7 @@
 #include "flatbuffers/string.h"
 #include "flatbuffers/verifier.h"
 #include "ml_drift/common/data_type.h"
+#include "ml_drift/common/flatbuffer_verifier.h"
 #include "ml_drift/common/gpu_info.h"
 #include "ml_drift/common/gpu_model.h"
 #include "ml_drift/common/gpu_model_generated.h"
@@ -189,8 +190,9 @@ absl::Status InferenceContext::InitFromGpuModel(
 absl::Status InferenceContext::RestoreDeserialized(
     const absl::Span<const uint8_t> serialized_model, id<MTLDevice> device_id,
     const CreateGpuModelInfo* create_info) {
-  flatbuffers::Verifier verifier(serialized_model.data(),
-                                 serialized_model.size());
+  flatbuffers::Verifier verifier(
+      serialized_model.data(), serialized_model.size(),
+      GetFlatbufferVerifierOptions(serialized_model.size()));
   if (!data::VerifyInferenceContextBuffer(verifier)) {
     return absl::DataLossError("Deserialization failed.");
   }
