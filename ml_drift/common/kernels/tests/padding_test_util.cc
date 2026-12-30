@@ -14,6 +14,8 @@
 
 #include "ml_drift/common/kernels/tests/padding_test_util.h"
 
+#include <cmath>
+#include <cstddef>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -90,6 +92,81 @@ absl::Status PaddingAppendWidthConstValuesTest(TestExecutionEnvironment& env,
                         {0.0f, 1.0f, 5.0f, 5.0f, 2.0f, 3.0f, 5.0f, 5.0f}));
   return absl::OkStatus();
 }
+
+absl::Status PaddingAppendWidthNonFiniteConstValuesTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage, float constant_value) {
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  PadAttributes attr;
+  attr.prepended = BHWC(0, 0, 0, 0);
+  attr.appended = BHWC(0, 0, 1, 0);
+  attr.constant_values = constant_value;
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  TensorFloat32 dst_tensor;
+  GPUOperation operation =
+      CreatePadding(env.GetGpuInfo(), op_def, attr, src_tensor.shape.c);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      src_tensor, std::make_unique<GPUOperation>(std::move(operation)),
+      BHWC(1, 2, 2, 2), &dst_tensor));
+  const std::vector<float> expected = {
+      0.0f, 1.0f, constant_value, constant_value,
+      2.0f, 3.0f, constant_value, constant_value};
+  EXPECT_EQ(dst_tensor.data.size(), expected.size());
+  for (size_t i = 0; i < expected.size() && i < dst_tensor.data.size(); ++i) {
+    if (std::isnan(expected[i])) {
+      EXPECT_TRUE(std::isnan(dst_tensor.data[i])) << "index " << i;
+    } else {
+      EXPECT_EQ(dst_tensor.data[i], expected[i]) << "index " << i;
+    }
+  }
+  return absl::OkStatus();
+}
+
+template <DataType data_type>
+absl::Status PaddingAppendWidthIntConstValuesTest(TestExecutionEnvironment& env,
+                                                  TensorStorageType storage,
+                                                  int constant_value) {
+  Tensor<BHWC, data_type> src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {1, 2, 3, 4};
+
+  PadAttributes attr;
+  attr.prepended = BHWC(0, 0, 0, 0);
+  attr.appended = BHWC(0, 0, 1, 0);
+  attr.constant_values = constant_value;
+
+  OperationDef op_def;
+  op_def.src_tensors.push_back({data_type, storage, Layout::kHWC});
+  op_def.dst_tensors.push_back({data_type, storage, Layout::kHWC});
+  TensorDescriptor src, dst;
+  src = op_def.src_tensors[0];
+  src.UploadData(src_tensor);
+  dst.SetBHWCShape(BHWC(1, 2, 2, 2));
+  GPUOperation operation =
+      CreatePadding(env.GetGpuInfo(), op_def, attr, src_tensor.shape.c);
+  ABSL_RETURN_IF_ERROR(env.ExecuteGPUOperation(
+      {&src}, {&dst}, std::make_unique<GPUOperation>(std::move(operation))));
+  Tensor<BHWC, data_type> dst_tensor;
+  dst.DownloadData(&dst_tensor);
+  using Value = typename decltype(dst_tensor.data)::value_type;
+  const Value pad = static_cast<Value>(constant_value);
+  const decltype(dst_tensor.data) expected = {1, 2, pad, pad, 3, 4, pad, pad};
+  EXPECT_EQ(dst_tensor.data, expected);
+  return absl::OkStatus();
+}
+
+template absl::Status PaddingAppendWidthIntConstValuesTest<DataType::kInt32>(
+    TestExecutionEnvironment& env, TensorStorageType storage,
+    int constant_value);
+template absl::Status PaddingAppendWidthIntConstValuesTest<DataType::kUint8>(
+    TestExecutionEnvironment& env, TensorStorageType storage,
+    int constant_value);
 
 absl::Status PaddingPrependWidthTest(TestExecutionEnvironment& env,
                                      DataType data_type,

@@ -27,6 +27,13 @@ absl::Status PaddingAppendWidthTest(TestExecutionEnvironment& env,
 absl::Status PaddingAppendWidthConstValuesTest(TestExecutionEnvironment& env,
                                                DataType data_type,
                                                TensorStorageType storage);
+absl::Status PaddingAppendWidthNonFiniteConstValuesTest(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage, float constant_value);
+template <DataType data_type>
+absl::Status PaddingAppendWidthIntConstValuesTest(TestExecutionEnvironment& env,
+                                                  TensorStorageType storage,
+                                                  int constant_value);
 absl::Status PaddingPrependWidthTest(TestExecutionEnvironment& env,
                                      DataType data_type,
                                      TensorStorageType storage);

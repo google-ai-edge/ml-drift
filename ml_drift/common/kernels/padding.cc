@@ -14,6 +14,8 @@
 
 #include "ml_drift/common/kernels/padding.h"
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "ml_drift/common/data_type.h"
@@ -25,6 +27,11 @@
 namespace ml_drift {
 
 namespace {
+
+// Float bounds of int32; 2^31 - 1 is not a float, so use the largest one below.
+constexpr float kMinIntAsFloat = -2147483648.0f;
+constexpr float kMaxIntAsFloat = 2147483520.0f;
+
 std::string GetPaddingCode(const GpuInfo& gpu_info, const OperationDef& op_def,
                            const PadAttributes& attr, int src_channels,
                            GPUOperation* op) {
@@ -66,9 +73,22 @@ std::string GetPaddingCode(const GpuInfo& gpu_info, const OperationDef& op_def,
        "Z >= args.dst_tensor.Slices()) { \n";
   c += "    return; \n";
   c += "  } \n";
+  // Passed as an argument: "nan", "inf" and int "0.000000" are invalid WGSL.
+  const DataType src_type = op_def.src_tensors[0].GetDataType();
+  if (IsFloatType(src_type)) {
+    op->args_.AddFloat("constant_value", attr.constant_values);
+  } else {
+    // Float to int conversion of NaN/out-of-range values is UB; saturate.
+    const float value = attr.constant_values;
+    const int int_value = std::isnan(value)
+                              ? 0
+                              : static_cast<int>(std::clamp(
+                                    value, kMinIntAsFloat, kMaxIntAsFloat));
+    op->args_.AddInt("constant_value", int_value);
+  }
   c += "  args.src_tensor::type result = ucl::Init<" +
-       ToUclDataType(op_def.src_tensors[0].GetDataType(), /*vec_size*/ 4) +
-       ">(" + std::to_string(attr.constant_values) + ");\n";
+       ToUclDataType(src_type, /*vec_size*/ 4) + ">(ucl::Convert<" +
+       ToUclDataType(src_type, /*vec_size*/ 1) + ">(args.constant_value));\n";
   c += "  int s_x = X - args.prepended_x;\n";
   c += "  int s_y = Y - args.prepended_y;\n";
   if (op_def.src_tensors[0].HasAxis(Axis::kBatch)) {
