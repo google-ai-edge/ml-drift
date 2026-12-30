@@ -267,6 +267,13 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
       if (gpu_info.adreno_info.IsLowEnd()) {
         wg_total_size = std::min(wg_total_size, 32);
       }
+      // Follow a lowered limit, as after CL_KERNEL_WORK_GROUP_SIZE refused a
+      // kernel; a power of two for the reduction over WG_SIZE_Y.
+      int max_wg_total_size = 1;
+      while (max_wg_total_size * 2 <= gpu_info.GetMaxWorkGroupTotalSize()) {
+        max_wg_total_size *= 2;
+      }
+      wg_total_size = std::min(wg_total_size, max_wg_total_size);
     }
   } else if (gpu_info.IsDesktopGpu()) {
     // Default desktop baseline: 128 work items per work group.
@@ -339,6 +346,7 @@ int3 GetWorkGroupSize(const FullyConnected::ConvParams& params,
     y_size = 1;
   }
   y_size *= y_size_multiplier;
+  y_size = std::min(y_size, wg_total_size);
   int x_size = wg_total_size / y_size;
   if (total_task_size <= 64 && x_size >= 8) {
     if (is_quantized) {

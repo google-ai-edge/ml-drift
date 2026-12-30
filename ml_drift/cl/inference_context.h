@@ -55,6 +55,8 @@
 namespace ml_drift {
 namespace cl {
 
+inline constexpr char kNodeNamePayload[] = "ml_drift/cl/node_name";
+
 struct CLNode {
   ClOperation cl_operation;
   std::vector<ValueId> inputs;
@@ -181,6 +183,9 @@ class InferenceContext {
   absl::Status UpdateParams();
   void GetMutableNodes(const absl::flat_hash_map<ValueId, TensorDescriptor>&
                            external_mutable_tensors);
+  absl::Status ResetExternalMutableTensors(
+      const absl::flat_hash_map<ValueId, TensorDescriptor>&
+          external_mutable_tensors);
 
   absl::Status BuildExecutionPlan(Environment* env,
                                   bool allow_cl_khr_command_buffer);

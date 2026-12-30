@@ -26,6 +26,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -58,6 +59,19 @@ std::string GetCommonOpenCLDefines() {
   result += "#define bool3 uchar3\n";
   result += "#define bool4 uchar4\n";
   return result;
+}
+
+absl::Status CheckWorkGroupFitsKernel(const int3& wg, int max_work_group_size) {
+  const int64_t total = int64_t{wg.x} * wg.y * wg.z;
+  if (total <= max_work_group_size) {
+    return absl::OkStatus();
+  }
+  absl::Status status = absl::FailedPreconditionError(absl::StrCat(
+      "Work group {", wg.x, ", ", wg.y, ", ", wg.z, "} = ", total,
+      " work items, the compiled kernel allows ", max_work_group_size));
+  status.SetPayload("ml_drift/cl/kernel_work_group_limit",
+                    absl::Cord(absl::StrCat(max_work_group_size)));
+  return status;
 }
 }  // namespace
 
@@ -182,7 +196,8 @@ absl::Status ClOperation::RestoreDeserialized(const ProgramCache& program_cache,
   operation_->work_group_size_ = work_group_size;
   operation_->RecalculateWorkGroupsCount();
   ABSL_RETURN_IF_ERROR(InitArgsDeserialized(gpu_info, context));
-  return absl::OkStatus();
+  return CheckWorkGroupFitsKernel(operation_->work_group_size_,
+                                  kernel_.info_.max_work_group_size);
 }
 
 absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
@@ -196,7 +211,6 @@ absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
   if (possible_dispatches.size() == 1) {
     operation_->work_group_size_ = possible_dispatches[0].work_group_size;
     operation_->RecalculateWorkGroupsCount();
-    return absl::OkStatus();
   } else {
     std::vector<int3> work_group_sizes(possible_dispatches.size());
     std::vector<int3> work_groups_counts(possible_dispatches.size());
@@ -211,8 +225,9 @@ absl::Status ClOperation::Tune(TuningType tuning_type, const GpuInfo& gpu_info,
         &best_work_group_index));
     operation_->work_group_size_ = work_group_sizes[best_work_group_index];
     operation_->RecalculateWorkGroupsCount();
-    return absl::OkStatus();
   }
+  return CheckWorkGroupFitsKernel(operation_->work_group_size_,
+                                  kernel_.info_.max_work_group_size);
 }
 
 void ClOperation::SetWorkGroupSize(const int3& wg_size) {
