@@ -128,6 +128,24 @@ TEST_P(SpaceToDepthFloatTest, DepthToSpaceFrom2x1x1x16To2x2x2x4Test) {
       DepthToSpaceFrom2x1x1x16To2x2x2x4Test(*exec_env, data_type(), storage()));
 }
 
+TEST_P(SpaceToDepthFloatTest, SpaceToDepthTensorShape1x3x3x1BlockSize3Test) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(SpaceToDepthTensorShape1x3x3x1BlockSize3Test(
+      *exec_env, data_type(), storage()));
+}
+
+TEST_P(SpaceToDepthFloatTest, DepthToSpaceFrom1x1x1x12To1x2x2x3Test) {
+  if (!exec_env->IsStorageSupported(storage(), data_type())) {
+    GTEST_SKIP() << "Unsupported data type: " << ToString(data_type())
+                 << " storage type: " << ToString(storage());
+  }
+  ABSL_ASSERT_OK(
+      DepthToSpaceFrom1x1x1x12To1x2x2x3Test(*exec_env, data_type(), storage()));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     SpaceToDepthFloatTestSuite, SpaceToDepthFloatTest,
     Combine(ValuesIn(GetFloatTypes()), ValuesIn(GetTensorStoragesTypes())),

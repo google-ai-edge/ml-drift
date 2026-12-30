@@ -39,6 +39,9 @@ absl::Status SpaceToDepthTensorShape2x2x2x1BlockSize2Test(
 absl::Status SpaceToDepthTensorShape2x2x4x1BlockSize2Test(
     TestExecutionEnvironment& env, DataType data_type,
     TensorStorageType storage);
+absl::Status SpaceToDepthTensorShape1x3x3x1BlockSize3Test(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage);
 
 absl::Status DepthToSpaceFrom1x1x1x4To1x2x2x1Test(TestExecutionEnvironment& env,
                                                   DataType data_type,
@@ -53,6 +56,9 @@ absl::Status DepthToSpaceFrom2x1x1x4To2x2x2x1Test(TestExecutionEnvironment& env,
                                                   DataType data_type,
                                                   TensorStorageType storage);
 absl::Status DepthToSpaceFrom2x1x1x16To2x2x2x4Test(
+    TestExecutionEnvironment& env, DataType data_type,
+    TensorStorageType storage);
+absl::Status DepthToSpaceFrom1x1x1x12To1x2x2x3Test(
     TestExecutionEnvironment& env, DataType data_type,
     TensorStorageType storage);
 
