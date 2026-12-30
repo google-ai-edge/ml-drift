@@ -22,6 +22,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(MLD_BUILD_SAMPLES "Build sample applications" OFF)
+option(MLD_FETCH_TENSORFLOW "Fetch TensorFlow sources" OFF)
 
 # --- External Dependencies ---
 
@@ -67,7 +68,13 @@ elseif(ML_DRIFT_API STREQUAL "wgpu")
 endif()
 
 # --- Includes ---
-include(tensorflow)
+# Enable TensorFlow for modules that require its sources.
+if(MLD_BUILD_SAMPLES)
+    set(MLD_FETCH_TENSORFLOW ON)
+endif()
+if(MLD_FETCH_TENSORFLOW)
+    include(tensorflow)
+endif()
 include(cmake/flatbuffer_utils.cmake)
 include(GoogleTest)
 
